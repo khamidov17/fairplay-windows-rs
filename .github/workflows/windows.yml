@@ -26,14 +26,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Test local fixture isolation rules
+        run: python -B tools/test-local-server.py
       - name: Type-check all Windows targets
         run: cargo check --locked --workspace --all-targets --target x86_64-pc-windows-msvc
       - name: Lint all Windows targets
         run: cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-      - name: Run portable and Windows CNG tests
+      - name: Run portable and Windows adapter tests
         run: cargo test --locked --workspace --target x86_64-pc-windows-msvc
-      - name: Build development harness
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p fp-harness
+      - name: Build development harnesses
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p fp-harness --bins
       - name: Package development artifact
         shell: pwsh
         run: ./tools/package-development.ps1

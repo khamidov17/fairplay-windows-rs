@@ -154,9 +154,9 @@ impl ExamRun {
                 }
             }
             LeaveReply::Signed(s) => {
-                let progress = s.state() == ExamState::Progress;
+                let terminal = matches!(s.state(), ExamState::Submitted | ExamState::Ended);
                 self.receive(StateReply::Signed(s), now);
-                if progress {
+                if !terminal {
                     LeaveDecision::Refused
                 } else {
                     self.leave_recorded = true;

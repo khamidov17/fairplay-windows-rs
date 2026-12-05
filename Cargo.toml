@@ -33,3 +33,11 @@ lto = true
 codegen-units = 1
 strip = true
 
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+

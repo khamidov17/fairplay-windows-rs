@@ -432,6 +432,39 @@ fn missing_primary_penalty_is_applied_once_without_resetting_guess_history() {
 }
 
 #[test]
+fn restoring_same_lock_primary_cannot_undo_recorded_secret_loss() {
+    let mut original = state("123456");
+    original.boot = Some("boot-1".to_owned());
+    original.verifier_signature = Some("signed-verifier".to_owned());
+    original.verifier_created = T0 / 1000;
+    original.generation = 2;
+    let lost = penalised(&original.without_verifier(), T0, &mono(0.0));
+    let result = reconcile(Some(&original), Some(&lost), T0, &mono(0.0)).unwrap();
+    let recovered = result.state.unwrap();
+    assert!(recovered.secret_lost);
+    assert!(recovered.verifier.is_none());
+    assert!(recovered.verifier_signature.is_none());
+    assert_eq!(recovered.verifier_created, 0);
+    assert!(recovered.boot.is_none());
+    assert_eq!(recovered.attempts, MAX_WRONG);
+    assert_eq!(result.repair_primary, Some(recovered.clone()));
+    assert_eq!(
+        attempt(&engine(recovered), "123456", 301.0),
+        AttemptResult::Wrong { remaining: 4 }
+    );
+    original.lock_id = "AAAAAAAA".to_owned();
+    original.generation = 3;
+    let fresh = reconcile(Some(&original), Some(&lost), T0, &mono(0.0))
+        .unwrap()
+        .state
+        .unwrap();
+    assert!(!fresh.secret_lost);
+    assert_eq!(fresh.verifier, original.verifier);
+    assert_eq!(fresh.boot, original.boot);
+    assert_eq!(fresh.attempts, MAX_WRONG);
+}
+
+#[test]
 fn merges_counter_maxima_and_keeps_primary_identity_boot_and_verifier() {
     let mut primary = state("123456");
     primary.boot = Some("real-boot".to_owned());

@@ -2,7 +2,7 @@
 
 This repository is an unfinished Rust port of the C# Windows FairPlay application plus Mac 0.9.0 Connect v2 behavior. It is not ready to administer exams.
 
-Implemented components include a portable protocol/policy library, a Windows CNG device-key adapter, and a development command-line harness. The Win32/WebView2 shell, OS lockdown, protected recovery, runtime updater and installer are not implemented yet. Read [PROGRESS.md](PROGRESS.md) before continuing work.
+Implemented components include portable protocol, native-context trust and Connect lifecycle logic; Windows CNG and DPAPI/registry storage adapters; and two development harnesses. The Win32/WebView2 shell, OS lockdown, integrated recovery, runtime updater and installer are not implemented yet. Read [PROGRESS.md](PROGRESS.md) before continuing work.
 
 ## Local validation on the supplied macOS host
 
@@ -15,7 +15,9 @@ The supplied `$CARGO_HOME/bin` toolchain contains the Windows standard library. 
 ./tools/cargo.sh fmt --all -- --check
 ```
 
-On a standard writable Rust setup, use `cargo` directly. Windows CNG tests are compiled on macOS but execute only on Windows. They create temporary, non-exportable software-provider keys and clean up their own keys and records. TPM hardware fallback still needs real-device validation.
+On a standard writable Rust setup, use `cargo` directly. Dev/test builds omit debug symbols and incremental output to conserve disk. Windows adapter tests are compiled on macOS but execute only on Windows. They use temporary software-provider keys, files and HKCU test keys and clean up their own artifacts. TPM hardware fallback, ACL/DPAPI and crash recovery still need real Windows validation.
+
+[Local real-server tests](docs/server-e2e.md) exercise protocol and the stateful Rust coordinator over HTTP and certificate-verified HTTPS. The driver uses simulated lockdown and in-memory pending persistence; it is not a desktop end-to-end test.
 
 ## Evidence
 
@@ -26,6 +28,11 @@ On a standard writable Rust setup, use `cargo` directly. Windows CNG tests are c
 - [Round 1 review](docs/review-round-1.md) records reviewed paths, corrections and limits.
 - [Development harness](docs/harness.md) documents its bounded JSON protocol and diagnostics.
 - [Validation record](docs/validation-round-1.md) lists observed results and checks still required.
+- [Round 2 validation](docs/validation-round-2.md) records expanded tests and actual local-server flows.
+- [Round 2 review](docs/review-round-2.md) records the trust, lifecycle and protected-store review.
+- [Connect coordinator and driver](docs/connect-session.md) document request lifetimes and pending replay.
+- [Native store](docs/native-store.md) and [pending store](docs/pending-store.md) document Windows persistence boundaries.
+- [Source refresh](docs/source-refresh-round-2.md) maps the incoming C# Connect implementation.
 - [Source inventory](docs/source-inventory.tsv) records hashes of the read-only baseline.
 
 The Windows workflow builds, tests and packages a **development harness ZIP** with SHA-256 checksums. It does not publish releases or create an exam installer. Installer/Velopack compatibility, full download size, actual idle host RAM and Windows end-to-end behavior remain required acceptance gates. Public test keys in fixtures are never production configuration.

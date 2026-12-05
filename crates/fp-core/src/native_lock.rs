@@ -305,7 +305,7 @@ pub fn merged(primary: &NativeLockState, secondary: &NativeLockState) -> NativeL
     };
     let mut guesses = parse_guess_log(primary.guess_log.as_deref());
     guesses.extend(parse_guess_log(secondary.guess_log.as_deref()));
-    NativeLockState {
+    let state = NativeLockState {
         generation: primary.generation.max(secondary.generation),
         wrong: primary.wrong.max(secondary.wrong),
         until_ms: primary.until_ms.max(secondary.until_ms),
@@ -323,7 +323,14 @@ pub fn merged(primary: &NativeLockState, secondary: &NativeLockState) -> NativeL
         retry_not_before_ms: primary
             .retry_not_before_ms
             .max(secondary.retry_not_before_ms),
+        secret_lost: primary.secret_lost
+            || (primary.lock_id == secondary.lock_id && secondary.secret_lost),
         ..primary.clone()
+    };
+    if state.secret_lost {
+        state.without_verifier()
+    } else {
+        state
     }
 }
 

@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use crate::{
     crypto::{
-        CryptoError, is_safe_token,
+        is_safe_token,
         native_exit::{self, SignedVerifierReply},
     },
     native_lock::{Binding, NativeLockState},
@@ -15,6 +15,10 @@ pub const CLOCK_SKEW_SECONDS: i64 = 120;
 pub const TERMINAL_CLOCK_SKEW_SECONDS: i64 = 365 * 86_400;
 pub const MAX_ENVELOPE_BYTES: usize = 24_000;
 pub const MAX_PAYLOAD_BYTES: usize = 16_384;
+
+fn valid_time(seconds: i64) -> bool {
+    (-62_135_596_800..=253_402_300_799).contains(&seconds)
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -141,7 +145,7 @@ fn valid_uuid(s: &str) -> bool {
     let s = s
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
-        .or_else(|| s.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+        .or_else(|| s.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
         .unwrap_or(s);
     if s.len() == 32 {
         return s.bytes().all(|b| b.is_ascii_hexdigit());
@@ -193,7 +197,9 @@ fn decode_context(
 ) -> Result<Context, ContextError> {
     if envelope.len() > MAX_ENVELOPE_BYTES
         || device.len() != 64
-        || !device.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !device
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return Err(ContextError::InvalidInput);
     }
@@ -209,7 +215,8 @@ fn decode_context(
         return Err(ContextError::InvalidEnvelope);
     }
     let key = VerifyingKey::from_bytes(public_key).map_err(|_| ContextError::InvalidSignature)?;
-    let signature = Signature::from_slice(&signature).map_err(|_| ContextError::InvalidSignature)?;
+    let signature =
+        Signature::from_slice(&signature).map_err(|_| ContextError::InvalidSignature)?;
     key.verify_strict(&payload, &signature)
         .map_err(|_| ContextError::InvalidSignature)?;
     let value: Context =
@@ -229,7 +236,10 @@ fn decode_context(
         || !valid_list(value.assets.as_deref(), 64)
         || value.lease_until < 0
         || value.lease_until > value.expires
-        || value.lock.as_deref().is_some_and(|s| !native_exit::is_lock_id(s))
+        || value
+            .lock
+            .as_deref()
+            .is_some_and(|s| !native_exit::is_lock_id(s))
         || value.deadline.is_some_and(|deadline| {
             deadline < 0 || i128::from(deadline) > i128::from(value.expires) + 3_153_600_000
         })
@@ -247,13 +257,18 @@ pub fn verify_live(
     binding: Option<&Binding>,
     now_seconds: i64,
 ) -> Result<LiveContext, ContextError> {
+    if !valid_time(now_seconds) {
+        return Err(ContextError::InvalidInput);
+    }
     let context = decode_context(envelope, public_key, device)?;
     if context.nonce != request.nonce {
         return Err(ContextError::WrongNonce);
     }
     if !context.live_time(now_seconds, CLOCK_SKEW_SECONDS)
-        && !(matches!(context.state, ContextState::Completed | ContextState::Released)
-            && binding.is_some_and(|binding| *binding == context.binding())
+        && !(matches!(
+            context.state,
+            ContextState::Completed | ContextState::Released
+        ) && binding.is_some_and(|binding| *binding == context.binding())
             && context.live_time(now_seconds, TERMINAL_CLOCK_SKEW_SECONDS))
     {
         return Err(ContextError::ClockWindow);
@@ -271,12 +286,15 @@ pub fn verify_stored(
     now_seconds: i64,
     max_age_seconds: i64,
 ) -> Result<StoredContext, ContextError> {
-    if !(0..=native_exit::VERIFIER_HARD_MAX_SECONDS).contains(&max_age_seconds) {
+    if !valid_time(now_seconds)
+        || !(0..=native_exit::VERIFIER_HARD_MAX_SECONDS).contains(&max_age_seconds)
+    {
         return Err(ContextError::InvalidInput);
     }
     let context = decode_context(envelope, public_key, device)?;
     if i128::from(now_seconds) - i128::from(context.expires) > i128::from(max_age_seconds)
-        || i128::from(context.expires) > i128::from(now_seconds) + 60 + i128::from(CLOCK_SKEW_SECONDS)
+        || i128::from(context.expires)
+            > i128::from(now_seconds) + 60 + i128::from(CLOCK_SKEW_SECONDS)
     {
         return Err(ContextError::ClockWindow);
     }
@@ -308,6 +326,7 @@ pub enum SessionError {
     TerminalWithoutBinding,
     RandomnessUnavailable,
     GenerationExhausted,
+    ClockWindow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,7 +360,9 @@ impl NativeSession {
             return Err(SessionError::InvalidLock);
         }
         if contest.is_some_and(|s| !is_safe_token(s, 1, 128))
-            || binding.as_ref().is_some_and(|b| Some(b.contest.as_str()) != contest)
+            || binding
+                .as_ref()
+                .is_some_and(|b| Some(b.contest.as_str()) != contest)
         {
             return Err(SessionError::InvalidClaim);
         }
@@ -362,7 +383,10 @@ impl NativeSession {
 
     pub fn begin_claim(&mut self, contest: &str) -> Result<(), SessionError> {
         if !is_safe_token(contest, 1, 128)
-            || self.contest.as_deref().is_some_and(|current| current != contest)
+            || self
+                .contest
+                .as_deref()
+                .is_some_and(|current| current != contest)
         {
             return Err(SessionError::InvalidClaim);
         }
@@ -371,10 +395,30 @@ impl NativeSession {
     }
 
     pub fn request(&mut self) -> Result<Request, SessionError> {
-        let generation = self.generation.checked_add(1).ok_or(SessionError::GenerationExhausted)?;
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(SessionError::GenerationExhausted)?;
         let mut nonce = [0; 16];
-        OsRng.try_fill_bytes(&mut nonce).map_err(|_| SessionError::RandomnessUnavailable)?;
-        let request = Request { nonce: hex::encode(nonce), owner: self.owner, generation };
+        OsRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|_| SessionError::RandomnessUnavailable)?;
+        nonce[6] = (nonce[6] & 0x0f) | 0x40;
+        nonce[8] = (nonce[8] & 0x3f) | 0x80;
+        let encoded = hex::encode(nonce);
+        let nonce = format!(
+            "{}-{}-{}-{}-{}",
+            &encoded[..8],
+            &encoded[8..12],
+            &encoded[12..16],
+            &encoded[16..20],
+            &encoded[20..]
+        );
+        let request = Request {
+            nonce,
+            owner: self.owner,
+            generation,
+        };
         self.generation = generation;
         self.pending = Some(request.clone());
         Ok(request)
@@ -389,8 +433,13 @@ impl NativeSession {
     }
 
     pub fn on_hold(&self) -> bool {
-        self.accepted.as_ref().is_some_and(|c| c.context.on_hold()
-            && !matches!(c.context.state, ContextState::Completed | ContextState::Released))
+        self.accepted.as_ref().is_some_and(|c| {
+            c.context.on_hold()
+                && !matches!(
+                    c.context.state,
+                    ContextState::Completed | ContextState::Released
+                )
+        })
     }
 
     pub fn reject_claim(&mut self, request: &Request) -> Result<(), SessionError> {
@@ -405,16 +454,38 @@ impl NativeSession {
         Ok(())
     }
 
-    pub fn accept(&mut self, value: LiveContext) -> Result<SessionAction, SessionError> {
+    pub fn accept(
+        &mut self,
+        value: LiveContext,
+        now_seconds: i64,
+    ) -> Result<SessionAction, SessionError> {
         if self.pending.as_ref() != Some(&value.request) {
             return Err(SessionError::StaleRequest);
         }
         self.pending = None;
         let context = &value.context;
+        if !valid_time(now_seconds)
+            || (!context.live_time(now_seconds, CLOCK_SKEW_SECONDS)
+                && !(matches!(
+                    context.state,
+                    ContextState::Completed | ContextState::Released
+                ) && self
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| *b == context.binding())
+                    && context.live_time(now_seconds, TERMINAL_CLOCK_SKEW_SECONDS)))
+        {
+            return Err(SessionError::ClockWindow);
+        }
         if self.contest.as_deref() != Some(context.contest.as_str()) {
             return Err(SessionError::ContestMismatch);
         }
-        if context.lock.as_ref().zip(self.expected_lock.as_ref()).is_some_and(|(actual, expected)| actual != expected) {
+        if context
+            .lock
+            .as_ref()
+            .zip(self.expected_lock.as_ref())
+            .is_some_and(|(actual, expected)| actual != expected)
+        {
             return Err(SessionError::LockMismatch);
         }
         if let Some(binding) = &self.binding {
@@ -424,12 +495,18 @@ impl NativeSession {
             if *binding != context.binding() {
                 return Err(SessionError::BindingMismatch);
             }
-        } else if !matches!(context.state, ContextState::Active | ContextState::Finishing) {
+        } else if !matches!(
+            context.state,
+            ContextState::Active | ContextState::Finishing
+        ) {
             return Err(SessionError::TerminalWithoutBinding);
         } else {
             self.binding = Some(context.binding());
         }
-        let action = if matches!(context.state, ContextState::Completed | ContextState::Released) {
+        let action = if matches!(
+            context.state,
+            ContextState::Completed | ContextState::Released
+        ) {
             SessionAction::ReleaseToFirstScreen
         } else {
             SessionAction::RetainLock
@@ -455,7 +532,10 @@ impl VerifierTrust<'_> {
         else {
             return false;
         };
-        if device != self.device_id || !(1..=253_402_300_799).contains(&state.verifier_created) {
+        if !valid_time(self.now_seconds)
+            || device != self.device_id
+            || !(1..=253_402_300_799).contains(&state.verifier_created)
+        {
             return false;
         }
         let Ok(signature) = STANDARD.decode(signature) else {
@@ -475,13 +555,25 @@ impl VerifierTrust<'_> {
         let mut reference = state.verifier_created;
         let mut stored_lock = None;
         let mut deadline = None;
-        let stored = state.last_context.as_deref().zip(self.policy_key).zip(self.fingerprint)
+        let stored = state
+            .last_context
+            .as_deref()
+            .zip(self.policy_key)
+            .zip(self.fingerprint)
             .and_then(|((envelope, key), fingerprint)| {
-                verify_stored(envelope, key, fingerprint, self.now_seconds, native_exit::VERIFIER_HARD_MAX_SECONDS).ok()
+                verify_stored(
+                    envelope,
+                    key,
+                    fingerprint,
+                    self.now_seconds,
+                    native_exit::VERIFIER_HARD_MAX_SECONDS,
+                )
+                .ok()
             });
         if let Some(context) = stored.as_ref().map(StoredContext::context)
             && (context.lock_id() == Some(state.lock_id.as_str())
-                || i128::from(self.now_seconds) - i128::from(context.expires) <= i128::from(native_exit::VERIFIER_MAX_AGE_SECONDS))
+                || i128::from(self.now_seconds) - i128::from(context.expires)
+                    <= i128::from(native_exit::VERIFIER_MAX_AGE_SECONDS))
         {
             stored_lock = context.lock_id();
             if stored_lock == Some(state.lock_id.as_str()) {
@@ -495,13 +587,54 @@ impl VerifierTrust<'_> {
         {
             return false;
         }
-        let live_lock = self.session.and_then(NativeSession::accepted_context).and_then(|c| c.context.lock_id());
-        live_lock.or(stored_lock).is_none_or(|lock| lock == state.lock_id)
+        let live_lock = self
+            .session
+            .and_then(NativeSession::accepted_context)
+            .and_then(|c| c.context.lock_id());
+        live_lock
+            .or(stored_lock)
+            .is_none_or(|lock| lock == state.lock_id)
     }
 }
 
-impl From<CryptoError> for SessionError {
-    fn from(_: CryptoError) -> Self {
-        Self::RandomnessUnavailable
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn captured_oj_active_and_release_complete_request_bound_flow() {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../../fixtures/native-oj-vectors.json")).unwrap();
+        let public: [u8; 32] = STANDARD
+            .decode(vectors["OjPublicKey"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let now = vectors["OjNow"].as_i64().unwrap();
+        let mut session = NativeSession::new(Some("ABCD2345")).unwrap();
+        session.begin_claim("fpexam").unwrap();
+        for (name, nonce_name, expected) in [
+            ("OjActive", "OjActiveNonce", SessionAction::RetainLock),
+            (
+                "OjReleased",
+                "OjReleasedNonce",
+                SessionAction::ReleaseToFirstScreen,
+            ),
+        ] {
+            let mut request = session.request().unwrap();
+            request.nonce = vectors[nonce_name].as_str().unwrap().to_owned();
+            session.pending = Some(request.clone());
+            let value = verify_live(
+                vectors[name].as_str().unwrap(),
+                &public,
+                &request,
+                &"a".repeat(64),
+                session.binding(),
+                now,
+            )
+            .unwrap();
+            assert_eq!(session.accept(value, now), Ok(expected));
+        }
     }
 }
