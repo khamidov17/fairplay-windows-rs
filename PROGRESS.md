@@ -2,29 +2,46 @@
 
 STATUS: IN PROGRESS
 
+## Round 3 result
+
+Implemented an actual offline Win32/WebView2 development host with native Quit, strict startup settings and bounded shutdown; immutable release/development configuration and TLS-pin policy; signed-session deadline recovery and process-consent policies; and Windows sleep-aware clocks, boot/sign-in observations, creation-bound process watches and a cooperative application-ownership lease. Production exam integration, transport, lockdown, guard/watchdog restoration, migration, installer and updater remain missing. This is not an exam-ready app.
+
+**Validation: 179 native tests pass; all-target Windows check and native/Windows clippy pass with warnings denied; formatting and five Python fixture tests pass.** Final current-server scenarios passed **76 assertions over HTTP and 76 over certificate-verified HTTPS**, including default-off refusal, active-attempt survival/reuse and signed teacher-end limits. See `docs/validation-round-3.md` and `docs/review-round-3.md` for evidence and limits.
+
+**Windows CI:** the coordinator's latest `ci/LAST-RUN.md` reports success for round-2 checkpoint `1cc2bf96822e5d0969c2ebfcf13b2bcefd53df58`, run `47551811457`. Its workflow runs workspace tests and packaging; unchanged prior adapters therefore have coordinator-reported Windows execution evidence. Read-only local Git inspection confirms the new runtime module and shell are absent from that checkpoint. Their eleven plus five Windows test functions await the next CI run. No GitHub API, push or dispatch was attempted.
+
+**Source drift:** the start snapshot hashes 913 paths (20 known changes plus 103 previously unlisted paths compared with prior manifests). Eleven of those paths changed again during this round, recorded in `docs/source-drift-round-3-final.tsv`. The newest binding docs add per-exam-switch section Q. The current server now mounts the teacher exam API; test fixtures use that API. Mac/C# UI changes still require comparison when implementing actual exam modes.
+
 ## Round 2 result
 
 This round extends the tested portable core with signed native-context trust, request-bound Connect orchestration, and Windows protected storage adapters. Actual copied-server HTTP and certificate-verified HTTPS flows now exercise Rust protocol and lifecycle logic. The native shell, OS lockdown, guard/watchdog, production transport, installer and updater are still missing. No production exam application or whole-feature parity is claimed.
 
-**Final validation: 144 native tests pass; Windows all-target check and native/Windows clippy pass with warnings denied; formatting passes; five Python isolation/cleanup tests pass. Actual server fixtures passed 49 assertions over HTTP and 49 over certificate-verified HTTPS.** All 26 Windows-only test functions compile but remain unexecuted. See `docs/validation-round-2.md` and `docs/review-round-2.md` for evidence and limitations.
+**Final validation: 144 native tests pass; Windows all-target check and native/Windows clippy pass with warnings denied; formatting passes; five Python isolation/cleanup tests pass. Actual server fixtures passed 49 assertions over HTTP and 49 over certificate-verified HTTPS.** At the original macOS handoff all 26 Windows-only test functions were unexecuted; the later coordinator-reported round-2 CI success supersedes that limitation for those tests, not for hardware/full-application acceptance. See `docs/validation-round-2.md` and `docs/review-round-2.md` for evidence and limitations.
 
 ## Phase plan and status
 
-1. **Inventory refreshed:** all 385 original hashes rechecked; current C# Connect additions mapped in `docs/source-refresh-round-2.md`. `docs/source-additions-round-2.tsv` expands the source inventory, including previously unlisted server files. Original snapshots remain intact. Late source drift advanced C# to 0.9.0, added Connect shell/coordinator/polite-close files and changed server exam protection. See `docs/source-drift-round-2-final.tsv`; recheck this active work next round.
-2. **Portable core in progress:** crypto, Connect scope/wire/Exit/lifecycle, signed OJ context/session/verifier trust, native exit accounting/reconciliation and C# storage codec, update/input/event/clock policies implemented with focused tests. Configuration/pins, complete managed-exam API/state/bridge/outbox and remaining baseline policies are open.
-3. **Windows infrastructure in progress:** CNG identity plus DPAPI protected-file/registry native-lock store and DPAPI pending-leave store implemented. Real OS acceptance, identity/legacy store migration, Win32/WebView2 host, guard/watchdog and updater are open.
-4. **Local real-server slice implemented:** actual FastAPI sources copied read-only into isolated repository-local fixtures, exercised over HTTP and certificate-verified HTTPS. Rust signs/verifies requests and drives lifecycle, with simulated lock acknowledgment and an explicitly in-memory pending store in the harness. No browser/connector installation, actual Windows enforcement or restart/power-loss flow has run.
-5. **Focused slice review complete:** cross-agent review fixed signed Started leave acceptance, delayed native-context expiry and same-lock lost-secret rollback. Whole-app review, production installer/feed and measured Windows size/RAM gates remain open.
+1. **Inventory refreshed:** `docs/source-snapshot-round-3.tsv`, `source-drift-round-3.tsv` and `source-drift-round-3-final.tsv` track current C# 0.9.0/Mac/server changes. Original inventories are retained. `source-refresh-round-3.md` adds current per-exam switch, polite-close/hide and generic-flow obligations.
+2. **Portable core in progress:** prior crypto/Connect/native trust/storage codec/update/input/event policies plus release/dev configuration, pin decisions, accepted-session deadline and process consent are implemented with portable tests. Production transport, complete managed-exam state/API/bridge/outbox and remaining baseline policies are open.
+3. **Windows foundations in progress:** prior CNG/DPAPI/registry adapters have coordinator-reported CI success. New clock/restart identity/process/ownership adapters and the actual offline Win32/WebView2 host compile and await Windows execution. Real desktop/keyboard/process effects, watchdog/restoration, migration and updater are open.
+4. **Local real-server slice expanded:** copied actual server HTTP and certificate-verified HTTPS scenarios use the real teacher API. Native acknowledgment and pending storage remain simulated in the harness. No complete native browser/exam/SSO or power-loss/restart flow has run.
+5. **Focused round-3 review complete:** cross-agent review tightened URI authority parsing, deadline authority and shell construction/shutdown/test cleanup. Full application review, installer/feed and measured production download/RAM gates remain open.
 
 ## Working constraints
 
 - All writes stay in this repository; both source siblings are read-only. Do not push or contact deployment hosts, production services or GitHub.
 - Do not read or execute anything under `~/.claude`, `~/.agents`, `.claude/skills` or `agents/`.
-- `.git` is read-only by task instruction. Do not attempt commits; the coordinator commits checkpoint work. No commit or push was attempted in round 2.
+- `.git` is read-only by task instruction. Do not attempt commits; the coordinator commits checkpoint work. No commit or push was attempted in rounds 2 or 3.
 - Use `tools/cargo.sh` to select the supplied `$CARGO_HOME/bin` compiler and repository-local crate cache; inherited PATH otherwise selects the wrong compiler.
 - Use dev builds on this Mac. Dev/test profiles now set `debug = 0` and `incremental = false`. Check `df -h .` before builds; stop building below 2 GiB free. Round 2 cleaned obsolete Cargo outputs; available space fluctuates with other activity and was 2.2 GiB at the lowest full-test start; the final disk check reported 4.3 GiB free.
 - Code stays free of comments. Documentation holds source references and rationale.
 - Only mark a whole parity item complete after implementation and its required runtime/end-to-end tests pass. Never write STATUS: DONE until the full mission passes review.
+
+## Round 3 team
+
+- Coordinator: source drift, signed-session deadline, process consent, server scenarios, integration, CI/package changes and final evidence.
+- Configuration agent: immutable config, strict API targets, source certificate roots and TLS-pin policy; independent deadline review.
+- Windows runtime agent: native clocks/restart identity, process lifetime and app-owner lease; independent config, consent, shell and packaging review.
+- Shell agent: actual Win32/WebView2 offline host, async shutdown and Windows subprocess smoke tests.
 
 ## Round 2 team
 
@@ -35,7 +52,7 @@ This round extends the tested portable core with signed native-context trust, re
 
 ## Parity checklist
 
-Detailed source-mapped checklists are in `docs/parity-windows.md` (61 groups and every one of 132 C# project files), `docs/parity-connect.md` (including security sections A–P) and `docs/parity-protocol.md`. They are part of this root checklist. `docs/source-inventory.tsv` records 385 initial source/config/test/asset hashes. An unchecked item is not complete. Pure policy tests do not prove desktop or server integration.
+Detailed source-mapped checklists are in `docs/parity-windows.md` (61 groups and every one of 132 C# project files), `docs/parity-connect.md` (including security sections A–Q) and `docs/parity-protocol.md`. They are part of this root checklist. `docs/source-inventory.tsv` records 385 initial source/config/test/asset hashes. An unchecked item is not complete. Pure policy tests do not prove desktop or server integration.
 
 - [x] Initial C# source inventory and test mapping; all listed source records rehashed, one concurrent packaging change identified.
 - [x] Initial Mac 0.9.0 Connect v2 inventory and test mapping.
@@ -66,8 +83,10 @@ These checkmarks apply only to the named component and its local tests, not to i
 - [x] Keyboard shortcut, AltGr, reload/accessibility/input-language decisions and allocation-free swallowed-key bookkeeping; no OS hook is installed.
 - [x] Event attribution and navigation readiness; server-observation clock independent of later wall-clock changes. Transport authentication, queue persistence and Windows sleep behavior remain outside this slice.
 - [x] Bounded development harness commands for signing, state verification, update inspection and Exit evaluation, including process-level tests and error redaction.
-- [ ] Windows runtime acceptance: CNG and durable-store adapter tests are authored and cross-compiled, but none have executed on Windows.
-- [ ] CI execution and development ZIP validation: workflow and PowerShell script authored and reviewed, YAML parsed locally; neither CI nor PowerShell packaging has executed here.
+- [x] Incoming CNG/protected/native/pending adapter test suite: the coordinator reports successful Windows workspace tests for unchanged round-2 adapter sources. This does not establish hardware, cross-account or power-loss acceptance.
+- [ ] New Windows runtime/shell acceptance: eleven runtime and five shell test functions compile; their real execution awaits the next Windows CI run.
+- [x] Round-2 development ZIP workflow: coordinator-reported successful Windows build/test/package checkpoint.
+- [ ] Round-3 development ZIP and shell runtime validation: updated workflow and PowerShell package script are reviewed/cross-checked but await the next Windows run.
 
 ## Round 2 implemented component checkpoints
 
@@ -79,8 +98,8 @@ These are component-level claims. Full desktop/server feature groups above remai
 - [x] Native lock JSON codec compatible with current C# PascalCase/base64/Unix-time fields; malformed/oversized/future data is refused. Same-lock secret-loss state cannot be cleared by restoring an older primary; fresh higher-generation registration still reconciles. Portable tests pass.
 - [x] Bounded persistent `connect-driver` harness around the actual coordinator, with process tests. Its memory store and lock acknowledgments are deliberately simulated and disclosed in protocol/docs/artifact metadata.
 - [x] Actual local-server protocol and lifecycle flows over HTTP and certificate-verified HTTPS: create, lock/ticket gating, progress, hand-in, early leave, offline timeout/save failure/replay/reentry, server deadline and update contract. This covers only the stated harness boundary.
-- [ ] Real Windows acceptance of DPAPI current-user encryption, owner/SYSTEM DACL, byte-lock transaction lifetime, write/flush/replace/readback, registry recovery and pending CAS storage. Tests compile; cannot execute on macOS. See `docs/native-store.md` and `docs/pending-store.md`.
-- [ ] Windows development ZIP execution: workflow now builds/packages both harness binaries with limitations and hashes; no CI dispatch or PowerShell packaging occurred here.
+- [ ] Complete Windows acceptance of DPAPI current-user encryption, owner/SYSTEM DACL, byte-lock transaction lifetime, write/flush/replace/readback, registry recovery and pending CAS storage. The coordinator reports the existing test suite passed Windows CI; cross-account, fault/power-loss, migration and physical-device acceptance remain open. See `docs/native-store.md` and `docs/pending-store.md`.
+- [x] Incoming Windows development ZIP: the coordinator reports round-2 CI passed build/test/packaging for both harness binaries with limitations and hashes. The updated round-3 shell package is a separate pending gate.
 
 ## Decisions and review limits
 
@@ -92,19 +111,42 @@ These are component-level claims. Full desktop/server feature groups above remai
 - Pending stores refuse unreadable/corrupt/duplicate records and full queues instead of silently dropping evidence. The Windows pending format is encrypted with a separate DPAPI entropy domain. Plaintext C#/Mac pending-file migration is intentionally not automatic and is still required before upgrades.
 - File ACL and reparse checks do not establish a complete filesystem namespace defense against a hostile same-user process. All cooperating instances must use the same trusted application-data paths. The old C# app does not participate in the new byte lock and must be stopped before migration.
 - The local server fixture copies actual source and records hashes; it uses a minimal environment, random test credentials, local SQLite, no Redis/GitHub/external integrations, and loopback-only Python audit guards with explicit asyncio. This is defense in depth, not an OS network sandbox. The HTTPS fixture validates its generated CA/IP certificate.
-- No Windows executable size, installer download size or host RAM measurement is possible from this macOS validation. The development harness is not a production installer/feed. New C# package-size numbers are source-reported, not remeasured here.
+- No Windows executable size, installer download size or host RAM measurement was collected from this macOS validation. The development harness is not a production installer/feed. New C# package-size numbers are source-reported, not remeasured here.
 
-## Late source changes affecting the next run
+## Historical round-2 source changes
 
-- The actual server now defaults discovered exams to protection off. In the tested snapshot it imports the new teacher exam router but does not mount it. The fixture uses that API when present and otherwise seeds protection in its own isolated SQLite database; dashboard integration is not validated. Repeat against a stable completed source snapshot first.
+- At the round-2 handoff, the server defaulted discovered exams to protection off and imported the new teacher exam router without mounting it. Round 3 resolves this observation: the current source mounts it and the fixture exercises it. The fixture uses that API when present and otherwise seeds protection in its own isolated SQLite database; dashboard integration is not validated. Repeat against a stable completed source snapshot first.
 - C# is now 0.9.0. New shell views, `ExamLockCoordinator`, `ExamExitController`, `PoliteLock`, `ClipboardKeeper` and `NavMethod` arrived after the initial round-2 inventory. Existing guard changes now consume explicit per-process consent for polite Connect closing and never force those processes. The final drift file records paths/hashes; review these latest sources before implementing the Rust host.
+
+## Round 3 implemented component checkpoints
+
+- [x] Immutable release/dev configuration, bounded strict API origin/path construction, source-compatible optional native readiness and full-DER SHA-256 pin decisions; 17 portable tests pass. Actual X.509 validation, proxy/PAC and production configuration embedding remain open.
+- [x] Signed-session deadline failsafe with private owner/generation binding, repeat-observation refusal, extension/hold/finishing/probe/hard-bound behavior and clock error handling; 13 signed-envelope/session tests pass. Real OS release is not implemented.
+- [x] Per-process consent policy preserving DKU actions and never forcing polite Connect apps, PID/creation-time matching and consent reset; five portable tests pass. Guard effects remain open.
+- [ ] Native clocks, boot/sign-in identity, process handles and whole-app ownership lease: implemented and cross-compiled, eleven Windows tests awaiting CI.
+- [ ] Win32/WebView2 development host: actual HWND/COM/controller/message loop, offline policy, visible Quit and bounded shutdown implemented; five Windows subprocess tests awaiting CI. All exam-mode integration remains open.
+- [ ] Updated development package: builds all crates, includes the shell, verifies x64 PE/ZIP hashes and records sizes; reviewed but not executed yet. No production installer or updater feed.
+
+Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build started below 2 GiB. Keep dev/test profiles and avoid redundant target builds.
+
+## Round 3 decisions and open problems
+
+- A release config type does not make the executable a release application. Select build flavor at compile time and require embedded trusted config when implementing the production shell. Never feed public page data into the TLS evidence API.
+- Windows `QueryInterruptTime` supplies deadline ticks; `GetTickCount64` supplies the source-compatible native guess clock. Missing registry BootId refuses the local guess clock rather than synthesizing wall-clock authority. Missing boot/sign-in identity is never evidence of reboot.
+- `ApplicationLease` closes races across cooperating Rust hosts only if retained for the entire host lifecycle before replay/create/recovery. It does not exclude C# or harden every same-user namespace race; migration still needs explicit old/new exclusion.
+- Deadline `Release` and process-close decisions require immediate live owner/generation/process-identity rechecks at the eventual OS-effect boundary. The failsafe is never persisted and restarts disarmed until a fresh accepted context.
+- The shell is deliberately an offline development executable, not a partially locked exam browser. It links the WebView2 loader statically and requires Evergreen. Every `WEBVIEW2_*` override is refused. Actual production page/frame provenance, browser policy, lockdown and recovery must be integrated before accepting exam URLs.
+- Shell async shutdown is bounded and callbacks weakly owned; profile removal can still leave a reported temporary directory if browser processes retain files. Complete BrowserProcessExited cleanup, stale-profile sweeping, trusted profile roots and migration remain open.
+- Binding docs now include section Q: default-off per-exam protection, fixed signed deadlines for existing attempts and no release from turning the switch off. Preserve those semantics and explicit `exam_off`/`exam_ended` UX when integrating create errors.
+- No Windows installer/download or idle-memory measurements are available. The next CI artifact reports development executable/ZIP sizes only, which cannot prove the full-app budget.
 
 ## Next run first
 
-1. Read this file, `docs/validation-round-2.md` and `docs/review-round-2.md`; check disk space and run the README checks. Refresh original and round-2 source inventories, including current C# Connect integration and packaging changes.
-2. Have the coordinator checkpoint this work. Do not attempt Git writes in this sandbox. Suggested checkpoints: source/build-profile refresh; native trust/codec; Connect coordinator/driver; protected Windows stores; local server fixtures and evidence.
-3. Execute all Windows adapter tests on an explicitly supplied Windows runner or authorized CI. First inspect ACL-setting access rights, DPAPI provider behavior, file replacement/flush, process-kill gate recovery, registry faults, pending CAS/restart and actual C# record migration. Cross-checks are not substitutes.
-4. Implement release configuration/pins, trusted transport including Windows proxy/PAC behavior, OS clock/boot/session identity, and device identity migration. Bind native-context trust and counted code checks to durable stores and live OS owner; implement registration/retry/recovery ordering before any unlock effect.
-5. Build the Win32/WebView2 host plus guard/watchdog and restoration journal around these boundaries. Preserve all W01-W61 and Connect A-P requirements, including genuine frame provenance, visible Exit/Quit, signed-release timing, old/new process exclusion and emergency restoration.
-6. Integrate `WindowsPendingLeaveStore` with the Connect coordinator, add explicit legacy plaintext migration, network-change/startup replay and actual Windows failure/crash tests. Ensure multiple app instances cannot race creation with another process's new pending leave; store CAS alone does not provide whole-app ownership.
-7. Extend actual server tests to managed exams, OJ registration/release/native exit, real connector/exam pages and browser SSO. Replace simulated native acknowledgment and memory persistence with actual Windows adapters. Then finish installer/Velopack-compatible updater feed, end-to-end review, measured download under 20 MB and host RAM comparison.
+1. Read `ci/LAST-RUN.md` and fix every reported Windows failure before new work. The next checkpoint must run all eleven runtime tests and five shell tests with `FAIRPLAY_REQUIRE_WEBVIEW2=1`, including creation, Quit, early close and real browser load/message. Inspect the development artifact and x64/ZIP hash checks. Do not infer new runtime success from the round-2 checkpoint.
+2. Read `docs/validation-round-3.md`, `review-round-3.md`, `shell-round-3.md`, `windows-runtime-round-3.md` and `config-round-3.md`. Check disk before builds. Refresh source inventories, especially the eleven late changes and newly documented section Q. Commit/push remain coordinator actions only.
+3. Implement production Windows transport with real certificate-chain/hostname/pin enforcement, system proxy/PAC/default credentials, redirect refusal, bounded reads, timeout/cancellation and authenticated time. Connect it to compile-time embedded release config and device identity migration; library policy alone is insufficient.
+4. Build durable lock preparation/recovery and actual keyboard/desktop/process enforcement with a journal and inherited watchdog release channel. Use app ownership, protected stores, held process identity, correct clocks and exact fail-closed registration/release ordering. Preserve current polite-close/hide consent and visible Exit.
+5. Integrate the existing Connect coordinator and Windows pending store into the real host with genuine frame/navigation/challenge provenance, consent UI, ticket-after-lock, Exit/pending-save ordering, network-change replay and old/new process exclusion. Finish native OJ and managed/Canvas/Box/homework modes according to W01–W61 and Connect A–Q.
+6. Complete migration, restoration/crash/restart tests, actual browser/SSO/full-server HTTP+HTTPS flows and managed event/outbox behavior. Then implement compatible Velopack installer/feed and constrained update apply, line-by-line whole-app review, Windows production size under 20 MB and idle host RAM comparison.
+
+Suggested coordinator checkpoints: source/CI evidence refresh; configuration/pins/deadline/consent; Windows runtime ownership; Win32/WebView2 development host; server-switch regression and packaging/handoff. No `STATUS: DONE` until every required acceptance gate passes.

@@ -263,11 +263,16 @@ class Fixture:
         payload = b64(json.dumps({"k": self.kid, "e": exam, "n": b64(secrets.token_bytes(16)), "t": int(time.time()), "o": self.origin}, separators=(",", ":")).encode())
         return f"fpx1.{payload}." + mac(derive(self.secret, b"fairplay-connect v2 exam challenge"), "v2-challenge\n" + payload)
 
-    def attempt(self, exam):
+    def attempt_response(self, exam, device=None):
         challenge = self.challenge(exam)
-        fields, signed = self.sign("attempt", challenge=challenge)
-        ts = fields.pop("ts")
-        status, answer, _ = self.request("/api/device/attempts", {"challenge": challenge, "device_id": self.device, "ts": ts, "signature": signed["signature"]})
+        ts = self.ts()
+        device = self.device if device is None else device
+        signed = self.rust("sign-connect-request", key=self.key, request={"kind": "attempt", "challenge": challenge, "device_id": device, "ts": ts})
+        status, answer, _ = self.request("/api/device/attempts", {"challenge": challenge, "device_id": device, "ts": ts, "signature": signed["signature"]})
+        return status, answer, ts
+
+    def attempt(self, exam):
+        status, answer, ts = self.attempt_response(exam)
         self.check(f"signed attempt creation (HTTP {status})", status == 201 and "ticket_url" not in answer)
         aid, token = answer["attempt_id"], answer["attempt_token"]
         self.rust("verify-connect-attempt", aid=aid, ts=ts, response=answer, key=self.key)
@@ -368,6 +373,43 @@ class Fixture:
         start("/lifecycle/offline", 107_000)
         self.check("new attempt starts only after replay and reports reentry", driver.call("inspect", now_ms=107_000)["reentry"] is True)
 
+    def exam_switch(self, teacher, exam):
+        path = f"/api/connect/exams/{exam['id']}"
+        end = (datetime.now(timezone.utc) + timedelta(minutes=20)).replace(microsecond=0)
+        start = end - timedelta(minutes=10)
+        status, updated, _ = self.request(path, {"starts_at": start.isoformat(), "ends_at": end.isoformat()}, teacher, method="PATCH")
+        self.check("teacher sets exam times through audited API", status == 200 and updated["times_source"] == "teacher")
+        a = self.attempt(exam["key"])
+        answer, nonce, verified = self.state(a)
+        self.check("future start permits creation and signed deadline is capped at teacher end", verified["state"] == "started" and answer["deadline"] == int(end.timestamp()))
+        fields, signed = self.sign("ticket", aid=a["aid"])
+        status, ticket, _ = self.request(f"/api/device/attempts/{a['aid']}/ticket", {"device_id": self.device, "ts": fields["ts"], "locked": True, "signature": signed["signature"]}, self.auth(a))
+        self.check("switch scenario receives locked ticket", status == 200)
+        ticket_value = urllib.parse.parse_qs(urllib.parse.urlsplit(ticket["ticket_url"]).query)["fp_ticket"][0]
+        ref = b64(hashlib.sha256(a["exam"].encode()).digest())[:22]
+        status, redeemed = self.site_call("redeem", {"ticket": ticket_value, "exam": ref})
+        self.check("switch scenario redeems ticket", status == 200)
+        session = {"session": redeemed["session"], "exam": ref}
+        self.check("switch scenario records answers before protection change", self.site_call("progress", session)[0] == 200)
+        status, updated, _ = self.request(path, {"protected": False}, teacher, method="PATCH")
+        self.check("teacher switches off exam protection", status == 200 and updated["protected"] is False)
+        answer, nonce, verified = self.state(a)
+        self.check("turning protection off cannot release an active progressed attempt", verified["state"] == "progress" and self.decision(a, answer, nonce) == "refuse")
+        status, refusal, _ = self.attempt_response(exam["key"], self.device + "-new")
+        self.check("off exam refuses a different device", status == 409 and refusal.get("code") == "exam_off")
+        resumed = self.attempt(exam["key"])
+        self.check("same device reuses its active attempt while protection is off", resumed["aid"] == a["aid"])
+        status, updated, _ = self.request(path, {"protected": True, "starts_at": None, "ends_at": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()}, teacher, method="PATCH")
+        self.check("teacher moves end time for future attempts", status == 200 and updated["protected"] is True)
+        status, refusal, _ = self.attempt_response(exam["key"], self.device + "-late")
+        self.check("past teacher end refuses a new device with exam_ended", status == 409 and refusal.get("code") == "exam_ended")
+        answer, nonce, verified = self.state(resumed)
+        self.check("existing attempt retains its signed original deadline after settings change", verified["state"] == "progress" and answer["deadline"] == int(end.timestamp()) and self.decision(resumed, answer, nonce) == "refuse")
+        status, _ = self.site_call("submitted", {**session, "source": "kit", "event_id": secrets.token_hex(16), "at": datetime.now(timezone.utc).isoformat()})
+        self.check("existing switched attempt still accepts hand-in", status == 200)
+        answer, nonce, verified = self.state(resumed)
+        self.check("only the signed hand-in releases switched attempt", verified["state"] == "submitted" and self.decision(resumed, answer, nonce) == "unlock")
+
     def run(self):
         self.wait()
         status, login, _ = self.request("/api/auth/login", {"username": "owner", "password": self.password})
@@ -380,13 +422,17 @@ class Fixture:
         self.check("connector ping accepted", self.site_call("ping", {"mode": "report", "version": "2.0.0"})[0] == 200)
         self.check("connector self-test accepted", self.site_call("test", {"version": "2.0.0"})[0] == 200)
         teacher = {"Authorization": "Bearer " + login["token"]}
-        keys = ["/exam/progress", "/exam/early", "/exam/offline", "/lifecycle/progress", "/lifecycle/early", "/lifecycle/offline"]
+        keys = ["/exam/progress", "/exam/early", "/exam/offline", "/lifecycle/progress", "/lifecycle/early", "/lifecycle/offline", "/exam/switch"]
         status, catalog, _ = self.request("/api/connect/exams", headers=teacher)
+        switch_exam = None
         if status == 200:
             self.check("connector discovers local fixture exam pages", self.site_call("ping", {"version": "2.0.0", "exam_keys": keys})[0] == 200)
             status, catalog, _ = self.request("/api/connect/exams", headers=teacher)
             exams = [exam for exam in catalog["exams"] if exam["site_origin"] == self.origin and exam["key"] in keys]
             self.check("teacher dashboard lists all fixture exams", status == 200 and len(exams) == len(keys))
+            switch_exam = next(exam for exam in exams if exam["key"] == "/exam/switch")
+            status, refusal, _ = self.attempt_response(switch_exam["key"])
+            self.check("newly discovered exam defaults off and refuses creation", switch_exam["protected"] is False and status == 409 and refusal.get("code") == "exam_off")
             for exam in exams:
                 status, updated, _ = self.request(f"/api/connect/exams/{exam['id']}", {"protected": True}, teacher, method="PATCH")
                 self.check("teacher activates fixture exam protection", status == 200 and updated["protected"] is True)
@@ -457,6 +503,8 @@ class Fixture:
         parsed = self.rust("inspect-update", server=self.base, current="0.8.8", response=update)
         self.check("real update contract and minimum gate", status == 200 and parsed["mandatory"] and parsed["latest"] == "0.9.0" and parsed["setup_sha256"] == "ab" * 32)
         self.lifecycle()
+        if switch_exam is not None:
+            self.exam_switch(teacher, switch_exam)
         return self.results
 
 

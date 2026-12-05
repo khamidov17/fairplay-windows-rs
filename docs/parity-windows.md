@@ -1,5 +1,7 @@
 # Windows parity inventory
 
+Round 3 adds configuration/pin policy, signed-session deadline policy, process-consent policy, Windows runtime ownership/clock/process adapters and an offline Win32/WebView2 host. See [validation-round-3.md](validation-round-3.md) and [source-refresh-round-3.md](source-refresh-round-3.md). These slices do not complete W01, W03, W07, W18, W22, W30, W35 or W37 end to end; their whole-feature boxes stay unchecked.
+
 Round 2 supplements this original baseline with the incoming C# Connect sources/tests and changed packaging evidence in [source-refresh-round-2.md](source-refresh-round-2.md). The original per-file inventory is retained; added files do not imply that WPF integration is complete.
 
 Round 1 source inventory, 2026-12-06. Paths in this document are relative to the read-only `../fairplay-windows` source tree unless another root is named. The actual source version is **0.8.9** (`src/FairPlay.Core/AppConfig.cs`); README's 0.8.8 description is stale. Mac 0.9.0 Connect additions are tracked separately in `parity-connect.md` and must be combined with this inventory. A checkbox means implemented **and tested** in Rust; inventory or a passing portable unit test alone does not establish Windows end-to-end parity.

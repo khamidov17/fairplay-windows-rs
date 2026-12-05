@@ -2,7 +2,7 @@
 
 This repository is an unfinished Rust port of the C# Windows FairPlay application plus Mac 0.9.0 Connect v2 behavior. It is not ready to administer exams.
 
-Implemented components include portable protocol, native-context trust and Connect lifecycle logic; Windows CNG and DPAPI/registry storage adapters; and two development harnesses. The Win32/WebView2 shell, OS lockdown, integrated recovery, runtime updater and installer are not implemented yet. Read [PROGRESS.md](PROGRESS.md) before continuing work.
+Implemented components include portable protocol, native-context trust, Connect lifecycle, configuration/pin policy, deadline and process-consent logic; Windows CNG, DPAPI/registry, clock/process and ownership adapters; two development harnesses; and a Win32/WebView2 offline development shell. Production browser/exam integration, trusted network transport, OS lockdown, integrated recovery, runtime updater and installer remain unfinished. Read [PROGRESS.md](PROGRESS.md) before continuing work.
 
 ## Local validation on the supplied macOS host
 
@@ -15,7 +15,7 @@ The supplied `$CARGO_HOME/bin` toolchain contains the Windows standard library. 
 ./tools/cargo.sh fmt --all -- --check
 ```
 
-On a standard writable Rust setup, use `cargo` directly. Dev/test builds omit debug symbols and incremental output to conserve disk. Windows adapter tests are compiled on macOS but execute only on Windows. They use temporary software-provider keys, files and HKCU test keys and clean up their own artifacts. TPM hardware fallback, ACL/DPAPI and crash recovery still need real Windows validation.
+On a standard writable Rust setup, use `cargo` directly. Dev/test builds omit debug symbols and incremental output to conserve disk. Windows adapter and shell tests are compiled on macOS but execute only on Windows. The coordinator reports that the round-2 Windows checkpoint passed CI; the round-3 runtime and shell additions await the next Windows run. They use temporary software-provider keys, files and HKCU test keys and clean up their own artifacts. TPM hardware fallback, ACL/DPAPI and crash recovery still need real Windows validation.
 
 [Local real-server tests](docs/server-e2e.md) exercise protocol and the stateful Rust coordinator over HTTP and certificate-verified HTTPS. The driver uses simulated lockdown and in-memory pending persistence; it is not a desktop end-to-end test.
 
@@ -35,4 +35,17 @@ On a standard writable Rust setup, use `cargo` directly. Dev/test builds omit de
 - [Source refresh](docs/source-refresh-round-2.md) maps the incoming C# Connect implementation.
 - [Source inventory](docs/source-inventory.tsv) records hashes of the read-only baseline.
 
-The Windows workflow builds, tests and packages a **development harness ZIP** with SHA-256 checksums. It does not publish releases or create an exam installer. Installer/Velopack compatibility, full download size, actual idle host RAM and Windows end-to-end behavior remain required acceptance gates. Public test keys in fixtures are never production configuration.
+The Windows workflow builds and tests all crates, requires the WebView2 runtime for its browser smoke tests, and packages a **development shell and harness ZIP** with x64 PE and SHA-256 verification. It does not publish releases or create an exam installer. Installer/Velopack compatibility, full download size, actual idle host RAM and Windows end-to-end behavior remain required acceptance gates. Public test keys in fixtures are never production configuration.
+
+## Development shell on Windows
+
+Run `fairplay-shell-development.exe` for a native window with a visible Quit button and an offline WebView2 page. It does not connect to an exam server or activate protection. Microsoft Edge WebView2 Evergreen Runtime must already be installed; the static loader is linked into the executable.
+
+`fairplay-shell-development.exe --smoke` performs a bounded browser initialization/navigation/message/teardown check. `--window-smoke` checks native window/Quit handling without a browser runtime. Windows CI sets `FAIRPLAY_REQUIRE_WEBVIEW2=1` so a missing browser runtime fails its tests.
+
+- [Round 3 validation](docs/validation-round-3.md) and [review](docs/review-round-3.md)
+- [Shell foundation](docs/shell-round-3.md)
+- [Configuration and pins](docs/config-round-3.md)
+- [Windows runtime foundations](docs/windows-runtime-round-3.md)
+- [Deadline and process consent](docs/deadline-round-3.md)
+- [Current source refresh](docs/source-refresh-round-3.md)

@@ -432,6 +432,15 @@ impl NativeSession {
         self.accepted.as_ref()
     }
 
+    pub(crate) fn deadline_observation(&self) -> ([u8; 16], Option<(u64, &Context)>) {
+        (
+            self.owner,
+            self.accepted
+                .as_ref()
+                .map(|accepted| (accepted.request.generation, &accepted.context)),
+        )
+    }
+
     pub fn on_hold(&self) -> bool {
         self.accepted.as_ref().is_some_and(|c| {
             c.context.on_hold()

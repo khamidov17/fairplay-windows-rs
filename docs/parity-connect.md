@@ -90,7 +90,9 @@ The Rust client does not implement site-owner dashboards or reverse-proxy learni
 - [ ] P: ticket, beat and leave signature replay resistance for 120 seconds; pending leave signed when delivered; cross-worker replay store.
 - [ ] H and privacy: app uses configured FairPlay server URL only; no Host-derived endpoint, site secret, website answers or login credentials in client logs.
 
-Sources: `server/app/connect/{device,v2,service,allowed}.py`, `server/tools/connect_v2_vectors.py`, `server/tests`, `e2e/connect_v2_e2e.py`, and binding docs sections A–P. Exact local test routes/fixtures need the phase-4 inventory; no server was run in round 1.
+- [ ] Q: new exams default OFF; refusal codes `exam_off`/`exam_ended` create no native lock; teacher end caps the signed new-attempt deadline; OFF or later configuration changes never release or rewrite a surviving attempt, and same-device reuse remains possible. Actual connector protected-key persistence and timed-window behavior need browser/connector tests.
+
+Sources: `server/app/connect/{device,v2,service,allowed,exams}.py`, `server/tools/connect_v2_vectors.py`, `server/tests`, `e2e/connect_v2_e2e.py`, and binding docs sections A–Q. Exact local test routes/fixtures need the phase-4 inventory; no server was run in round 1.
 
 ## Deliberate hardening and evidence limits
 
@@ -108,3 +110,7 @@ Sources: `server/app/connect/{device,v2,service,allowed}.py`, `server/tools/conn
 Independent review found three parity defects before integration: custom-scheme host matching needed case-insensitivity, nested deep-link query extraction needed percent decoding without HTML-form `+` conversion, and SAML form decisions needed an authoritative frame security-origin override rather than the visible frame URL. All three are fixed. `crates/fp-core/tests/review.rs` covers uppercase custom links, preserved literal `+`, about:blank SAML with authoritative exam origin, and opaque security origin refusing borrowed top-page authority. `NavigationAction.source_origin` must be populated from the WebView2 security context when available; an opaque supplied origin intentionally suppresses the source-URL fallback.
 
 Verification in this round: 30 Connect integration tests and four independent review regressions passed on macOS. Native `cargo clippy -p fp-core --all-targets -- -D warnings` passed. Windows target checks are tracked in root PROGRESS.md; no Windows UI, server end-to-end or release acceptance was performed here.
+
+## Round-3 source amendment
+
+The binding docs gained section Q (per-exam protection/times) during this round. See `source-refresh-round-3.md` and `source-drift-round-3-final.tsv`. The real local-server harness now covers teacher API activation and is expanded for off/reuse/end-time cases; full browser/connector/native acceptance remains unchecked.

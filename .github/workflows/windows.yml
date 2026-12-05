@@ -15,6 +15,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
+      FAIRPLAY_REQUIRE_WEBVIEW2: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Prepare stable Rust
@@ -32,10 +33,10 @@ jobs:
         run: cargo check --locked --workspace --all-targets --target x86_64-pc-windows-msvc
       - name: Lint all Windows targets
         run: cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-      - name: Run portable and Windows adapter tests
+      - name: Run portable, Windows adapter and WebView2 smoke tests
         run: cargo test --locked --workspace --target x86_64-pc-windows-msvc
-      - name: Build development harnesses
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p fp-harness --bins
+      - name: Build all Windows crates
+        run: cargo build --locked --release --workspace --target x86_64-pc-windows-msvc
       - name: Package development artifact
         shell: pwsh
         run: ./tools/package-development.ps1

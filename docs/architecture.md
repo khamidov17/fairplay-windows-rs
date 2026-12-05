@@ -1,5 +1,7 @@
 # Native Rust architecture and migration plan
 
+Round-3 implementation note: `fp-windows` now includes CNG, protected stores, native clocks, process watches and an ownership lease. `fp-shell` exists as an offline development-only Win32/WebView2 host. `fp-core` additionally supplies configuration/pin, signed-session deadline and process-consent policy. The runtime flows below remain the target architecture; none of these additions establishes production exam integration. See `PROGRESS.md` for acceptance state.
+
 This is the target architecture derived from the C# 0.8.9 source snapshot and the Mac 0.9.0 Connect requirements. It is a design record, not a claim that all crates or runtime paths already exist. `PROGRESS.md` is the implementation status; `parity-windows.md`, `parity-connect.md` and `parity-protocol.md` supply acceptance criteria.
 
 ## Crates and responsibilities
