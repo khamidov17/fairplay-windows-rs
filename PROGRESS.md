@@ -81,7 +81,7 @@ These checkmarks apply only to the named component and its local tests, not to i
 
 ## Evidence and open problems
 
-Final combined validation: **99 native tests pass**, Windows `check --all-targets` passes, native and Windows `clippy --all-targets -- -D warnings` pass, and formatting passes. The eight Windows-only CNG tests compile but have not run. See `docs/validation-round-1.md` for exact commands and test breakdown; raw logs are under ignored `out/validation/`.
+Final combined validation: **99 native tests pass**, Windows `check --all-targets` passes, native and Windows `clippy --all-targets -- -D warnings` pass, and formatting passes. The native release harness builds and its subprocess smoke test passes. The eight Windows-only CNG tests compile but have not run. See `docs/validation-round-1.md` for exact commands and test breakdown; raw logs are under ignored `out/validation/`.
 
 - Repository was empty at round start; no previous PROGRESS.md.
 - Toolchain observed: cargo 1.100.1; native aarch64-apple-darwin and x86_64-pc-windows-msvc targets installed.
