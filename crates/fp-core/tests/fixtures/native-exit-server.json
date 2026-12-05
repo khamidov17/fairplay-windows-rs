@@ -1,0 +1,33 @@
+{
+ "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+ "codes": {
+  "K7QM3XPA": "183993",
+  "AAAAAAAA": "945528",
+  "23456789": "006420",
+  "ZUWBYEGN": "024024",
+  "WPDKJCBU": "008626"
+ },
+ "verifier": {
+  "lock_id": "K7QM3XPA",
+  "code": "183993",
+  "salt_b64": "AAECAwQFBgcICQoLDA0ODw==",
+  "iterations": 600000,
+  "hash_b64": "pzCRzAgjNbpXxPPDmCPjvvZxcR0KjJdpzjdSY05o4ss="
+ },
+ "message_v2": "fairplay-native-verifier|v2|K7QM3XPA|dev-0123456789|1800000000|AAECAwQFBgcICQoLDA0ODw==|600000|pzCRzAgjNbpXxPPDmCPjvvZxcR0KjJdpzjdSY05o4ss=",
+ "normalize": {
+  "k7qm-3xpa": "K7QM3XPA",
+  "K7QM 3XPA": "K7QM3XPA",
+  "  k7qm3xpa ": "K7QM3XPA",
+  "K7QM3XP": null,
+  "K7QM3XP0": null,
+  "K7QM3XPAA": null,
+  "k7qm_3xpa": "K7QM3XPA",
+  "IOIOIOIO": null
+ },
+ "offline_8digit": {
+  "mac_code": "K7QM3XPA",
+  "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "code": "06710479"
+ }
+}
