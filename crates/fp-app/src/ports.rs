@@ -153,6 +153,25 @@ pub trait Stores: Send + Sync {
     fn pending_leaves(&self) -> Result<Box<dyn PendingLeaveStore + Send>, io::Error>;
     fn outbox(&self) -> Result<Box<dyn outbox::Store + Send>, io::Error>;
     fn native_lock(&self) -> Result<Box<dyn NativeLockStore + Send>, io::Error>;
+    /// Delete the saved native lock record (both copies, then verify it is gone). Called only after an
+    /// authorised native release, or for a lock that never began; never while the PC is locked.
+    fn clear_native_lock(&self) -> Result<(), io::Error>;
+}
+
+/// The updater (`fp_update`). Blocking calls run on a worker thread. The Windows implementation is
+/// `win::WindowsUpdater`; tests fake it.
+pub trait UpdateHost: Send + Sync {
+    fn layout(&self) -> fp_update::paths::Layout;
+    /// Ask the server, download and stage a newer build. `keep_going` turns false when an exam starts.
+    /// `Ok(Some(version))`: a build is staged and verified.
+    fn check_and_stage(
+        &self,
+        context: fp_core::update::UpdateContext,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Result<Option<String>, String>;
+    /// Journal the intent and start the helper; the caller quits right after `Ok`.
+    fn begin_apply(&self, version: &str, context: fp_core::update::UpdateContext) -> Result<(), String>;
+    fn begin_rollback(&self) -> Result<(), String>;
 }
 
 /// Everything the app is given at start.
@@ -166,6 +185,8 @@ pub struct Ports {
     pub state: Arc<dyn StateStore>,
     pub system: Arc<dyn SystemHost>,
     pub stores: Arc<dyn Stores>,
+    /// The updater of an installed copy; `None` for a portable copy (nothing is checked or applied).
+    pub update: Option<Arc<dyn UpdateHost>>,
 }
 
 pub(crate) struct BoxedPending(pub Box<dyn PendingLeaveStore + Send>);

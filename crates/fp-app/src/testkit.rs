@@ -497,6 +497,10 @@ impl Stores for MemStores {
     fn native_lock(&self) -> Result<Box<dyn NativeLockStore + Send>, io::Error> {
         Ok(Box::new(NativeHandle(self.0.clone())))
     }
+    fn clear_native_lock(&self) -> Result<(), io::Error> {
+        self.0.lock().unwrap().native = None;
+        Ok(())
+    }
 }
 
 // ---- the rig ----
@@ -520,6 +524,11 @@ impl Rig {
 
     /// A fresh process on the same disk (state files and stores).
     pub fn with(state: MemState, stores: MemStores) -> Self {
+        Self::with_config(config(), state, stores)
+    }
+
+    /// Like [`Rig::with`] with another build configuration (flows that need their own trust keys).
+    pub fn with_config(cfg: Arc<AppConfig>, state: MemState, stores: MemStores) -> Self {
         let clock = ManualClock::new();
         let net = FakeTransport::default();
         let lock = FakeLock::default();
@@ -536,9 +545,10 @@ impl Rig {
             state: Arc::new(state.clone()),
             system: Arc::new(FakeSystem::default()),
             stores: Arc::new(stores.clone()),
+            update: None,
         };
         Self {
-            app: App::new(config(), ports),
+            app: App::new(cfg, ports),
             clock,
             net,
             lock,

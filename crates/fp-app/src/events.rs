@@ -7,6 +7,7 @@ use crate::app::App;
 impl App {
     /// One event from the shell. Output is collected with [`App::take_output`].
     pub fn handle(&mut self, event: Event) {
+        self.startup_observe(&event);
         match &event {
             Event::Tick => {
                 self.run_due_timers();

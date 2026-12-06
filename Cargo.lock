@@ -345,6 +345,8 @@ dependencies = [
 name = "fp-app"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "ed25519-dalek",
  "fp-core",
  "fp-lockdown",
  "fp-modes",
@@ -357,7 +359,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "time",
  "url",
+ "windows-sys",
  "zeroize",
 ]
 
