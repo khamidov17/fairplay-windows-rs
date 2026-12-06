@@ -23,3 +23,11 @@ fp-windows = { path = "../fp-windows" }
 
 [build-dependencies]
 serde_json.workspace = true
+
+[dev-dependencies]
+p256.workspace = true
+rand_core.workspace = true
+
+[features]
+default = []
+development = []

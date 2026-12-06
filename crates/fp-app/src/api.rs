@@ -108,6 +108,8 @@ pub enum Event {
     /// is an [`ToolbarAction`]; this one is the clipboard/foreground reports the lockdown crate raises.
     /// The shell never sends it; the lockdown callbacks do. Kept here so tests can inject guard events.
     GuardEvent { kind: String, detail: String },
+    /// The invigilator's emergency exit shortcut (Ctrl+Alt+E), raised by the lock's keyboard hook.
+    EmergencyExit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -417,3 +419,62 @@ pub struct Output {
 
 /// A JSON message for the exam page, already in the bridge's shape.
 pub type PageMessage = Value;
+
+/// A synchronous question from a WebView2 callback. Answered at once by [`crate::app::App::query`].
+#[derive(Clone, Debug)]
+pub enum Query {
+    Navigation(NavInfo),
+    FrameNavigation {
+        url: String,
+        source: String,
+    },
+    Resource {
+        url: String,
+        kind: ResourceKind,
+        source: String,
+    },
+    NewWindow {
+        url: String,
+        user_initiated: bool,
+        source: String,
+    },
+    Download {
+        url: String,
+        suggested_name: String,
+        total_bytes: i64,
+    },
+    Permission {
+        origin: String,
+        kind: String,
+    },
+    ExternalScheme {
+        url: String,
+    },
+    /// A TLS error page of a view. `chain` are the SHA-256 digests of the server's certificate chain.
+    Certificate {
+        host: String,
+        chain: Vec<[u8; 32]>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Nav(NavDecision),
+    Allow(bool),
+    NewWindow(NewWindowDecision),
+    Download(DownloadDecision),
+}
+
+impl Answer {
+    /// The answer that refuses everything (the default when no flow owns the view).
+    pub fn deny(query: &Query) -> Self {
+        match query {
+            Query::Navigation(_) => Answer::Nav(NavDecision::Block {
+                notice: String::new(),
+            }),
+            Query::NewWindow { .. } => Answer::NewWindow(NewWindowDecision::Refuse),
+            Query::Download { .. } => Answer::Download(DownloadDecision::Refuse),
+            _ => Answer::Allow(false),
+        }
+    }
+}
