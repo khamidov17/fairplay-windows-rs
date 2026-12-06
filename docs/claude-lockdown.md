@@ -83,11 +83,11 @@ counted by the hook as injected; `Lockdown` subtracts `self_keys`.
 
 - Mac: `cargo test -p fp-lockdown`: 134 portable tests pass. `cargo clippy -p fp-lockdown --all-targets -- -D warnings` clean.
 - Windows target on Mac: `cargo check` / `cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings` clean.
-- Windows (CI, windows-latest): `fp_lockdown` unit tests 164 passed, 0 failed (134 portable + the Windows adapter tests). The same run failed in OTHER crates that this branch does not touch: `fp-shell` `profile::tests::cleanup_unlinks_hard_link_without_overwriting_sibling_data` and four `fp-windows` `transport::tests::*` (TLS / proxy). They fail on the base commit too; they belong to the Codex team.
+- Windows (CI, windows-latest): `fp_lockdown` unit tests 165 passed, 0 failed (134 portable + 31 Windows adapter tests). The same run failed in OTHER crates that this branch does not touch: `fp-shell` `profile::tests::cleanup_unlinks_hard_link_without_overwriting_sibling_data` and four `fp-windows` `transport::tests::*` (TLS / proxy). They fail identically on main (run 47618929314, plus `transport::tests::completed_requests_release_busy_gate_before_sequential_call_returns` there); they belong to the Codex team.
 - Per module (portable): process_guard 24, lockdown 23, hider 12, geometry 12, exam_desktop 9, machine_policy 9,
   polite 8, shell_guard 8, foreground 7, settings 5, accessibility 4, clipboard 4, input_language 4, restore 3,
   session 2.
-- CI run 47622567871 (claude/lockdown): fmt, type-check and clippy for the whole workspace passed; test step red only because of the five foreign tests above.
+- CI run 47622985489 (claude/lockdown, final code; first run 47622567871 identical result): fmt, type-check and clippy for the whole workspace passed; test step red only because of the five foreign tests above.
 
 The workflow runs `cargo test --workspace`, so it covers this crate. Not edited.
 
