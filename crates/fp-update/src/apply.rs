@@ -444,6 +444,13 @@ fn roll_back(
     })
 }
 
+/// Nothing was changed: forget the pending update (the staged files stay for a later try) and start the installed
+/// version again, which must not find a "the updater is busy" journal.
+fn abandon(layout: &Layout, services: &Services<'_>) {
+    let _ = remove_file_if_exists(&layout.journal());
+    let _ = services.launcher.start_app(&layout.main_exe(), &[]);
+}
+
 /// The helper process: swap, start the new version, wait for its health confirmation, roll back when it does not come.
 pub fn run_apply(
     layout: &Layout,
@@ -462,13 +469,14 @@ pub fn run_apply(
         return Ok(Outcome::ParentStillRunning);
     }
     if services.activity.context().may_install().is_err() {
-        let _ = services.launcher.start_app(&layout.main_exe(), &[]);
+        abandon(layout, services);
         return Ok(Outcome::RefusedLocked);
     }
-    let manifest = load_manifest(layout, &journal.to)?;
-    if let Err(error) = verify_tree(&staged_app_dir(layout, &journal.to), &manifest) {
+    let verified = load_manifest(layout, &journal.to)
+        .and_then(|m| verify_tree(&staged_app_dir(layout, &journal.to), &m));
+    if let Err(error) = verified {
         let _ = remove_dir_all_if_exists(&layout.staged(&journal.to));
-        let _ = services.launcher.start_app(&layout.main_exe(), &[]);
+        abandon(layout, services);
         return Err(error);
     }
     journal.state = State::Swapping;
@@ -476,10 +484,7 @@ pub fn run_apply(
     journal.write(layout)?;
     let _ = remove_file_if_exists(&layout.health_file());
     if let Err(error) = swap(layout, &journal.to, services.sleeper) {
-        journal.state = State::Staged;
-        journal.updated = now();
-        let _ = journal.write(layout);
-        let _ = services.launcher.start_app(&layout.main_exe(), &[]);
+        abandon(layout, services);
         return Err(error);
     }
     journal.state = State::Swapped;
@@ -934,7 +939,12 @@ mod tests {
             Outcome::RefusedLocked
         );
         assert_eq!(read(fx.layout.main_exe()), "old shell");
-        assert_eq!(Journal::read(&fx.layout).unwrap().state, State::Staged);
+        // the old app is started again and does not find a "busy" journal
+        assert!(Journal::read(&fx.layout).is_none());
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 201),
+            StartupAction::Proceed
+        );
         assert!(
             l.started
                 .borrow()

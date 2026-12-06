@@ -124,25 +124,33 @@ pub fn install(
     let version_dir = layout.staged(&version);
     remove_dir_all_if_exists(&version_dir)?;
     let app = version_dir.join("app");
-    let manifest: Manifest = extract(
-        Cursor::new(request.payload),
-        Source::Payload,
-        &Expected {
-            version: &version,
-            main_exe: MAIN_EXE,
-        },
-        &app,
-    )?;
-    verify_tree(&app, &manifest)?;
-
-    // 2. Place it: current -> previous, staged -> current (or just staged -> current on a fresh install).
-    fs::create_dir_all(layout.root())?;
     let had_current = layout.current().exists();
-    remove_dir_all_if_exists(&layout.previous())?;
-    if had_current {
-        apply::swap(layout, &version, services.sleeper)?;
-    } else {
-        fs::rename(&app, layout.current())?;
+    let placed = (|| -> Result<()> {
+        let manifest: Manifest = extract(
+            Cursor::new(request.payload),
+            Source::Payload,
+            &Expected {
+                version: &version,
+                main_exe: MAIN_EXE,
+            },
+            &app,
+        )?;
+        verify_tree(&app, &manifest)?;
+        // 2. Place it: current -> previous, staged -> current (or just staged -> current on a fresh install).
+        fs::create_dir_all(layout.root())?;
+        remove_dir_all_if_exists(&layout.previous())?;
+        if had_current {
+            apply::swap(layout, &version, services.sleeper)
+        } else {
+            fs::rename(&app, layout.current()).map_err(Into::into)
+        }
+    })();
+    if let Err(error) = placed {
+        let _ = remove_dir_all_if_exists(&layout.staging());
+        if !had_current {
+            let _ = fs::remove_dir(layout.root());
+        }
+        return Err(error);
     }
 
     // 3. Registration. A failure from here on restores the old folder (or removes the fresh one).
@@ -621,6 +629,43 @@ mod tests {
             Err(UpdateError::Refused(_))
         ));
         assert!(!f.layout.root().exists());
+    }
+
+    #[test]
+    fn a_failed_placement_leaves_no_staging_folder() {
+        let mut f = fx();
+        run(&mut f, "0.9.0", true).unwrap();
+        // a file in the way of the swap makes the second rename impossible
+        fs::create_dir_all(f.layout.previous()).unwrap();
+        let payload = payload_zip("0.9.1");
+        let activity = MarkerActivity {
+            data_dir: f.layout.data_dir(),
+        };
+        // an unreadable payload fails before the swap; staging must not linger
+        let mut services = InstallServices {
+            registry: &mut f.reg,
+            shortcuts: &f.sc,
+            dirs: &PlainDirs,
+            activity: &activity,
+            sleeper: &NoSleep,
+        };
+        let mut broken = payload.clone();
+        let n = broken.len();
+        broken.truncate(n - 30);
+        let r = install(
+            &f.layout,
+            &InstallRequest {
+                payload: &broken,
+                stub: b"x",
+                desktop_shortcut: false,
+                today: "20261206",
+                now_unix: 1,
+            },
+            &mut services,
+        );
+        assert!(r.is_err());
+        assert!(!f.layout.staging().exists());
+        assert_eq!(fs::read(f.layout.main_exe()).unwrap(), b"rust shell 0.9.0");
     }
 
     #[test]
