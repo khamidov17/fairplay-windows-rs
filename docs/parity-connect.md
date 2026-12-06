@@ -1,6 +1,6 @@
 # Mac 0.9.0 Connect parity inventory
 
-Source read on 2026-12-06 from the sibling `fairplay` checkout. Source paths below are relative to that checkout. The binding specification is `docs/connect-v2.md` amended by **all sections A–P** of `docs/connect-v2-security.md`; v1 continues for teacher-owned exams where v2 does not supersede it. This is an implementation checklist, not a claim that the Windows app is ready. An item is checked only for the explicitly named portable behavior implemented and tested here; all native integration and end-to-end work remains unchecked.
+Source read on 2026-12-06 from the sibling `fairplay` checkout. Source paths below are relative to that checkout. The binding specification is `docs/connect-v2.md` amended by **all sections A–Q** of `docs/connect-v2-security.md`; v1 continues for teacher-owned exams where v2 does not supersede it. This is an implementation checklist, not a claim that the Windows app is ready. An item is checked only for the explicitly named portable behavior implemented and tested here; all native integration and end-to-end work remains unchecked.
 
 ## Portable behavior completed in round 1
 
@@ -114,3 +114,12 @@ Verification in this round: 30 Connect integration tests and four independent re
 ## Round-3 source amendment
 
 The binding docs gained section Q (per-exam protection/times) during this round. See `source-refresh-round-3.md` and `source-drift-round-3-final.tsv`. The real local-server harness now covers teacher API activation and is expanded for off/reuse/end-time cases; full browser/connector/native acceptance remains unchecked.
+
+## Round-4 component checkpoint
+
+- [x] Portable generic v1 leave truth table, immutable bounded saved setup, self-start admission and origin-only routing implemented and tested against the current C#/Mac semantics. Eleven tests cover every detection/setup combination, teacher authority requirements, persistence, 64 admission combinations and malformed/routing inputs. See `generic-leave-round-4.md`.
+- [ ] Generic v1 runtime countdowns/Quit sheets, trusted bridge/setup persistence, gentle leave/markers, browser-host wiring and native release remain outstanding. The above component check does not complete the v1 compatibility or full-flow gates.
+
+Round-4 local real-server checks retain simulated lock acknowledgment and in-memory pending storage; they cannot validate the newly added Windows registry journal or standalone certificate verifier.
+
+- [ ] Latest C# unlocked browser parking: Home stops/mutes and hides the browser, refuses while an exam lock is busy, reuses its profile for less than 15 minutes, and wipes it at the 15-minute boundary; exam, preview, reset and app-exit paths also wipe parked views. Hidden pages cannot begin an exam. Loading progress and unparked audio/airspace require Windows UI tests. Sources: `SiteBrowserCoordinator.cs`, `SiteBrowserView.xaml.cs`, `SiteBrowserConnectTests.cs`, `WINDOWS-MANUAL-CHECKS.md`; see `source-drift-round-4-final.tsv`.

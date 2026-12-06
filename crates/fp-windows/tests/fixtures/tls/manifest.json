@@ -1,0 +1,82 @@
+{
+  "bad-signature.der": {
+    "bytes": 496,
+    "pin": "dsAVMgcLnXjPz5tf9OPKwto/1c98DDeU6zVL3ld82XU=",
+    "sha256": "76c01532070b9d78cfcf9b5ff4e3cac2da3fd5cf7c0c3794eb354bde577cd975"
+  },
+  "client-only.der": {
+    "bytes": 493,
+    "pin": "IOO3ix6dTU8vrf+k5zYaBxPbaH4v5orMUrX/x36cLy4=",
+    "sha256": "20e3b78b1e9d4d4f2fadffa4e7361a0713db687e2fe68acc52b5ffc77e9c2f2e"
+  },
+  "constrained.der": {
+    "bytes": 472,
+    "pin": "4HTiH9LOMSfjJJZ3Z5zGLBI1cEGuYyZ/aZLZMw9Zd4o=",
+    "sha256": "e074e21fd2ce3127e3249677679cc62c12357041ae63267f6992d9330f59778a"
+  },
+  "critical.der": {
+    "bytes": 513,
+    "pin": "oLxZ2TvjPEGuYzYCI4wfAawfKrAFvS+ADo7qmxoqBWU=",
+    "sha256": "a0bc59d93be33c41ae633602238c1f01ac1f2ab005bd2f800e8eea9b1a2a0565"
+  },
+  "excluded.der": {
+    "bytes": 494,
+    "pin": "G4MZefmm1OjRMlQMsS7NRZdlK78avVQ+pyQ8ePwPMec=",
+    "sha256": "1b831979f9a6d4e8d132540cb12ecd4597652bbf1abd543ea7243c78fc0f31e7"
+  },
+  "expired.der": {
+    "bytes": 489,
+    "pin": "h+0SlHme4XzeSwNJSzche7235aJKk/jrcOEAQc8WYCI=",
+    "sha256": "87ed1294799ee17cde4b03494b37217bbdb7e5a24a93f8eb70e10041cf166022"
+  },
+  "future.der": {
+    "bytes": 489,
+    "pin": "LSetlrg4mersdYm08LPx4ntcyQCeD9oYiC/rsgD4dv8=",
+    "sha256": "2d27ad96b83899eaec7589b4f0b3f1e27b5cc9009e0fda18882febb200f876ff"
+  },
+  "intermediate.der": {
+    "bytes": 427,
+    "pin": "TaUBunRtli77Pg9Wy8f/k6mv7v+lO6/F/3w7nWQgq3w=",
+    "sha256": "4da501ba746d962efb3e0f56cbc7ff93a9afeeffa53bafc5ff7c3b9d6420ab7c"
+  },
+  "ip.der": {
+    "bytes": 452,
+    "pin": "Gre0txh/mcKx15t7jUm4X+uwgkh8ey9KpJ8CCbkAL1E=",
+    "sha256": "1ab7b4b7187f99c2b1d79b7b8d49b85febb082487c7b2f4aa49f0209b9002f51"
+  },
+  "leaf.der": {
+    "bytes": 496,
+    "pin": "Ja9zOkpFzNMClh+iyZtCKK/u+sRTkJnpqUmvAPxSu/s=",
+    "sha256": "25af733a4a45ccd302961fa2c99b4228afeefac4539099e9a949af00fc52bbfb"
+  },
+  "not-ca-leaf.der": {
+    "bytes": 489,
+    "pin": "ltTtcjmL1mVE1cb43SI3Z514yk5pcp/1AiX+xYdfZAg=",
+    "sha256": "96d4ed72398bd66544d5c6f8dd2237679d78ca4e69729ff50225fec5875f6408"
+  },
+  "not-ca.der": {
+    "bytes": 416,
+    "pin": "nHUAjTZfapulCx+AiQvQ6w/3b7JAYJuxNT/l7pT0auc=",
+    "sha256": "9c75008d365f6a9ba50b1f80890bd0eb0ff76fb240609bb1353fe5ee94f46ae7"
+  },
+  "other-root.der": {
+    "bytes": 438,
+    "pin": "SJBzpaJm7D34jU2pAQOyVCkmzjYHZWZe0pyMkCqMGkc=",
+    "sha256": "489073a5a266ec3df88d4da90103b2542926ce360765665ed29c8c902a8c1a47"
+  },
+  "root-cross-signed.der": {
+    "bytes": 430,
+    "pin": "gESCcWSVjHHRAENQGBOSTNNsdsbnjL4eygIhSsI0m3I=",
+    "sha256": "8044827164958c71d10043501813924cd36c76c6e78cbe1eca02214ac2349b72"
+  },
+  "root.der": {
+    "bytes": 426,
+    "pin": "LMcxnK2uot41nI4+F4hpxbMtiZkcHFbLeeFdKW8f/bI=",
+    "sha256": "2cc7319cadaea2de359c8e3e178869c5b32d89991c1c56cb79e15d296f1ffdb2"
+  },
+  "wildcard.der": {
+    "bytes": 468,
+    "pin": "cmhcD1+vspdCJ6JGd8szRkUVZLH/PL7RKjnQKFOHqHE=",
+    "sha256": "72685c0f5fafb2974227a24677cb3346451564b1ff3cbed12a39d0285387a871"
+  }
+}

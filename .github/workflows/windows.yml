@@ -34,7 +34,7 @@ jobs:
       - name: Lint all Windows targets
         run: cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
       - name: Run portable, Windows adapter and WebView2 smoke tests
-        run: cargo test --locked --workspace --target x86_64-pc-windows-msvc
+        run: cargo test --locked --workspace --no-fail-fast --target x86_64-pc-windows-msvc
       - name: Build all Windows crates
         run: cargo build --locked --release --workspace --target x86_64-pc-windows-msvc
       - name: Package development artifact

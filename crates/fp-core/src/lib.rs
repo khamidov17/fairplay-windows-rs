@@ -11,5 +11,6 @@ pub mod native_lock;
 pub mod native_lock_json;
 pub mod native_trust;
 pub mod process_consent;
+pub mod recovery;
 pub mod transport_policy;
 pub mod update;

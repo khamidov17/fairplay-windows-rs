@@ -1,5 +1,11 @@
+#[cfg(any(windows, test))]
+mod navigation;
+
 #[cfg(windows)]
 mod host;
+
+#[cfg(windows)]
+mod profile;
 
 #[cfg(windows)]
 fn main() {

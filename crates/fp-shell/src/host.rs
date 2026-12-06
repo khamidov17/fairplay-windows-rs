@@ -1,7 +1,8 @@
+use crate::navigation::OfflineNavigation;
+use crate::profile::Profile;
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::{Rc, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::Win32::Foundation::{
@@ -56,44 +57,6 @@ impl Drop for WindowGuard {
     }
 }
 
-struct Profile(PathBuf);
-
-impl Profile {
-    fn new() -> std::io::Result<Self> {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(std::io::Error::other)?
-            .as_nanos();
-        for sequence in 0..10 {
-            let path = std::env::temp_dir().join(format!(
-                "fairplay-rust-development-{}-{stamp}-{sequence}",
-                std::process::id()
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Err(std::io::Error::other(
-            "Cannot create a private development profile",
-        ))
-    }
-}
-
-impl Drop for Profile {
-    fn drop(&mut self) {
-        for _ in 0..20 {
-            match std::fs::remove_dir_all(&self.0) {
-                Ok(()) => return,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
-            }
-        }
-        eprintln!("The temporary development browser profile could not be removed.");
-    }
-}
-
 struct Host {
     hwnd: HWND,
     quit: HWND,
@@ -103,9 +66,12 @@ struct Host {
     window_alive: Cell<bool>,
     pending_environment: Cell<bool>,
     pending_controller: Cell<bool>,
+    browser_exited: Cell<bool>,
     result: Cell<i32>,
     loaded: Cell<bool>,
     message: Cell<bool>,
+    navigation: RefCell<OfflineNavigation>,
+    stage: Cell<&'static str>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
     webview: RefCell<Option<ICoreWebView2>>,
     environment: RefCell<Option<ICoreWebView2Environment>>,
@@ -125,7 +91,8 @@ impl Host {
 
     fn fail(&self, error: Error) {
         eprintln!(
-            "The development web view failed (HRESULT 0x{:08x}).",
+            "The development web view failed at {} (HRESULT 0x{:08x}).",
+            self.stage.get(),
             error.code().0 as u32
         );
         self.finish(1);
@@ -170,9 +137,7 @@ impl Host {
             }
         }
         let webview = self.webview.borrow_mut().take();
-        let environment = self.environment.borrow_mut().take();
         drop(webview);
-        drop(environment);
     }
 }
 
@@ -238,6 +203,7 @@ unsafe extern "system" fn window_proc(
 }
 
 fn start_browser(host: &Rc<Host>, profile: &Profile) -> Result<()> {
+    host.stage.set("environment creation");
     let weak = Rc::downgrade(host);
     let options: ICoreWebView2EnvironmentOptions = CoreWebView2EnvironmentOptions::default().into();
     unsafe {
@@ -246,9 +212,10 @@ fn start_browser(host: &Rc<Host>, profile: &Profile) -> Result<()> {
             .cast::<ICoreWebView2EnvironmentOptions2>()?
             .SetExclusiveUserDataFolderAccess(true)?;
         host.pending_environment.set(true);
+        host.browser_exited.set(false);
         let result = CreateCoreWebView2EnvironmentWithOptions(
             PCWSTR::null(),
-            &HSTRING::from(profile.0.as_os_str()),
+            &HSTRING::from(profile.path().as_os_str()),
             &options,
             &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
                 move |status, environment| {
@@ -256,9 +223,6 @@ fn start_browser(host: &Rc<Host>, profile: &Profile) -> Result<()> {
                         return Ok(());
                     };
                     host.pending_environment.set(false);
-                    if host.stopped.get() {
-                        return Ok(());
-                    }
                     let result = status
                         .and_then(|()| environment.ok_or_else(|| Error::from(E_POINTER)))
                         .and_then(|environment| start_controller(&host, environment));
@@ -277,13 +241,41 @@ fn start_browser(host: &Rc<Host>, profile: &Profile) -> Result<()> {
 }
 
 fn start_controller(host: &Rc<Host>, environment: ICoreWebView2Environment) -> Result<()> {
+    host.stage.set("private controller creation");
     let environment10 = environment.cast::<ICoreWebView2Environment10>()?;
     let weak = Rc::downgrade(host);
-    *host.environment.borrow_mut() = Some(environment);
+    *host.environment.borrow_mut() = Some(environment.clone());
     unsafe {
+        let weak_exit = Rc::downgrade(host);
+        let mut token = 0;
+        environment
+            .cast::<ICoreWebView2Environment5>()?
+            .add_BrowserProcessExited(
+                &BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
+                    if let Some(host) = weak_exit.upgrade() {
+                        host.browser_exited.set(true);
+                        if !host.stopped.get() {
+                            host.stage.set("browser process exit");
+                            host.fail(Error::from(E_FAIL));
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        if host.stopped.get() {
+            let processes = environment
+                .cast::<ICoreWebView2Environment8>()?
+                .GetProcessInfos()?;
+            let mut count = 0;
+            processes.Count(&mut count)?;
+            host.browser_exited.set(count == 0);
+            return Ok(());
+        }
         let options = environment10.CreateCoreWebView2ControllerOptions()?;
         options.SetIsInPrivateModeEnabled(true)?;
         host.pending_controller.set(true);
+        host.browser_exited.set(false);
         let result = environment10.CreateCoreWebView2ControllerWithOptions(
             host.hwnd,
             &options,
@@ -317,6 +309,7 @@ fn start_controller(host: &Rc<Host>, environment: ICoreWebView2Environment) -> R
 }
 
 fn configure_browser(host: &Rc<Host>, controller: ICoreWebView2Controller) -> Result<()> {
+    host.stage.set("browser policy configuration");
     *host.controller.borrow_mut() = Some(controller.clone());
     unsafe {
         controller
@@ -342,6 +335,8 @@ fn configure_browser(host: &Rc<Host>, controller: ICoreWebView2Controller) -> Re
         register_events(host, &webview)?;
         host.layout()?;
         controller.SetIsVisible(true)?;
+        host.stage.set("offline navigation");
+        host.navigation.borrow_mut().arm();
         webview.NavigateToString(&HSTRING::from(if host.mode == Mode::Smoke {
             SMOKE_HOME
         } else {
@@ -361,8 +356,16 @@ fn register_events(host: &Rc<Host>, webview: &ICoreWebView2) -> Result<()> {
                     let mut uri = PWSTR::null();
                     args.Uri(&mut uri)?;
                     let uri = take_pwstr(uri);
+                    let mut id = 0;
+                    args.NavigationId(&mut id)?;
+                    let mut redirected = BOOL(0);
+                    args.IsRedirected(&mut redirected)?;
                     let allowed = weak.upgrade().is_some_and(|host| {
-                        !host.stopped.get() && !host.loaded.get() && uri == "about:blank"
+                        !host.stopped.get()
+                            && host
+                                .navigation
+                                .borrow_mut()
+                                .starting(&uri, id, redirected.as_bool())
                     });
                     args.SetCancel(!allowed)?;
                 }
@@ -446,11 +449,20 @@ fn register_events(host: &Rc<Host>, webview: &ICoreWebView2) -> Result<()> {
                     let result = (|| {
                         let args = args.ok_or_else(|| Error::from(E_POINTER))?;
                         let sender = sender.ok_or_else(|| Error::from(E_POINTER))?;
+                        let mut id = 0;
+                        args.NavigationId(&mut id)?;
+                        if !host.navigation.borrow().owns(id) {
+                            return Ok(());
+                        }
                         let mut success = BOOL(0);
                         args.IsSuccess(&mut success)?;
                         let mut source = PWSTR::null();
                         sender.Source(&mut source)?;
-                        if !success.as_bool() || take_pwstr(source) != "about:blank" {
+                        let source_matches = take_pwstr(source) == "about:blank";
+                        if !success.as_bool() || !source_matches {
+                            let mut status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                            args.WebErrorStatus(&mut status)?;
+                            eprintln!("Offline navigation failed: web_error={}, expected_source={source_matches}.", status.0);
                             return Err(Error::from(E_FAIL));
                         }
                         host.loaded.set(true);
@@ -501,8 +513,15 @@ fn register_events(host: &Rc<Host>, webview: &ICoreWebView2) -> Result<()> {
         )?;
         let weak = Rc::downgrade(host);
         webview.add_ProcessFailed(
-            &ProcessFailedEventHandler::create(Box::new(move |_, _| {
-                if let Some(host) = weak.upgrade() {
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                if let Some(host) = weak.upgrade().filter(|host| !host.stopped.get()) {
+                    host.stage.set("browser process failure");
+                    if let Some(args) = args {
+                        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+                        if args.ProcessFailedKind(&mut kind).is_ok() {
+                            eprintln!("WebView2 process failure kind={}.", kind.0);
+                        }
+                    }
                     host.fail(Error::from(E_FAIL));
                 }
                 Ok(())
@@ -579,9 +598,12 @@ fn create_window(mode: Mode) -> Result<Rc<Host>> {
             window_alive: Cell::new(true),
             pending_environment: Cell::new(false),
             pending_controller: Cell::new(false),
+            browser_exited: Cell::new(true),
             result: Cell::new(1),
             loaded: Cell::new(false),
             message: Cell::new(false),
+            navigation: RefCell::new(OfflineNavigation::default()),
+            stage: Cell::new("native window"),
             controller: RefCell::new(None),
             webview: RefCell::new(None),
             environment: RefCell::new(None),
@@ -607,7 +629,7 @@ fn execute(mode: Mode) -> Result<i32> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let profile = Profile::new().map_err(|_| Error::from(E_FAIL))?;
+    let mut profile = Profile::new().map_err(|_| Error::from(E_FAIL))?;
     let host = create_window(mode)?;
     if mode == Mode::WindowSmoke {
         unsafe {
@@ -622,7 +644,10 @@ fn execute(mode: Mode) -> Result<i32> {
             )?;
         }
     } else {
-        start_browser(&host, &profile)?;
+        profile.browser_requested();
+        if let Err(error) = start_browser(&host, &profile) {
+            host.fail(error);
+        }
         if mode == Mode::CloseDuringInit {
             host.finish(0);
         }
@@ -644,9 +669,14 @@ fn execute(mode: Mode) -> Result<i32> {
     let mut result = host.result.get();
     host.close_browser();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while host.pending_environment.get() || host.pending_controller.get() {
+    while host.pending_environment.get()
+        || host.pending_controller.get()
+        || !host.browser_exited.get()
+    {
         if Instant::now() >= deadline {
-            eprintln!("WebView2 initialization did not acknowledge shutdown within five seconds.");
+            eprintln!(
+                "WebView2 callbacks or browser process did not acknowledge shutdown within five seconds."
+            );
             result = 1;
             break;
         }
@@ -663,9 +693,19 @@ fn execute(mode: Mode) -> Result<i32> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    let browser_stopped = !host.pending_environment.get()
+        && !host.pending_controller.get()
+        && host.browser_exited.get();
     drop(host);
     HOST.with(|slot| *slot.borrow_mut() = Weak::new());
-    drop(profile);
+    match profile.cleanup(browser_stopped) {
+        Ok(()) if mode != Mode::Development => println!("Private profile cleanup passed."),
+        Ok(()) => {}
+        Err(_) => {
+            eprintln!("The private development browser profile could not be safely removed.");
+            result = 1;
+        }
+    }
     Ok(result)
 }
 

@@ -83,13 +83,20 @@ fn private_webview_loads_offline_document_and_receives_ready_message() {
     let output = run("--smoke", false);
     if require_success_or_missing_runtime(&output) {
         assert!(String::from_utf8_lossy(&output.stdout).contains("WebView2 smoke passed:"));
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed.")
+        );
     }
 }
 
 #[test]
 fn closing_during_async_environment_creation_is_safe() {
     let output = run("--close-during-init", false);
-    require_success_or_missing_runtime(&output);
+    if require_success_or_missing_runtime(&output) {
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed.")
+        );
+    }
 }
 
 #[test]

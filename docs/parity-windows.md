@@ -1,5 +1,7 @@
 # Windows parity inventory
 
+Round 4 corrects the development shell startup failure and adds profile ownership/shutdown, Windows certificate validation, policy journal/registry recovery and generic leave policy components. See [validation-round-4.md](validation-round-4.md) and [review-round-4.md](review-round-4.md). No whole-feature parity box is completed by these library and development-host changes.
+
 Round 3 adds configuration/pin policy, signed-session deadline policy, process-consent policy, Windows runtime ownership/clock/process adapters and an offline Win32/WebView2 host. See [validation-round-3.md](validation-round-3.md) and [source-refresh-round-3.md](source-refresh-round-3.md). These slices do not complete W01, W03, W07, W18, W22, W30, W35 or W37 end to end; their whole-feature boxes stay unchecked.
 
 Round 2 supplements this original baseline with the incoming C# Connect sources/tests and changed packaging evidence in [source-refresh-round-2.md](source-refresh-round-2.md). The original per-file inventory is retained; added files do not imply that WPF integration is complete.

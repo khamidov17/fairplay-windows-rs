@@ -1,0 +1,433 @@
+use crate::{
+    protected_file::{self, FileGate, wide},
+    runtime::{ApplicationLease, ProcessWatch},
+};
+use fp_core::recovery::{
+    self, ApplyReport, Journal, MAX_VALUE_BYTES, Owner, OwnerState, Policy, RecoveryBackend,
+    RecoveryError, RegistryValue, RestoreReport,
+};
+use std::{
+    ffi::OsStr,
+    path::PathBuf,
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    },
+    System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegFlushKey, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
+    },
+};
+use zeroize::Zeroizing;
+
+const ENTROPY: &[u8] = b"fairplay-policy-recovery|v1";
+
+pub struct WindowsPolicyJournal<'a> {
+    path: PathBuf,
+    coordination: PathBuf,
+    lease: &'a ApplicationLease,
+    #[cfg(test)]
+    test_root: Option<String>,
+}
+
+impl<'a> WindowsPolicyJournal<'a> {
+    pub fn open(path: PathBuf, lease: &'a ApplicationLease) -> Result<Self, RecoveryError> {
+        let coordination =
+            protected_file::prepare(&path).map_err(|_| RecoveryError::Unavailable)?;
+        Ok(Self {
+            path,
+            coordination,
+            lease,
+            #[cfg(test)]
+            test_root: None,
+        })
+    }
+
+    fn transaction(&self) -> Result<Transaction<'_, 'a>, RecoveryError> {
+        let gate = FileGate::acquire(&self.coordination).map_err(|_| RecoveryError::Unavailable)?;
+        Ok(Transaction {
+            store: self,
+            _gate: gate,
+        })
+    }
+
+    pub fn pending(&self) -> Result<Option<Journal>, RecoveryError> {
+        self.transaction()?.load()
+    }
+
+    pub fn apply(
+        &self,
+        generation: u64,
+        policies: &[Policy],
+    ) -> Result<(Owner, ApplyReport), RecoveryError> {
+        let identity = self.lease.owner();
+        let owner = Owner {
+            pid: identity.pid(),
+            creation_filetime: identity.creation_filetime(),
+            generation,
+        };
+        let report = recovery::apply(&mut self.transaction()?, owner, policies)?;
+        Ok((owner, report))
+    }
+
+    pub fn restore(&self, expected: Owner) -> Result<RestoreReport, RecoveryError> {
+        recovery::restore(&mut self.transaction()?, expected)
+    }
+
+    fn location(&self, policy: Policy) -> Result<(Vec<u16>, Vec<u16>), RecoveryError> {
+        let (subkey, name) = policy.location();
+        #[cfg(test)]
+        let expanded = self
+            .test_root
+            .as_ref()
+            .map(|prefix| format!("{prefix}\\{subkey}"));
+        #[cfg(test)]
+        let subkey = expanded.as_deref().unwrap_or(subkey);
+        Ok((
+            wide(OsStr::new(subkey)).map_err(|_| RecoveryError::Unavailable)?,
+            wide(OsStr::new(name)).map_err(|_| RecoveryError::Unavailable)?,
+        ))
+    }
+}
+
+struct Transaction<'a, 'lease> {
+    store: &'a WindowsPolicyJournal<'lease>,
+    _gate: FileGate,
+}
+
+impl RecoveryBackend for Transaction<'_, '_> {
+    fn load(&mut self) -> Result<Option<Journal>, RecoveryError> {
+        protected_file::read(&self.store.path, ENTROPY)
+            .map_err(|_| RecoveryError::Unavailable)?
+            .map(|bytes| Journal::decode(&bytes))
+            .transpose()
+    }
+
+    fn save(&mut self, journal: &Journal) -> Result<(), RecoveryError> {
+        let bytes = Zeroizing::new(journal.encode()?);
+        protected_file::write(&self.store.path, ENTROPY, &bytes)
+            .map_err(|_| RecoveryError::NotDurable)
+    }
+
+    fn owner_state(&mut self, owner: Owner) -> OwnerState {
+        let current = self.store.lease.owner();
+        if owner.pid == current.pid() && owner.creation_filetime == current.creation_filetime() {
+            return OwnerState::CurrentProcess;
+        }
+        match ProcessWatch::open(owner.pid) {
+            Ok(process) if process.identity().creation_filetime() != owner.creation_filetime => {
+                OwnerState::Dead
+            }
+            Ok(process) => match process.has_exited() {
+                Ok(true) => OwnerState::Dead,
+                Ok(false) => OwnerState::OtherLiveProcess,
+                Err(_) => OwnerState::Unknown,
+            },
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+                    || error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                OwnerState::Dead
+            }
+            Err(_) => OwnerState::Unknown,
+        }
+    }
+
+    fn read_value(&mut self, policy: Policy) -> Result<Option<RegistryValue>, RecoveryError> {
+        let (subkey, name) = self.store.location(policy)?;
+        let Some(key) = open_key(&subkey, false, false)? else {
+            return Ok(None);
+        };
+        let mut kind = 0;
+        let mut length = 0;
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name.as_ptr(),
+                null(),
+                &mut kind,
+                null_mut(),
+                &mut length,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS || length as usize > MAX_VALUE_BYTES {
+            return Err(RecoveryError::Unavailable);
+        }
+        let mut bytes = vec![0; length as usize];
+        let initial_kind = kind;
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name.as_ptr(),
+                null(),
+                &mut kind,
+                bytes.as_mut_ptr(),
+                &mut length,
+            )
+        };
+        if status != ERROR_SUCCESS || length as usize > bytes.len() || kind != initial_kind {
+            return Err(RecoveryError::Unavailable);
+        }
+        bytes.truncate(length as usize);
+        Ok(Some(RegistryValue::new(kind, bytes)?))
+    }
+
+    fn write_value(
+        &mut self,
+        policy: Policy,
+        value: Option<&RegistryValue>,
+    ) -> Result<(), RecoveryError> {
+        let (subkey, name) = self.store.location(policy)?;
+        let Some(key) = open_key(&subkey, value.is_some(), true)? else {
+            return Ok(());
+        };
+        let status = unsafe {
+            match value {
+                Some(value) => RegSetValueExW(
+                    key.0,
+                    name.as_ptr(),
+                    0,
+                    value.kind(),
+                    value.bytes().as_ptr(),
+                    value.bytes().len() as u32,
+                ),
+                None => RegDeleteValueW(key.0, name.as_ptr()),
+            }
+        };
+        if (status != ERROR_SUCCESS && !(value.is_none() && status == ERROR_FILE_NOT_FOUND))
+            || unsafe { RegFlushKey(key.0) } != ERROR_SUCCESS
+        {
+            return Err(RecoveryError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
+struct RegistryKey(HKEY);
+
+impl Drop for RegistryKey {
+    fn drop(&mut self) {
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
+}
+
+fn open_key(
+    subkey: &[u16],
+    create: bool,
+    write: bool,
+) -> Result<Option<RegistryKey>, RecoveryError> {
+    let mut key = null_mut();
+    let access = KEY_QUERY_VALUE | if write { KEY_SET_VALUE } else { 0 };
+    let status = unsafe {
+        if create {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                access,
+                null(),
+                &mut key,
+                null_mut(),
+            )
+        } else {
+            RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, access, &mut key)
+        }
+    };
+    match status {
+        ERROR_SUCCESS => Ok(Some(RegistryKey(key))),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND if !create => Ok(None),
+        _ => Err(RecoveryError::Unavailable),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_core::{OsRng, RngCore};
+    use windows_sys::Win32::System::Registry::RegDeleteTreeW;
+
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct Fixture {
+        directory: PathBuf,
+        registry: String,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let mut bytes = [0; 16];
+            OsRng.try_fill_bytes(&mut bytes).unwrap();
+            let id = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let directory = std::env::temp_dir().join(format!("fairplay-recovery-{id}"));
+            std::fs::create_dir(&directory).unwrap();
+            Self {
+                directory,
+                registry: format!("Software\\FairPlayRustTests\\Recovery\\{id}"),
+            }
+        }
+        fn store<'a>(&self, lease: &'a ApplicationLease) -> WindowsPolicyJournal<'a> {
+            let mut store =
+                WindowsPolicyJournal::open(self.directory.join("journal.dat"), lease).unwrap();
+            store.test_root = Some(self.registry.clone());
+            store
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Ok(key) = wide(OsStr::new(&self.registry)) {
+                unsafe {
+                    RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr());
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    #[test]
+    fn windows_registry_roundtrip_restores_exact_types_and_absence_after_reopen() {
+        let fixture = Fixture::new();
+        let lease = ApplicationLease::acquire(&fixture.directory).unwrap();
+        let store = fixture.store(&lease);
+        let original = RegistryValue::new(7, vec![65, 0, 0, 0, 66, 0, 0, 0, 0, 0]).unwrap();
+        store
+            .transaction()
+            .unwrap()
+            .write_value(Policy::DisableTaskManager, Some(&original))
+            .unwrap();
+        let (owner, report) = store.apply(1, &Policy::ALL).unwrap();
+        assert_eq!(
+            report,
+            ApplyReport {
+                applied: 15,
+                failed: 0
+            }
+        );
+        assert_eq!(store.pending().unwrap().unwrap().pending_count(), 15);
+        drop(store);
+        let reopened = fixture.store(&lease);
+        assert_eq!(
+            reopened.restore(owner).unwrap(),
+            RestoreReport {
+                restored: 15,
+                remaining: 0
+            }
+        );
+        let mut tx = reopened.transaction().unwrap();
+        assert_eq!(
+            tx.read_value(Policy::DisableTaskManager).unwrap(),
+            Some(original)
+        );
+        assert_eq!(tx.read_value(Policy::DisableLockWorkstation).unwrap(), None);
+        assert_eq!(tx.load().unwrap().unwrap().pending_count(), 0);
+    }
+
+    #[test]
+    fn gate_covers_entire_transaction_and_stale_generation_cannot_restore() {
+        let fixture = Fixture::new();
+        let lease = ApplicationLease::acquire(&fixture.directory).unwrap();
+        let store = fixture.store(&lease);
+        let tx = store.transaction().unwrap();
+        assert!(store.pending().is_err());
+        assert!(store.apply(1, &Policy::ALL).is_err());
+        drop(tx);
+        let (owner, _) = store.apply(7, &[Policy::DisableTaskManager]).unwrap();
+        assert_eq!(
+            store.restore(Owner {
+                generation: 8,
+                ..owner
+            }),
+            Err(RecoveryError::OwnerMismatch)
+        );
+        assert_eq!(
+            store.apply(8, &Policy::ALL),
+            Err(RecoveryError::PendingRecovery)
+        );
+        store.restore(owner).unwrap();
+    }
+
+    #[test]
+    fn corrupt_or_wrong_domain_journal_never_changes_registry() {
+        let fixture = Fixture::new();
+        let lease = ApplicationLease::acquire(&fixture.directory).unwrap();
+        let store = fixture.store(&lease);
+        for bytes in [b"{}".as_slice(), b"not-dpapi".as_slice()] {
+            std::fs::write(&store.path, bytes).unwrap();
+            assert!(store.apply(1, &Policy::ALL).is_err());
+            assert!(
+                store
+                    .transaction()
+                    .unwrap()
+                    .read_value(Policy::DisableTaskManager)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        protected_file::write(&store.path, b"another-domain", b"{}").unwrap();
+        assert!(store.pending().is_err());
+        protected_file::write(&store.path, ENTROPY, b"{}").unwrap();
+        assert_eq!(store.pending(), Err(RecoveryError::InvalidJournal));
+    }
+
+    #[test]
+    fn real_process_identity_and_pid_reuse_are_checked() {
+        let fixture = Fixture::new();
+        let lease = ApplicationLease::acquire(&fixture.directory).unwrap();
+        let store = fixture.store(&lease);
+        let current = lease.owner();
+        let owner = Owner {
+            pid: current.pid(),
+            creation_filetime: current.creation_filetime(),
+            generation: 1,
+        };
+        let mut tx = store.transaction().unwrap();
+        assert_eq!(tx.owner_state(owner), OwnerState::CurrentProcess);
+        assert_eq!(
+            tx.owner_state(Owner {
+                creation_filetime: owner.creation_filetime + 1,
+                ..owner
+            }),
+            OwnerState::Dead
+        );
+        let mut child = ChildGuard(
+            std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Start-Sleep -Seconds 30",
+                ])
+                .spawn()
+                .unwrap(),
+        );
+        let watch = ProcessWatch::open(child.0.id()).unwrap();
+        let child_owner = Owner {
+            pid: child.0.id(),
+            creation_filetime: watch.identity().creation_filetime(),
+            generation: 1,
+        };
+        let live = tx.owner_state(child_owner);
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert_eq!(live, OwnerState::OtherLiveProcess);
+        assert_eq!(tx.owner_state(child_owner), OwnerState::Dead);
+    }
+}

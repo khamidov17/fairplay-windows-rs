@@ -2,7 +2,7 @@
 
 This repository is an unfinished Rust port of the C# Windows FairPlay application plus Mac 0.9.0 Connect v2 behavior. It is not ready to administer exams.
 
-Implemented components include portable protocol, native-context trust, Connect lifecycle, configuration/pin policy, deadline and process-consent logic; Windows CNG, DPAPI/registry, clock/process and ownership adapters; two development harnesses; and a Win32/WebView2 offline development shell. Production browser/exam integration, trusted network transport, OS lockdown, integrated recovery, runtime updater and installer remain unfinished. Read [PROGRESS.md](PROGRESS.md) before continuing work.
+Implemented components include portable protocol, native-context trust, Connect lifecycle, configuration/pin policy, deadline, generic leave and process-consent logic; Windows CNG, DPAPI/registry, clock/process, ownership, certificate validation and policy-journal adapters; two development harnesses; and a Win32/WebView2 offline development shell. Production browser/exam integration, trusted network transport, OS lockdown, integrated recovery, runtime updater and installer remain unfinished. Read [PROGRESS.md](PROGRESS.md) before continuing work.
 
 ## Local validation on the supplied macOS host
 
@@ -15,7 +15,7 @@ The supplied `$CARGO_HOME/bin` toolchain contains the Windows standard library. 
 ./tools/cargo.sh fmt --all -- --check
 ```
 
-On a standard writable Rust setup, use `cargo` directly. Dev/test builds omit debug symbols and incremental output to conserve disk. Windows adapter and shell tests are compiled on macOS but execute only on Windows. The coordinator reports that the round-2 Windows checkpoint passed CI; the round-3 runtime and shell additions await the next Windows run. They use temporary software-provider keys, files and HKCU test keys and clean up their own artifacts. TPM hardware fallback, ACL/DPAPI and crash recovery still need real Windows validation.
+On a standard writable Rust setup, use `cargo` directly. Dev/test builds omit debug symbols and incremental output to conserve disk. Windows adapter and shell tests are compiled on macOS but execute only on Windows. The coordinator reports that round-3 CI failed its required WebView2 smoke. Round 4 fixes the startup navigation defect and adds shutdown/profile, TLS and recovery tests; actual Windows confirmation awaits the next coordinator run. They use temporary software-provider keys, files and HKCU test keys and clean up their own artifacts. TPM hardware fallback, ACL/DPAPI and crash recovery still need real Windows validation.
 
 [Local real-server tests](docs/server-e2e.md) exercise protocol and the stateful Rust coordinator over HTTP and certificate-verified HTTPS. The driver uses simulated lockdown and in-memory pending persistence; it is not a desktop end-to-end test.
 
@@ -49,3 +49,9 @@ Run `fairplay-shell-development.exe` for a native window with a visible Quit but
 - [Windows runtime foundations](docs/windows-runtime-round-3.md)
 - [Deadline and process consent](docs/deadline-round-3.md)
 - [Current source refresh](docs/source-refresh-round-3.md)
+
+- [Round 4 validation](docs/validation-round-4.md) and [review](docs/review-round-4.md)
+- [Shell correction and profiles](docs/shell-round-4.md)
+- [Windows certificate verification](docs/tls-round-4.md)
+- [Policy journal and registry recovery](docs/recovery-round-4.md)
+- [Generic leave policy](docs/generic-leave-round-4.md)

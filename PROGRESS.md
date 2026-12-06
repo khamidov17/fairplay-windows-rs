@@ -2,6 +2,35 @@
 
 STATUS: IN PROGRESS
 
+## Round 4 result
+
+Recovered and completed interrupted profile, TLS and recovery work. Corrected the reported WebView2 startup admission defect, added bounded stage diagnostics and browser-exit-aware profile cleanup; implemented native Crypt32 chain/hostname/pin verification, protected policy journals with exact registry restoration, and generic-exam leave/self-start policy. Peer review fixed cleanup reparse races, early-close acknowledgment and stale recovery-generation reuse. **This remains a development shell and component libraries, not an exam-ready application.**
+
+**Validation: 205 native tests pass; all-target Windows check and native/Windows clippy pass with warnings denied; formatting and five Python fixture tests pass. Rebuilt harness/server scenarios pass 76 assertions over HTTP and 76 over certificate-verified HTTPS.** Sixteen deterministic DER fixtures are checked; independent Python chain validation confirms two positive/seven negative cases. See `docs/validation-round-4.md` and `docs/review-round-4.md`.
+
+**Windows CI:** start and final `ci/LAST-RUN.md` still report **failure** for round-3 checkpoint `d2f877cb`, run `47553618071`. Four shell subprocess tests passed; the required real browser test returned `0x80004005`. The startup correction is implemented and cross-checked but requires the next Windows run to confirm resolution. The supplied tail stops before adapter tests/packaging, so those results remain unknown. CI now runs tests with `--no-fail-fast` to collect later-crate evidence while preserving failure status. No GitHub access, commit or push was attempted.
+
+**Source drift:** all 918 round-4 snapshot paths matched at resumed start. Nine changed during the round (C# browser/UI/tests/docs and a server test), recorded in `docs/source-drift-round-4-final.tsv`. Current C# unlocked-browser Home/park/reuse/15-minute wipe behavior is newly recorded as an open parity requirement. The sources used for generic leave, registry policies and pinning did not change in this comparison.
+
+## Round 4 team and component checkpoints
+
+- Shell agent: CI startup correction, protected profiles, shutdown lifecycle and tests; independent TLS review.
+- TLS agent: Crypt32 verifier, deterministic fixtures and tests; independent shell review that found the in-place reparse race.
+- Recovery agent: portable journal/fault tests and Windows backend; independent generic-policy review.
+- Coordinator: source/CI evidence, generic policy/tests, integration, early-close/generation fixes, local server/native/cross-target validation and handoff.
+
+These are component-only gates; the whole parity checklist below stays open.
+
+- [x] Generic v1 immutable leave setup, complete trigger table, prelock escape policy, self-start admission and safe routing: eleven portable tests. No Quit UI, timer, bridge, storage or OS-release integration.
+- [x] Policy journal snapshot-before-effect, exact raw values/absence, owner/generation checks, partial restore and durable retries: thirteen portable fault tests.
+- [x] Offline shell initial-navigation one-shot policy and completion-ID binding: two portable regression tests. This does not confirm the real Windows CI failure is resolved.
+- [ ] Crypt32 server certificate verifier: implemented, seven Windows test functions cross-compile; actual Windows execution and live HTTP transport are pending.
+- [ ] Protected policy-journal Windows registry backend: implemented, four Windows tests cross-compile against isolated test keys; runtime, watchdog and production restoration remain pending.
+- [ ] Protected development profiles/browser-exit shutdown: implemented, four Windows profile tests and five mandatory subprocess tests compile; stricter share-handle and WebView2 runtime behavior await CI.
+- [ ] Complete production transport, configuration embedding, native lock/guard/watchdog and exam-mode host integration remain open.
+
+Round-4 handoff disk: about **8.8 GiB free**; `target` about **638 MiB**, crate cache 234 MiB and `out` 213 MiB. No build began below 2 GiB. No SDK/toolchain/browser-runtime download or commit was attempted.
+
 ## Round 3 result
 
 Implemented an actual offline Win32/WebView2 development host with native Quit, strict startup settings and bounded shutdown; immutable release/development configuration and TLS-pin policy; signed-session deadline recovery and process-consent policies; and Windows sleep-aware clocks, boot/sign-in observations, creation-bound process watches and a cooperative application-ownership lease. Production exam integration, transport, lockdown, guard/watchdog restoration, migration, installer and updater remain missing. This is not an exam-ready app.
@@ -20,11 +49,11 @@ This round extends the tested portable core with signed native-context trust, re
 
 ## Phase plan and status
 
-1. **Inventory refreshed:** `docs/source-snapshot-round-3.tsv`, `source-drift-round-3.tsv` and `source-drift-round-3-final.tsv` track current C# 0.9.0/Mac/server changes. Original inventories are retained. `source-refresh-round-3.md` adds current per-exam switch, polite-close/hide and generic-flow obligations.
-2. **Portable core in progress:** prior crypto/Connect/native trust/storage codec/update/input/event policies plus release/dev configuration, pin decisions, accepted-session deadline and process consent are implemented with portable tests. Production transport, complete managed-exam state/API/bridge/outbox and remaining baseline policies are open.
-3. **Windows foundations in progress:** prior CNG/DPAPI/registry adapters have coordinator-reported CI success. New clock/restart identity/process/ownership adapters and the actual offline Win32/WebView2 host compile and await Windows execution. Real desktop/keyboard/process effects, watchdog/restoration, migration and updater are open.
+1. **Inventory refreshed through round 4:** `docs/source-snapshot-round-4.tsv` and final drift track 918 current paths, including the latest browser-parking obligation. Earlier evidence follows:  `docs/source-snapshot-round-3.tsv`, `source-drift-round-3.tsv` and `source-drift-round-3-final.tsv` track current C# 0.9.0/Mac/server changes. Original inventories are retained. `source-refresh-round-3.md` adds current per-exam switch, polite-close/hide and generic-flow obligations.
+2. **Portable core in progress:** round 4 adds tested generic leave/self-start policy and durable recovery journal logic.  prior crypto/Connect/native trust/storage codec/update/input/event policies plus release/dev configuration, pin decisions, accepted-session deadline and process consent are implemented with portable tests. Production transport, complete managed-exam state/API/bridge/outbox and remaining baseline policies are open.
+3. **Windows foundations in progress:** round 4 adds certificate verification, protected registry recovery and profile lifecycle adapters; their Windows execution remains pending.  prior CNG/DPAPI/registry adapters have coordinator-reported CI success. New clock/restart identity/process/ownership adapters and the actual offline Win32/WebView2 host compile and await Windows execution. Real desktop/keyboard/process effects, watchdog/restoration, migration and updater are open.
 4. **Local real-server slice expanded:** copied actual server HTTP and certificate-verified HTTPS scenarios use the real teacher API. Native acknowledgment and pending storage remain simulated in the harness. No complete native browser/exam/SSO or power-loss/restart flow has run.
-5. **Focused round-3 review complete:** cross-agent review tightened URI authority parsing, deadline authority and shell construction/shutdown/test cleanup. Full application review, installer/feed and measured production download/RAM gates remain open.
+5. **Focused round-4 review complete:** see `docs/review-round-4.md` for cleanup, early-close and generation fixes. Previous round:  cross-agent review tightened URI authority parsing, deadline authority and shell construction/shutdown/test cleanup. Full application review, installer/feed and measured production download/RAM gates remain open.
 
 ## Working constraints
 
@@ -142,11 +171,11 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md` and fix every reported Windows failure before new work. The next checkpoint must run all eleven runtime tests and five shell tests with `FAIRPLAY_REQUIRE_WEBVIEW2=1`, including creation, Quit, early close and real browser load/message. Inspect the development artifact and x64/ZIP hash checks. Do not infer new runtime success from the round-2 checkpoint.
-2. Read `docs/validation-round-3.md`, `review-round-3.md`, `shell-round-3.md`, `windows-runtime-round-3.md` and `config-round-3.md`. Check disk before builds. Refresh source inventories, especially the eleven late changes and newly documented section Q. Commit/push remain coordinator actions only.
-3. Implement production Windows transport with real certificate-chain/hostname/pin enforcement, system proxy/PAC/default credentials, redirect refusal, bounded reads, timeout/cancellation and authenticated time. Connect it to compile-time embedded release config and device identity migration; library policy alone is insufficient.
-4. Build durable lock preparation/recovery and actual keyboard/desktop/process enforcement with a journal and inherited watchdog release channel. Use app ownership, protected stores, held process identity, correct clocks and exact fail-closed registration/release ordering. Preserve current polite-close/hide consent and visible Exit.
-5. Integrate the existing Connect coordinator and Windows pending store into the real host with genuine frame/navigation/challenge provenance, consent UI, ticket-after-lock, Exit/pending-save ordering, network-change replay and old/new process exclusion. Finish native OJ and managed/Canvas/Box/homework modes according to W01–W61 and Connect A–Q.
-6. Complete migration, restoration/crash/restart tests, actual browser/SSO/full-server HTTP+HTTPS flows and managed event/outbox behavior. Then implement compatible Velopack installer/feed and constrained update apply, line-by-line whole-app review, Windows production size under 20 MB and idle host RAM comparison.
+1. Read `ci/LAST-RUN.md` and fix every Windows failure before new work. Confirm the real browser smoke now loads and receives the message, and that profile cleanup, early-close, stricter directory share modes, TLS fixtures and registry-recovery tests actually run. The round-4 workflow uses `--no-fail-fast`; inspect all failures. Do not infer runtime/packaging success from old round-2 success or macOS checks.
+2. Read `docs/validation-round-4.md`, `review-round-4.md`, `shell-round-4.md`, `tls-round-4.md`, `recovery-round-4.md`, `generic-leave-round-4.md` and `source-refresh-round-4.md`. Refresh the 918-path snapshot plus new source files, especially the nine late changes. Current source UI includes parking an unlocked browser for up to 15 minutes; include it in production start-page work. Check disk before builds.
+3. Implement actual production transport: bind native certificate validation to the live TLS connection **before sending credentials**, system proxy/PAC/default proxy credentials, redirects refused, bounded reads, timeout/cancellation and authenticated clock. Standalone TLS verifier completion does not finish W07. Add compile-time embedded release config and device identity migration; fail closed rather than shipping a dev fallback.
+4. Integrate lock preparation, real keyboard/desktop/process effects and guard/watchdog with the durable journal and inherited release channel. Use a single canonical journal path, application lease and increasing live generation. Add reviewed emergency restoration for corrupt/missing journals and old/new app exclusion before enabling effects in the shell. No current policy code is activated by the development shell.
+5. Wire Connect plus protected pending storage into the real browser with authentic frame/navigation/challenge provenance, consent, ticket-after-lock, Exit/pending-save ordering, restart/network replay and verified release. Generic proof enums/setup decoding are not authentication. Complete native OJ, managed/Canvas/Box/homework modes, generic Quit/countdown/gentle leave and the new unlocked-browser lifetime behavior.
+6. Finish migration, full desktop/server HTTP+HTTPS and crash/power-loss flows, managed outbox, compatible installer/updater feed, whole-app review, and measured production download under 20 MB plus host RAM comparison.
 
-Suggested coordinator checkpoints: source/CI evidence refresh; configuration/pins/deadline/consent; Windows runtime ownership; Win32/WebView2 development host; server-switch regression and packaging/handoff. No `STATUS: DONE` until every required acceptance gate passes.
+Coordinator checkpoint suggestions: startup/profile correction; certificate verifier/fixtures; policy journal/registry recovery; generic leave policy; source/CI/validation handoff. Commit/push remain coordinator actions. Keep `STATUS: IN PROGRESS` until every required implementation, runtime and review gate passes.
