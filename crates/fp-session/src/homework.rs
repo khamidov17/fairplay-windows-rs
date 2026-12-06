@@ -548,12 +548,20 @@ impl<S: RememberStore> HomeworkRemember<S> {
 }
 
 /// An in-memory store for tests and for a shell that has no protected store yet.
-#[derive(Debug)]
 pub struct MemoryRememberStore {
     pub working: bool,
     pub fail_load: bool,
     pub token: Option<String>,
     pub name: Option<String>,
+}
+
+impl std::fmt::Debug for MemoryRememberStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryRememberStore")
+            .field("working", &self.working)
+            .field("saved", &self.token.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for MemoryRememberStore {

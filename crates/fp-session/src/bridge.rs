@@ -130,7 +130,7 @@ pub fn state(
 }
 
 /// A parsed inbound message from the page. Unknown/extra fields are ignored.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct InMessage {
     pub action: String,
     /// The message exactly as posted (for the generic-exam and student readers).
@@ -277,6 +277,17 @@ pub fn parse(json: &str) -> Option<InMessage> {
     })
 }
 
+/// The token, session and raw body are secrets: never printed.
+impl std::fmt::Debug for InMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMessage")
+            .field("action", &self.action)
+            .field("attempt_id", &self.attempt_id)
+            .field("offline", &self.offline)
+            .finish_non_exhaustive()
+    }
+}
+
 impl InMessage {
     /// The message body as a JSON value, for the readers that take one (generic exam, student).
     pub fn body(&self) -> Value {
@@ -338,9 +349,15 @@ pub fn nonce_script(bridge_nonce: &str, server: &Url) -> String {
 
 /// The signed-in student's token, as the FairPlay page sends it with `{action:"student", token|null}`.
 /// Memory only: no file, no registry, no log line, no event. Cleared on null, empty or bad input.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct StudentSession {
     value: Mutex<Option<String>>,
+}
+
+impl std::fmt::Debug for StudentSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StudentSession(<hidden>)")
+    }
 }
 
 impl StudentSession {

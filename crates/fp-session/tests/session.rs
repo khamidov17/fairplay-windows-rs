@@ -942,3 +942,18 @@ fn state_reports_update_and_homework_remember() {
     assert_eq!(st["homeworkRemember"]["saved"], true);
     assert_eq!(st["trusted"], true);
 }
+
+#[test]
+fn debug_output_never_contains_the_token() {
+    let mut s = new();
+    let c = msg(
+        &mut s,
+        json!({"action":"lock","attempt_id":"att-001","token":"SECRET-TOKEN","session":"session-0001"}),
+    );
+    let c2 = msg(&mut s, json!({"action":"seal","token":"SECRET-TOKEN"}));
+    s.lock_result(true);
+    let c3 = s.on_guard_event("e", "d", "t");
+    for list in [c, c2, c3] {
+        assert!(!format!("{list:?}").contains("SECRET-TOKEN"));
+    }
+}
