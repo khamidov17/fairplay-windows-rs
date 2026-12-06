@@ -8,7 +8,14 @@ publish.workspace = true
 
 [dependencies]
 fp-core = { path = "../fp-core" }
+fp-session = { path = "../fp-session" }
+fp-update = { path = "../fp-update" }
+base64.workspace = true
+url.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 time.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true

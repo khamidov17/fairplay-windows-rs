@@ -374,10 +374,15 @@ dependencies = [
 name = "fp-harness"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "ed25519-dalek",
  "fp-core",
+ "fp-session",
+ "fp-update",
  "serde",
  "serde_json",
  "time",
+ "url",
  "zeroize",
 ]
 
