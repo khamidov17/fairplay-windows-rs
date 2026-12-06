@@ -56,6 +56,7 @@ impl AccessibilityKeys {
         // A C# leftover holds the true original: put it back first so it is what gets journaled.
         if let Err(error) = self.journal.restore_legacy() {
             (self.log)("lock", &format!("accessibility legacy journal: {error:?}"));
+            return false;
         }
         let generation = self.generation.load(Ordering::SeqCst).max(1);
         let mut result = self.journal.disable(generation);
@@ -74,19 +75,31 @@ impl AccessibilityKeys {
 
     /// Put the journaled hotkeys back. Safe to call any time. A journal that could not be
     /// applied stays for the next attempt.
-    pub fn restore(&self) {
-        if let Err(error) = self.journal.restore_legacy() {
-            (self.log)("lock", &format!("accessibility legacy journal: {error:?}"));
-        }
+    pub fn restore(&self) -> bool {
+        let legacy_clean = match self.journal.restore_legacy() {
+            Ok(_) => true,
+            Err(error) => {
+                (self.log)("lock", &format!("accessibility legacy journal: {error:?}"));
+                false
+            }
+        };
         let had = self.journal.has_pending();
-        match self.journal.recover_stale() {
-            Ok(()) if had => (self.log)("lock", "accessibility hotkeys restored"),
-            Ok(()) => {}
-            Err(error) => (self.log)(
-                "lock",
-                &format!("accessibility hotkeys not restored yet: {error:?}"),
-            ),
-        }
+        let clean = match self.journal.recover_stale() {
+            Ok(()) => {
+                if had {
+                    (self.log)("lock", "accessibility hotkeys restored");
+                }
+                !self.journal.has_pending()
+            }
+            Err(error) => {
+                (self.log)(
+                    "lock",
+                    &format!("accessibility hotkeys not restored yet: {error:?}"),
+                );
+                false
+            }
+        };
+        legacy_clean && clean
     }
 
     pub fn has_leftover(&self) -> bool {
@@ -104,8 +117,8 @@ impl SystemSettings for Settings {
     fn disable_accessibility_hotkeys(&self) -> bool {
         self.keys.disable_hotkeys()
     }
-    fn restore_accessibility_hotkeys(&self) {
-        self.keys.restore();
+    fn restore_accessibility_hotkeys(&self) -> bool {
+        self.keys.restore()
     }
     fn apply_machine_policy(&self) -> bool {
         self.machine.apply()
@@ -245,10 +258,10 @@ mod tests {
         *fake.refuse_set.lock().unwrap() = true;
         assert!(!keys.disable_hotkeys());
         assert!(keys.has_leftover(), "journaled before the attempt");
-        keys.restore();
+        assert!(!keys.restore());
         assert!(keys.has_leftover(), "could not set: kept for the next try");
         *fake.refuse_set.lock().unwrap() = false;
-        keys.restore();
+        assert!(keys.restore());
         assert!(!keys.has_leftover());
         assert_eq!(fake.keys(), [true; 3]);
     }
@@ -267,6 +280,16 @@ mod tests {
             [true, false, true],
             "the TRUE original survived"
         );
+    }
+
+    #[test]
+    fn failed_legacy_restoration_refuses_new_effects_and_new_journal() {
+        let (fake, keys, _) = rig([false; 3]);
+        *fake.legacy.lock().unwrap() = Some([true; 3]);
+        *fake.refuse_set.lock().unwrap() = true;
+        assert!(!keys.disable_hotkeys());
+        assert!(fake.snapshot.lock().unwrap().is_none());
+        assert_eq!(fake.keys(), [false; 3]);
     }
 
     #[test]

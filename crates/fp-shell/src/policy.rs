@@ -17,7 +17,9 @@ use url::Url;
 
 /// How a view makes the policy of each pane it opens (a tab asks for its own kind).
 #[derive(Clone)]
-pub struct Rules(pub Rc<dyn Fn(TabKind, Rc<Cell<usize>>) -> Box<dyn PanePolicy>>);
+pub struct Rules(pub Rc<PolicyFactory>);
+
+type PolicyFactory = dyn Fn(TabKind, Rc<Cell<usize>>) -> Box<dyn PanePolicy>;
 
 impl Rules {
     /// `make(kind, open_tabs)`: the policy of a pane of that kind; `open_tabs` is the live tab count of the view.
@@ -116,6 +118,16 @@ pub enum PolicyEvent {
 }
 
 pub trait PanePolicy {
+    fn download(&mut self, _url: &str, _name: &str, _total: i64) -> fp_app::api::DownloadDecision {
+        fp_app::api::DownloadDecision::Refuse
+    }
+    fn download_finished(&mut self, _id: u64, _ok: bool) {}
+    fn document_scripts(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn committed_script(&mut self, _url: &str) -> Option<String> {
+        None
+    }
     fn navigation(&mut self, n: &NavInfo) -> NavVerdict;
     fn frame_navigation(&mut self, n: &NavInfo) -> bool;
     /// False: answer the request with 403.
@@ -746,7 +758,9 @@ mod tests {
         assert_eq!(ExamNavigator::kind_of(&n, true), NavigationKind::WindowOpen);
     }
 
-    fn mode(locked: bool) -> (Rc<RefCell<ModePolicy>>, Rc<Cell<bool>>, Rc<Cell<usize>>) {
+    type ModeFixture = (Rc<RefCell<ModePolicy>>, Rc<Cell<bool>>, Rc<Cell<usize>>);
+
+    fn mode(locked: bool) -> ModeFixture {
         let policy = ModePolicy::new(false, true, std::sync::Arc::new(|| 1_000));
         (
             Rc::new(RefCell::new(policy)),

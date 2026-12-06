@@ -453,9 +453,12 @@ dependencies = [
 name = "fp-shell"
 version = "0.1.0"
 dependencies = [
+ "fp-app",
  "fp-core",
+ "fp-lockdown",
  "fp-modes",
  "fp-session",
+ "fp-update",
  "fp-windows",
  "serde_json",
  "url",

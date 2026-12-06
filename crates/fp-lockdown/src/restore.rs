@@ -23,6 +23,8 @@ pub struct RestoreOutcome {
     pub windows_shown: usize,
     /// Registry policies fully restored (or none were pending).
     pub registry_clean: bool,
+    pub accessibility_clean: bool,
+    pub shell_clean: bool,
     /// Machine policy fully restored (or none was journaled).
     pub machine_clean: bool,
     /// A registry journal was pending before this restore.
@@ -32,7 +34,7 @@ pub struct RestoreOutcome {
 impl RestoreOutcome {
     /// Nothing is left to restore.
     pub fn clean(&self) -> bool {
-        self.registry_clean && self.machine_clean
+        self.registry_clean && self.machine_clean && self.accessibility_clean && self.shell_clean
     }
 
     /// Something was applied by an earlier run (the caller may tell the teacher).
@@ -55,23 +57,38 @@ impl Restorer {
             || self.dir.join(hider::FILE_NAME).exists();
         let registry_was_pending = guarded(false, || self.registry.has_pending());
 
-        guarded((), || {
-            shell_guard::restore_taskbars(&self.dir, &*self.desktop, &*self.log)
+        let taskbars_clean = guarded(false, || {
+            shell_guard::restore_taskbars(&self.dir, &*self.desktop, &*self.log);
+            !self
+                .dir
+                .join(shell_guard::FLAG_FILE)
+                .try_exists()
+                .unwrap_or(true)
         });
-        let windows_shown = guarded(0, || hider::restore_from_file(&self.dir, &*self.desktop));
-        guarded((), || self.settings.restore_accessibility_hotkeys());
+        let (windows_shown, windows_clean) = guarded((0, false), || {
+            let shown = hider::restore_from_file(&self.dir, &*self.desktop);
+            (
+                shown,
+                !self.dir.join(hider::FILE_NAME).try_exists().unwrap_or(true),
+            )
+        });
+        let accessibility_clean = guarded(false, || self.settings.restore_accessibility_hotkeys());
         let machine_clean = guarded(false, || self.settings.restore_machine_policy());
         let registry_clean = guarded(false, || self.registry.restore());
         if windows_shown > 0 {
-            (self.log)(
-                "shell",
-                &format!("restored {windows_shown} hidden windows from a previous run"),
-            );
+            guarded((), || {
+                (self.log)(
+                    "shell",
+                    &format!("restored {windows_shown} hidden windows from a previous run"),
+                )
+            });
         }
         RestoreOutcome {
             shell_was_changed,
             windows_shown,
             registry_clean,
+            accessibility_clean,
+            shell_clean: taskbars_clean && windows_clean,
             machine_clean,
             registry_was_pending,
         }
@@ -105,13 +122,14 @@ mod tests {
         }
     }
 
-    struct Set(Arc<Order>, bool);
+    struct Set(Arc<Order>, bool, bool);
     impl SystemSettings for Set {
         fn disable_accessibility_hotkeys(&self) -> bool {
             true
         }
-        fn restore_accessibility_hotkeys(&self) {
+        fn restore_accessibility_hotkeys(&self) -> bool {
             self.0.0.lock().unwrap().push("a11y");
+            self.2
         }
         fn apply_machine_policy(&self) -> bool {
             false
@@ -136,7 +154,7 @@ mod tests {
         let r = Restorer {
             dir: temp_dir("restore"),
             desktop: desktop.clone(),
-            settings: Arc::new(Set(order.clone(), machine_ok)),
+            settings: Arc::new(Set(order.clone(), machine_ok, true)),
             registry: Arc::new(Reg(order.clone(), pending, registry_ok)),
             log: crate::events::null_log(),
         };
@@ -172,6 +190,23 @@ mod tests {
         let tb = calls.iter().position(|c| c == "show 500").unwrap();
         let win = calls.iter().position(|c| c == "shown_na 50").unwrap();
         assert!(tb < win);
+    }
+
+    #[test]
+    fn incomplete_accessibility_or_shell_restore_is_not_reported_clean() {
+        let (mut r, order, desktop) = restorer(false, true, true);
+        r.settings = Arc::new(Set(order.clone(), true, false));
+        let out = r.restore_all();
+        assert!(!out.accessibility_clean && !out.clean());
+        assert!(out.registry_clean && out.machine_clean && out.shell_clean);
+        r.settings = Arc::new(Set(order, true, true));
+        std::fs::write(r.dir.join(shell_guard::FLAG_FILE), "x").unwrap();
+        desktop.with(|state| state.refuse_show = true);
+        let out = r.restore_all();
+        assert!(!out.shell_clean && !out.clean());
+        assert!(r.dir.join(shell_guard::FLAG_FILE).exists());
+        desktop.with(|state| state.refuse_show = false);
+        assert!(r.restore_all().clean());
     }
 
     #[test]

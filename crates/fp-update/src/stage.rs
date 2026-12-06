@@ -46,6 +46,9 @@ pub fn download_and_stage(
     dirs: &dyn SecureDirs,
     options: &mut Options<'_>,
 ) -> Result<StagedUpdate> {
+    if !crate::paths::valid_version_component(&found.version) {
+        return Err(UpdateError::BadFeed("invalid version directory"));
+    }
     if !is_newer(&found.version, current_version) {
         return Err(UpdateError::NotNewer);
     }

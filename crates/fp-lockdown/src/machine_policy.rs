@@ -68,7 +68,15 @@ impl MachinePolicy {
             return false;
         }
         let path = self.path();
-        if !path.exists() {
+        if path.exists() {
+            if crate::journal::read(&path, 4096)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Journal>(&bytes).ok())
+                .is_none()
+            {
+                return false;
+            }
+        } else {
             // Keep the TRUE original if a previous run left a journal.
             let Ok(prior) = self.backend.read() else {
                 return false;
@@ -77,9 +85,8 @@ impl MachinePolicy {
                 existed: prior.existed,
                 prior: prior.dword,
             };
-            let _ = std::fs::create_dir_all(&self.dir);
-            let written =
-                serde_json::to_vec(&journal).is_ok_and(|json| std::fs::write(&path, json).is_ok());
+            let written = serde_json::to_vec(&journal)
+                .is_ok_and(|json| crate::journal::write(&path, &json).is_ok());
             if !written {
                 // Never change the machine without a journal to undo it.
                 return false;
@@ -101,7 +108,7 @@ impl MachinePolicy {
         if !self.backend.is_elevated() {
             return false;
         }
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(bytes) = crate::journal::read(&path, 4096) else {
             return false;
         };
         let Ok(journal) = serde_json::from_slice::<Journal>(&bytes) else {
@@ -184,6 +191,16 @@ mod tests {
             MachinePolicy::new(dir.clone(), fake.clone(), crate::events::null_log()),
             dir,
         )
+    }
+
+    #[test]
+    fn corrupt_existing_journal_refuses_a_new_machine_policy_effect() {
+        let fake = Fake::new(true, Some(9));
+        let (policy, directory) = policy(&fake);
+        std::fs::write(directory.join(FILE_NAME), b"broken").unwrap();
+        assert!(!policy.apply());
+        assert_eq!(*fake.current.lock().unwrap(), Some(9));
+        assert_eq!(std::fs::read(directory.join(FILE_NAME)).unwrap(), b"broken");
     }
 
     #[test]

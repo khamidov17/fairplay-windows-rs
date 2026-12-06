@@ -42,7 +42,7 @@ use fp_core::outbox::Outbox;
 use fp_core::process_policy::{AllowedApps, TeacherAllowedApps};
 use fp_modes::mode::{LockPhase, ModePolicy, NOTICE_NOT_ALLOWED};
 use fp_modes::navigation;
-use fp_session::bridge::{self, InMessage, actions, types};
+use fp_session::bridge::{self, actions, types};
 use fp_session::device_test::{self, EndReason, PracticeVerdict};
 use fp_session::exit::OfflineExit;
 use fp_session::session::{Command, PageSource, Session};
@@ -100,6 +100,7 @@ pub(crate) struct ServerState {
     pub(crate) last_gone_check: Option<Duration>,
     pub(crate) last_approval: Option<String>,
     pub(crate) sealed: Vec<SealedRecord>,
+    pub(crate) sealed_available: bool,
     pub(crate) upload_busy: bool,
     pub(crate) upload_next: Duration,
     /// A response carried the server's `Date` (the seal says whether its time is the server's).
@@ -122,6 +123,8 @@ impl ServerState {
         let now_fn: NowFn = Box::new(move || base + clock.mono());
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
+        let sealed = crate::server_net::load_sealed(ports);
+        let sealed_available = sealed.is_ok();
         Self {
             session: Session::new(cfg.server_url().clone(), APP_VERSION),
             managed: cfg.managed_session(&device).ok(),
@@ -145,7 +148,8 @@ impl ServerState {
             exit_busy: false,
             last_gone_check: None,
             last_approval: None,
-            sealed: crate::server_net::load_sealed(ports),
+            sealed: sealed.unwrap_or_default(),
+            sealed_available,
             upload_busy: false,
             upload_next: Duration::ZERO,
             clock_seen: false,
@@ -159,7 +163,8 @@ impl ServerState {
 
 pub(crate) fn is_server(cfg: &AppConfig, url: &Url) -> bool {
     let server = cfg.server_url();
-    url.host_str().is_some_and(|host| Some(host) == server.host_str())
+    url.host_str()
+        .is_some_and(|host| Some(host) == server.host_str())
         && url.port_or_known_default() == server.port_or_known_default()
         && url.scheme() == server.scheme()
 }
@@ -292,6 +297,17 @@ impl App {
                 }
             }
             Event::EmergencyExit => self.server_prompt_exit(),
+            Event::BrowserWindow {
+                class,
+                owned_by_browser,
+                children,
+                handle,
+            } if self.lock_held() => {
+                let children: Vec<&str> = children.iter().map(String::as_str).collect();
+                if fp_modes::dialog::should_close(class, *owned_by_browser, &children) {
+                    self.emit(UiCommand::CloseWindow { handle: *handle });
+                }
+            }
             Event::NetworkChanged { available: true } => {
                 self.srv.upload_next = Duration::ZERO;
                 self.server_flush_outbox();
@@ -370,6 +386,17 @@ impl App {
     }
 
     fn server_page_message(&mut self, view: ViewId, json: &str, source: &str) {
+        let parsed = bridge::parse(json);
+        if !self.srv.session.exam_locked()
+            && parsed.as_ref().is_some_and(|message| {
+                matches!(message.action.as_str(), actions::LOCK | actions::PRE_LOCK)
+            })
+            && fp_core::uri::parse_url(source).is_some_and(|url| is_server(&self.cfg, &url))
+            && !self.update_exam_allowed()
+        {
+            self.server_send(json!({"type":types::LOCK_FAILED,"reason":"update_required"}));
+            return;
+        }
         self.srv.view = Some(view);
         if bridge::parse(json).is_some_and(|message| message.action == actions::HELLO) {
             self.server_nonce(view);
@@ -417,6 +444,14 @@ impl App {
                 ResourceKind::Subresource => true,
                 ResourceKind::Frame => self.server_frame_ok(url),
             }),
+            Query::Permission { origin, kind } if kind == "file-picker" => {
+                let from_server =
+                    fp_core::uri::parse_url(origin).is_some_and(|url| is_server(&self.cfg, &url));
+                Answer::Allow(fp_modes::file_access::picker_allowed(
+                    self.lock_held(),
+                    from_server,
+                ))
+            }
             _ => Answer::deny(query),
         }
     }
@@ -440,7 +475,10 @@ impl App {
             return NavDecision::Allow;
         }
         if matches!(url.scheme(), "about" | "data") {
-            self.server_guard(kinds::BLOCKED_NAVIGATION, &format!("{}: page", url.scheme()));
+            self.server_guard(
+                kinds::BLOCKED_NAVIGATION,
+                &format!("{}: page", url.scheme()),
+            );
             return block("");
         }
         let on_server = is_server(&self.cfg, &url);
@@ -776,7 +814,10 @@ impl App {
             move || lock.quit_apps(Duration::from_millis(5500)),
             |app, still| {
                 app.srv.quit_busy = false;
-                app.log("check", format!("quitApps: still running {}", still.join(", ")));
+                app.log(
+                    "check",
+                    format!("quitApps: still running {}", still.join(", ")),
+                );
                 app.server_send(json!({"type": types::APPS_QUIT, "still_running": still}));
             },
         );

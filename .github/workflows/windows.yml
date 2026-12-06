@@ -11,7 +11,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
@@ -56,6 +56,30 @@ jobs:
           retention-days: 14
       - name: Build all Windows crates
         run: cargo build --locked --release --workspace --target x86_64-pc-windows-msvc
+      - name: Package native installer validation artifact
+        id: native_package
+        shell: pwsh
+        run: ./packaging/build.ps1 -Version 0.9.0 -BuildProfile release -SkipBuild -SkipVelopack
+      - name: Verify native package download budget
+        shell: pwsh
+        run: ./packaging/size-report.ps1
+      - name: Test packaged install and uninstall
+        shell: pwsh
+        run: ./packaging/test-install-ci.ps1
+      - name: Preserve native package and install evidence
+        if: always() && steps.native_package.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fairplay-native-installer-validation-windows-x64
+          path: |
+            out/packaging/FairPlay-Windows-Setup.exe
+            out/packaging/FairPlay-Windows.zip
+            out/packaging/SHA256SUMS.txt
+            out/packaging/package-report.json
+            out/packaging/size-report.*
+            out/validation/install-ci.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Package development artifact
         id: development_package
         shell: pwsh

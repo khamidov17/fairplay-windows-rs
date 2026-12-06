@@ -53,7 +53,10 @@ impl StateStore for WinStateStore {
         let path = self.file(name)?;
         match std::fs::metadata(&path) {
             Ok(meta) if meta.len() > MAX_STATE_BYTES => {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "state file too large"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "state file too large",
+                ));
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -70,7 +73,10 @@ impl StateStore for WinStateStore {
         use std::io::Write;
         let path = self.file(name)?;
         if bytes.len() as u64 > MAX_STATE_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "state file too large"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "state file too large",
+            ));
         }
         std::fs::create_dir_all(&self.dir)?;
         let temp = self.dir.join(format!("{name}.{}.tmp", std::process::id()));
@@ -126,6 +132,18 @@ impl Stores for WinStores {
         Ok(Box::new(
             WindowsOutboxStore::open(self.dir.join(OUTBOX_FILE)).map_err(other)?,
         ))
+    }
+
+    fn clear_native_lock(&self) -> Result<(), io::Error> {
+        let mut store =
+            WindowsNativeLockStore::open(self.dir.join(NATIVE_LOCK_FILE), NATIVE_LOCK_SUBKEY)
+                .map_err(other)?;
+        let monotonic = native_guess_clock().ok_or_else(|| other(StoreError))?;
+        store
+            .transaction(now_ms(), monotonic)
+            .map_err(other)?
+            .clear()
+            .map_err(other)
     }
 
     fn native_lock(&self) -> Result<Box<dyn NativeLockStore + Send>, io::Error> {

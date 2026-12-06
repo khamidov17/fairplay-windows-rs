@@ -31,9 +31,11 @@ pub struct WinTransport {
 impl WinTransport {
     pub fn new(config: &AppConfig) -> Result<Self, TransportError> {
         let clients = match config {
-            AppConfig::Release(release) => {
-                Clients::Release((0..POOL).map(|_| ApiClient::from_release(release)).collect())
-            }
+            AppConfig::Release(release) => Clients::Release(
+                (0..POOL)
+                    .map(|_| ApiClient::from_release(release))
+                    .collect(),
+            ),
             AppConfig::Development(development) => Clients::Development(
                 (0..POOL)
                     .map(|_| DevelopmentApiClient::from_development(development))
@@ -64,7 +66,10 @@ impl WinTransport {
     }
 
     fn give_back(&self, index: usize) {
-        self.free.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+        self.free
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(index);
         self.freed.notify_one();
     }
 

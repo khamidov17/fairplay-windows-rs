@@ -73,6 +73,13 @@ pub trait LockHost: Send + Sync {
     /// At every launch before anything locks.
     fn recover_on_start(&self) -> RecoverReport;
     fn lock(&self, options: LockOptions) -> Result<(), LockError>;
+    fn lock_with_generation(
+        &self,
+        options: LockOptions,
+        _generation: u64,
+    ) -> Result<(), LockError> {
+        self.lock(options)
+    }
     /// Take the lock off. Only an authorised release; the real adapter never unlocks from `Drop`.
     fn unlock(&self, authority: ReleaseAuthority);
     fn is_locked(&self) -> bool;
@@ -167,10 +174,14 @@ pub trait UpdateHost: Send + Sync {
     fn check_and_stage(
         &self,
         context: fp_core::update::UpdateContext,
-        keep_going: &dyn Fn() -> bool,
+        keep_going: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<String>, String>;
     /// Journal the intent and start the helper; the caller quits right after `Ok`.
-    fn begin_apply(&self, version: &str, context: fp_core::update::UpdateContext) -> Result<(), String>;
+    fn begin_apply(
+        &self,
+        version: &str,
+        context: fp_core::update::UpdateContext,
+    ) -> Result<(), String>;
     fn begin_rollback(&self) -> Result<(), String>;
 }
 

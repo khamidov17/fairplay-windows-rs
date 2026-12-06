@@ -2,6 +2,16 @@
 
 STATUS: IN PROGRESS
 
+## Round 7 underway
+
+The merged workspace now has ten crates, including the other team's app, lockdown, session, modes and updater. The latest coordinator CI report at round start is failure `47628203796`, checkpoint `ff833efd0b99d0abaf95f7da57c4cafb0cd1d485`: formatting stopped the job before compilation/tests. The merged app also lacked `win/updater.rs`; the harness used deleted polling types. These are being repaired before new parity claims.
+
+Four available runtime slots are occupied by the coordinator (workspace/CI, updater review, packaging, server fixtures), app integration, shell integration, and independent lockdown/recovery review. The original sources remain read-only. All 934 existing inventory paths match the round-6 snapshot; `docs/source-snapshot-round-7.tsv` records the refreshed evidence. No claim is made about paths outside that inventory.
+
+Initial inspection found substantial incomplete merged work: the `fairplay` executable uses `StandaloneBrain`, the app's Connect/generic/Canvas modules are empty flow implementations, and native OJ/managed app test modules contain no flow tests. Component libraries alone do not complete these paths. These are explicit remaining parity blockers, even when compilation succeeds.
+
+Current work: restore host/Windows checks; connect the shell to `Host`; implement the Windows updater adapter; repair lockdown lock-order/lifecycle races, journal-before-hide and restoration evidence; validate updater version directories and fail closed on damaged journals; run the merged real-server harness over both transports; extend CI artifacts without claiming an exam-ready release. Final executed results and next-run priorities will replace this checkpoint before handoff.
+
 ## Round 6 result
 
 Resumed interrupted round 5, repaired the reported profile hard-link and Schannel test fixtures/socket handling, and added native components plus a bounded device preview. **This remains a development shell and component libraries, not an exam-ready application.** Production exam/browser integration, separate-desktop supervision, complete recovery, installer/updater application and final footprint acceptance remain open.

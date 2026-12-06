@@ -90,6 +90,9 @@ impl ExamRun {
     pub fn status(&self) -> Option<&VerifiedStatus> {
         self.status.as_ref()
     }
+    pub fn status_received_at(&self) -> Option<Duration> {
+        self.received_at
+    }
     pub fn leave_recorded(&self) -> bool {
         self.leave_recorded
     }

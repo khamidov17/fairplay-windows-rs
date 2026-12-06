@@ -40,7 +40,8 @@ fn unix_ms(time: SystemTime) -> i64 {
 
 impl Clock for WinClock {
     fn mono(&self) -> Duration {
-        let now = u64::try_from(fp_windows::runtime::interrupt_time().as_micros()).unwrap_or(u64::MAX);
+        let now =
+            u64::try_from(fp_windows::runtime::interrupt_time().as_micros()).unwrap_or(u64::MAX);
         let previous = self.last.fetch_max(now, Ordering::AcqRel);
         Duration::from_micros(now.max(previous))
     }

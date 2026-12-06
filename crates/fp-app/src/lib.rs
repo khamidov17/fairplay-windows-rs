@@ -18,6 +18,8 @@ mod canvas;
 mod connect_flow;
 mod events;
 mod generic;
+mod generic_marker;
+mod generic_net;
 mod homework;
 pub mod lockctl;
 mod oj;

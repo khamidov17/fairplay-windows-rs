@@ -172,7 +172,11 @@ impl App {
                 self.site_show_start(Some("The browser could not start.".into()));
             }
             Event::ContentLoading { view } if self.site.mine(*view) => {
-                if self.site.bar.advance(fp_session::site_browser::BAR_CONTENT_LOADING) {
+                if self
+                    .site
+                    .bar
+                    .advance(fp_session::site_browser::BAR_CONTENT_LOADING)
+                {
                     self.site_refresh_toolbar();
                 }
             }
@@ -191,9 +195,9 @@ impl App {
                 }
                 self.site_refresh_toolbar();
             }
-            Event::NavigationCompleted {
-                view, ok, url, ..
-            } if self.site.mine(*view) => self.site_navigation_completed(*ok, url),
+            Event::NavigationCompleted { view, ok, url, .. } if self.site.mine(*view) => {
+                self.site_navigation_completed(*ok, url)
+            }
             Event::MainFrameResponse {
                 view,
                 challenge_header,
@@ -259,7 +263,9 @@ impl App {
             (Screen::Start | Screen::Site, ToolbarAction::Address(text)) => {
                 self.site_open_typed(&text)
             }
-            (Screen::Site, ToolbarAction::Back) => self.site_view_command(|view| UiCommand::GoBack { view }),
+            (Screen::Site, ToolbarAction::Back) => {
+                self.site_view_command(|view| UiCommand::GoBack { view })
+            }
             (Screen::Site, ToolbarAction::Forward) => {
                 self.site_view_command(|view| UiCommand::GoForward { view })
             }
@@ -302,7 +308,11 @@ impl App {
                     "Screens: {}{}{}\n{}",
                     displays.count,
                     if displays.mirrored { ", mirrored" } else { "" },
-                    if displays.remote { ", remote session" } else { "" },
+                    if displays.remote {
+                        ", remote session"
+                    } else {
+                        ""
+                    },
                     self.p.lock.check_summary()
                 );
                 self.ask(notice_dialog("Check this PC", &body), |_, _| {});
@@ -491,10 +501,9 @@ impl App {
             if let Some(timer) = self.site.park_timer.take() {
                 self.cancel(timer);
             }
-            let timer = self.after(
-                Duration::from_millis(KEEP_PARKED_MS as u64),
-                |app| app.site_park_expired(),
-            );
+            let timer = self.after(Duration::from_millis(KEEP_PARKED_MS as u64), |app| {
+                app.site_park_expired()
+            });
             self.site.park_timer = Some(timer);
         }
         self.site.bar.reset();
@@ -627,7 +636,10 @@ impl App {
         let mut wiped = false;
         for effect in &effects {
             if let LeaveEffect::Wipe(hosts) = effect {
-                self.log("site", format!("finishing a leave of {} host(s)", hosts.len()));
+                self.log(
+                    "site",
+                    format!("finishing a leave of {} host(s)", hosts.len()),
+                );
                 wiped = true;
             }
         }

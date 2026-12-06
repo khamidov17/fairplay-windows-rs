@@ -389,6 +389,12 @@ impl<S: PendingLeaveStore> ConnectSession<S> {
     pub fn reentry(&self) -> bool {
         self.active.as_ref().is_some_and(|active| active.reentry)
     }
+    pub fn status(&self) -> Option<&VerifiedStatus> {
+        self.active.as_ref().and_then(|active| active.run.status())
+    }
+    pub fn status_received_at(&self) -> Option<Duration> {
+        self.active.as_ref().and_then(|active| active.run.status_received_at())
+    }
     pub fn allowed(&self) -> &[String] {
         self.active
             .as_ref()

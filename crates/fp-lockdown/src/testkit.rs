@@ -19,6 +19,7 @@ pub struct FakeWindow {
 #[derive(Default)]
 pub struct DesktopState {
     pub windows: Vec<FakeWindow>,
+    pub refuse_show: bool,
     pub taskbars: Vec<(Hwnd, bool)>,
     pub foreground: Option<ForegroundInfo>,
     pub force_ok: bool,
@@ -133,6 +134,9 @@ impl DesktopHost for FakeDesktop {
     fn show_no_activate(&self, hwnd: Hwnd) {
         self.with(|s| {
             s.calls.push(format!("shown_na {hwnd}"));
+            if s.refuse_show {
+                return;
+            }
             if let Some(w) = s.windows.iter_mut().find(|w| w.entry.hwnd == hwnd) {
                 w.entry.visible = true;
             }
@@ -141,6 +145,9 @@ impl DesktopHost for FakeDesktop {
     fn show(&self, hwnd: Hwnd) {
         self.with(|s| {
             s.calls.push(format!("show {hwnd}"));
+            if s.refuse_show {
+                return;
+            }
             if let Some(t) = s.taskbars.iter_mut().find(|t| t.0 == hwnd) {
                 t.1 = true;
             }

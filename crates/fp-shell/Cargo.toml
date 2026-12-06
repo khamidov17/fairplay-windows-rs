@@ -13,7 +13,12 @@ path = "src/main.rs"
 name = "fairplay"
 path = "src/bin/fairplay.rs"
 
+[features]
+default = []
+development = ["fp-app/development"]
+
 [dependencies]
+fp-app = { path = "../fp-app" }
 fp-core = { path = "../fp-core" }
 fp-modes = { path = "../fp-modes" }
 fp-session = { path = "../fp-session" }
@@ -21,6 +26,8 @@ serde_json.workspace = true
 url.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+fp-lockdown = { path = "../fp-lockdown" }
+fp-update = { path = "../fp-update" }
 fp-windows = { path = "../fp-windows" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 webview2-com = "0.39.1"

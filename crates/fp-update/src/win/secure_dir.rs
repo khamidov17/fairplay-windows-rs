@@ -4,7 +4,10 @@
 
 use crate::stage::SecureDirs;
 use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
@@ -12,16 +15,60 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
     PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    WRITE_DAC,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 pub struct ProtectedDirs;
+
+fn hold_plain(path: &Path, protect: bool) -> io::Result<File> {
+    let handle = OpenOptions::new()
+        .read(true)
+        .access_mode(FILE_READ_ATTRIBUTES | if protect { WRITE_DAC } else { 0 })
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = handle.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(
+            "update directory is not a plain directory",
+        ));
+    }
+    Ok(handle)
+}
+
+fn hold_parents(path: &Path) -> io::Result<Vec<File>> {
+    if !path.is_absolute()
+        || path.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(io::Error::other("update directory must be absolute"));
+    }
+    let parents: Vec<_> = path.ancestors().skip(1).collect();
+    let mut handles = Vec::with_capacity(parents.len());
+    for parent in parents.into_iter().rev() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => std::fs::create_dir(parent)?,
+            Err(error) => return Err(error),
+        }
+        handles.push(hold_plain(parent, false)?);
+    }
+    Ok(handles)
+}
 
 fn wide(path: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
@@ -82,9 +129,7 @@ pub fn sddl_for(user_sid: &str) -> String {
 
 impl SecureDirs for ProtectedDirs {
     fn create_private(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let _parents = hold_parents(path)?;
         let sddl: Vec<u16> = sddl_for(&user_sid_string()?)
             .encode_utf16()
             .chain(Some(0))
@@ -109,12 +154,11 @@ impl SecureDirs for ProtectedDirs {
                 lpSecurityDescriptor: descriptor,
                 bInheritHandle: 0,
             };
-            if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } != 0 {
-                return Ok(());
-            }
-            if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+            let created = unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } != 0;
+            if !created && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
                 return Err(io::Error::last_os_error());
             }
+            let target = hold_plain(path, true)?;
             // The folder exists (an earlier run, possibly from before this was protected): protect it now.
             let (mut present, mut defaulted) = (0i32, 0i32);
             let mut dacl: *mut ACL = null_mut();
@@ -127,8 +171,8 @@ impl SecureDirs for ProtectedDirs {
                 return Err(io::Error::other("no DACL in the descriptor"));
             }
             let code = unsafe {
-                SetNamedSecurityInfoW(
-                    name.as_ptr().cast_mut(),
+                SetSecurityInfo(
+                    target.as_raw_handle(),
                     SE_FILE_OBJECT,
                     DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                     null_mut(),
@@ -176,5 +220,37 @@ mod tests {
     #[test]
     fn the_user_sid_looks_like_a_sid() {
         assert!(user_sid_string().unwrap().starts_with("S-1-5-"));
+    }
+
+    #[test]
+    fn refuses_file_and_junction_targets_and_ancestors() {
+        let base = std::env::temp_dir().join(format!("fp-update-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("ordinary-file");
+        fs::write(&file, b"preserve").unwrap();
+        assert!(ProtectedDirs.create_private(&file).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"preserve");
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let junction = base.join("junction");
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(ProtectedDirs.create_private(&junction).is_err());
+        assert!(
+            ProtectedDirs
+                .create_private(&junction.join("staging"))
+                .is_err()
+        );
+        assert!(!outside.join("staging").exists());
+        fs::remove_dir(&junction).unwrap();
+        fs::remove_dir_all(&base).unwrap();
     }
 }

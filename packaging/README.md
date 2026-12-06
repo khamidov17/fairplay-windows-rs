@@ -3,7 +3,11 @@
 `build.ps1` builds the release exes and produces everything the exam server serves under `/app/windows/`.
 Run it on Windows (the CI image has Rust, .NET and PowerShell):
 
-    pwsh packaging/build.ps1 -Version 0.9.0 -ShellPackage fp-shell -ShellBin fairplay-shell-development
+    pwsh packaging/build.ps1 -Version 0.9.0
+
+The default shell is now `fairplay`, with the watchdog included. `-Target x86_64-pc-windows-msvc` selects the explicit target folder. `-SkipBuild -BuildProfile release` reuses binaries already built by CI; output must remain under the repository's `out/` folder.
+
+The Windows validation workflow currently uses `-SkipVelopack` to exercise the native Setup and portable ZIP without claiming the legacy migration/feed gate is complete. It installs and uninstalls the packaged binaries on the disposable runner, verifies hashes, registrations and preserved data, and uploads the installer plus size/evidence reports. Those artifacts contain no production credentials; release startup refuses missing embedded configuration. They are validation artifacts, not an exam-ready release. Velopack packaging and C# updater acceptance remain a separate open gate.
 
 Output in `out/packaging`:
 

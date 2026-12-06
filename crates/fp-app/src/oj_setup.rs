@@ -52,11 +52,16 @@ impl App {
             self.notice("An exam is already running on this PC.", true);
             return;
         }
+        if !self.update_exam_allowed() {
+            return;
+        }
         let Some(signing) = self.cfg.native_trust().map(|t| *t.signing_public_key) else {
             return self.oj_refuse_start("This copy of FairPlay cannot start a DKU OJ exam.");
         };
         let Some(identity) = self.oj.gateway.as_ref().and_then(|g| g.identity()) else {
-            return self.oj_refuse_start("This copy of FairPlay has no DKU OJ identity, so it cannot start the exam.");
+            return self.oj_refuse_start(
+                "This copy of FairPlay has no DKU OJ identity, so it cannot start the exam.",
+            );
         };
         let DisplayFacts {
             count,
@@ -70,7 +75,8 @@ impl App {
             );
         }
         if self.oj_saved_state().is_some() {
-            return self.oj_refuse_start("An earlier DKU OJ exam on this PC has not been released yet.");
+            return self
+                .oj_refuse_start("An earlier DKU OJ exam on this PC has not been released yet.");
         }
         self.oj.starting = true;
         let apps = self.p.lock.apps_in_the_way();
@@ -113,7 +119,13 @@ impl App {
         let lock = self.p.lock.clone();
         let close = !apps.is_empty();
         self.spawn(
-            move || if close { lock.quit_apps(QUIT_APPS_FOR) } else { Vec::new() },
+            move || {
+                if close {
+                    lock.quit_apps(QUIT_APPS_FOR)
+                } else {
+                    Vec::new()
+                }
+            },
             move |app, left| {
                 if !left.is_empty() {
                     app.log("oj", format!("apps still open: {left:?}"));
@@ -130,7 +142,13 @@ impl App {
         self.oj_escrow_attempt(signing, identity, lock_id, 1);
     }
 
-    fn oj_escrow_attempt(&mut self, signing: [u8; 32], identity: OjIdentity, lock_id: String, attempt: u32) {
+    fn oj_escrow_attempt(
+        &mut self,
+        signing: [u8; 32],
+        identity: OjIdentity,
+        lock_id: String,
+        attempt: u32,
+    ) {
         let id = lock_id.clone();
         let again = identity.clone();
         self.oj_escrow_call(signing, &lock_id, move |app, result| match result {
@@ -156,11 +174,9 @@ impl App {
         then: impl FnOnce(&mut App, Escrow) + Send + 'static,
     ) {
         let device_id = self.p.identity.device_id();
-        let proof = self
-            .p
-            .identity
-            .key()
-            .and_then(|key| device::prove(key, &native_exit::lock_message(lock_id, &device_id)).ok());
+        let proof = self.p.identity.key().and_then(|key| {
+            device::prove(key, &native_exit::lock_message(lock_id, &device_id)).ok()
+        });
         let Ok(body) = ServerSecretRequest::new(self.cfg.app_key(), lock_id, &device_id, proof)
             .map_err(|_| ())
             .and_then(|request| serde_json::to_vec(&request).map_err(|_| ()))
@@ -189,7 +205,12 @@ impl App {
         });
     }
 
-    fn oj_escrow_done(&mut self, identity: OjIdentity, lock_id: String, reply: SignedVerifierReply) {
+    fn oj_escrow_done(
+        &mut self,
+        identity: OjIdentity,
+        lock_id: String,
+        reply: SignedVerifierReply,
+    ) {
         let device_id = self.p.identity.device_id();
         let now_ms = self.p.clock.wall_ms();
         let Ok(mut state) = NativeLockState::new(lock_id.clone(), now_ms) else {
@@ -221,12 +242,14 @@ impl App {
                 Some(&lock_id),
                 "FairPlay's safety helper did not start, so the exam cannot be locked.",
             ),
-            Err(LockRefusal::Busy) => {
-                self.oj_start_failed(Some(&lock_id), "Another exam is already running on this PC.")
-            }
-            Err(LockRefusal::Refused) => {
-                self.oj_start_failed(Some(&lock_id), "Windows did not allow the exam lock to start.")
-            }
+            Err(LockRefusal::Busy) => self.oj_start_failed(
+                Some(&lock_id),
+                "Another exam is already running on this PC.",
+            ),
+            Err(LockRefusal::Refused) => self.oj_start_failed(
+                Some(&lock_id),
+                "Windows did not allow the exam lock to start.",
+            ),
         }
     }
 
@@ -257,7 +280,10 @@ impl App {
     }
 
     pub(crate) fn oj_clear_saved_of(&mut self, lock_id: &str) {
-        if self.oj_saved_state().is_some_and(|saved| saved.lock_id == lock_id) {
+        if self
+            .oj_saved_state()
+            .is_some_and(|saved| saved.lock_id == lock_id)
+        {
             self.oj_clear_saved();
         }
     }
@@ -266,7 +292,10 @@ impl App {
         for attempt in 0..2 {
             match self.p.stores.clear_native_lock() {
                 Ok(()) => return,
-                Err(error) => self.log("oj", format!("the saved lock record could not be cleared ({attempt}): {error}")),
+                Err(error) => self.log(
+                    "oj",
+                    format!("the saved lock record could not be cleared ({attempt}): {error}"),
+                ),
             }
         }
     }
@@ -282,14 +311,19 @@ impl App {
         unclean: bool,
     ) {
         let clock = self.p.clock.clone();
-        let mut policy = ModePolicy::new(true, self.cfg.is_dev(), Arc::new(move || clock.server_ms() / 1000));
+        let mut policy = ModePolicy::new(
+            true,
+            self.cfg.is_dev(),
+            Arc::new(move || clock.server_ms() / 1000),
+        );
         let (contest, binding, last) = match restored {
             Some((contest, binding, last)) => (Some(contest), Some(binding), last),
             None => (None, None, None),
         };
         let session = match NativeSession::restore(contest.as_deref(), binding, Some(&lock_id)) {
             Ok(session) => session,
-            Err(_) => NativeSession::restore(None, None, Some(&lock_id)).expect("a lock id the app made is valid"),
+            Err(_) => NativeSession::restore(None, None, Some(&lock_id))
+                .expect("a lock id the app made is valid"),
         };
         let contest = session.binding().map(|b| b.contest.clone()).or(contest);
         let now = self.p.clock.server_ms() / 1000;
@@ -302,7 +336,13 @@ impl App {
                 native_exit::VERIFIER_HARD_MAX_SECONDS,
             )
         {
-            policy.apply_context(stored.context(), stored.context().expires().max(now + POLICY_WINDOW.as_secs() as i64));
+            policy.apply_context(
+                stored.context(),
+                stored
+                    .context()
+                    .expires()
+                    .max(now + POLICY_WINDOW.as_secs() as i64),
+            );
         }
         let start = policy.university().start().to_string();
         let failsafe = DeadlineFailsafe::new(&session);
@@ -346,7 +386,13 @@ impl App {
             preview: false,
         });
         self.view_command(main, UiCommand::ShowView { view: main });
-        self.view_command(main, UiCommand::Navigate { view: main, url: start });
+        self.view_command(
+            main,
+            UiCommand::Navigate {
+                view: main,
+                url: start,
+            },
+        );
         self.oj_toolbar();
         self.oj_keeper_start();
         self.oj_schedule_first();
@@ -384,7 +430,13 @@ impl App {
         match relaunch(Some(&state), false, now_ms, boot.as_deref(), trusts) {
             Ok(Relaunch::Normal) => false,
             Ok(Relaunch::Rebooted(old)) => {
-                self.log("oj", format!("saved native lock {} is from before a restart: cleared", old.lock_id));
+                self.log(
+                    "oj",
+                    format!(
+                        "saved native lock {} is from before a restart: cleared",
+                        old.lock_id
+                    ),
+                );
                 self.oj_clear_saved();
                 false
             }
@@ -397,7 +449,10 @@ impl App {
                 true
             }
             Err(_) => {
-                self.log("oj", "the saved native lock is invalid: it is kept and locks again");
+                self.log(
+                    "oj",
+                    "the saved native lock is invalid: it is kept and locks again",
+                );
                 self.oj.starting = true;
                 self.oj_relock(state, false, identity);
                 true
@@ -405,7 +460,12 @@ impl App {
         }
     }
 
-    fn oj_relock(&mut self, mut state: NativeLockState, verifier_trusted: bool, identity: Option<OjIdentity>) {
+    fn oj_relock(
+        &mut self,
+        mut state: NativeLockState,
+        verifier_trusted: bool,
+        identity: Option<OjIdentity>,
+    ) {
         match self.begin_lock(
             LockOwner::Native,
             LockOptions {
@@ -442,9 +502,14 @@ impl App {
             Err(refusal) => {
                 // The machine must not be left open because the lock could not start this second: keep
                 // asking. Nothing is shown to the student but this line.
-                self.log("lock", format!("the saved native lock could not start yet: {refusal:?}"));
+                self.log(
+                    "lock",
+                    format!("the saved native lock could not start yet: {refusal:?}"),
+                );
                 self.notice("FairPlay is restoring your exam lock\u{2026}", false);
-                self.after(RELOCK_RETRY, move |app| app.oj_relock(state, verifier_trusted, identity));
+                self.after(RELOCK_RETRY, move |app| {
+                    app.oj_relock(state, verifier_trusted, identity)
+                });
             }
         }
     }
@@ -455,7 +520,9 @@ impl App {
         let Some(signing) = self.cfg.native_trust().map(|t| *t.signing_public_key) else {
             return;
         };
-        if self.oj.exam.as_ref().is_none_or(|e| e.lock_id != lock_id) || failures >= REGISTER_GIVE_UP {
+        if self.oj.exam.as_ref().is_none_or(|e| e.lock_id != lock_id)
+            || failures >= REGISTER_GIVE_UP
+        {
             return;
         }
         let id = lock_id.clone();

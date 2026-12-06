@@ -52,7 +52,27 @@ fn smoke_site(args: &[String]) -> Option<String> {
 
 pub fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = fp_update::win::run_helper_if_requested(&args)
+        .or_else(|| fp_update::win::run_velopack_hook_if_requested(&args))
+    {
+        return code;
+    }
     let smoke = smoke_site(&args);
+    if smoke.is_some() && !cfg!(debug_assertions) {
+        eprintln!("Browser smoke mode is available only in debug builds.");
+        return 2;
+    }
+    let config = if smoke.is_none() {
+        match fp_app::config::AppConfig::load() {
+            Ok(config) => Some(Arc::new(config)),
+            Err(_) => {
+                eprintln!("FairPlay cannot start without valid trusted configuration.");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
     if args.iter().any(|a| a.starts_with(SMOKE_FLAG)) && smoke.is_none() {
         eprintln!("Usage: --smoke-headless=http://127.0.0.1:<port>/<page>");
         return 2;
@@ -93,7 +113,7 @@ pub fn run() -> i32 {
         eprintln!("Install the Microsoft Edge WebView2 Runtime to open FairPlay.");
         return 3;
     }
-    match execute(smoke, link) {
+    match execute(smoke, link, config) {
         Ok(code) => code,
         Err(error) => {
             eprintln!(
@@ -133,13 +153,22 @@ fn make_brain() -> Box<dyn Brain> {
     ))
 }
 
-fn execute(smoke: Option<String>, link: Option<String>) -> Result<i32> {
+fn execute(
+    smoke: Option<String>,
+    link: Option<String>,
+    config: Option<Arc<fp_app::config::AppConfig>>,
+) -> Result<i32> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let _apartment = Apartment;
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let mut profile = Profile::in_folder("FairPlay").map_err(|_| Error::from(E_FAIL))?;
+    let mut profile = if smoke.is_some() {
+        Profile::new()
+    } else {
+        Profile::in_folder("FairPlay")
+    }
+    .map_err(|_| Error::from(E_FAIL))?;
     let links: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let mode = match &smoke {
         Some(site) => RunMode::Smoke { site: site.clone() },
@@ -157,6 +186,12 @@ fn execute(smoke: Option<String>, link: Option<String>) -> Result<i32> {
             .push_back(raw);
     }
     let shell = Shell::create(make_brain(), mode, links, smoke.is_none())?;
+    if let Some(config) = config {
+        shell.install_application(config).map_err(|error| {
+            eprintln!("FairPlay platform could not start: {error}");
+            Error::from(E_FAIL)
+        })?;
+    }
     profile.browser_requested();
     let started = shell
         .start_engine(&profile)
@@ -172,6 +207,9 @@ fn execute(smoke: Option<String>, link: Option<String>) -> Result<i32> {
         }
         if result == 0 {
             break;
+        }
+        if crate::app_dialog::pre_translate(&message) {
+            continue;
         }
         unsafe {
             let _ = TranslateMessage(&message);

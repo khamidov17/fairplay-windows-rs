@@ -27,6 +27,33 @@ pub const LOCK_MARKER: &str = "locked.marker";
 pub const PRELOCK_MARKER: &str = "prelock.marker";
 pub const URL_SCHEME: &str = "fairplay";
 
+pub fn valid_version_component(version: &str) -> bool {
+    if version.is_empty() || version.len() > 128 || version.trim() != version {
+        return false;
+    }
+    let (base, metadata) = version
+        .split_once('+')
+        .map_or((version, None), |(base, tail)| (base, Some(tail)));
+    let (numeric, prerelease) = base
+        .split_once('-')
+        .map_or((base, None), |(base, tail)| (base, Some(tail)));
+    let parts: Vec<_> = numeric.split('.').collect();
+    (3..=4).contains(&parts.len())
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<i32>().is_ok()
+        })
+        && [metadata, prerelease].into_iter().flatten().all(|tail| {
+            tail.split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+        })
+}
+
 /// Folders Windows reports for the current user. Real code asks `SHGetKnownFolderPath`; tests pass temp folders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownFolders {
@@ -155,6 +182,33 @@ mod tests {
     use super::*;
     use crate::testutil::TempDir;
     use std::fs;
+
+    #[test]
+    fn versions_used_as_directories_are_single_safe_components() {
+        for value in ["0.0.0", "0.9.1", "1.2.3.4", "1.2.3-beta.1+build-12"] {
+            assert!(valid_version_component(value), "{value}");
+        }
+        for value in [
+            "",
+            " 1.2.3",
+            "1.2.3 ",
+            "v1.2.3",
+            "1.2",
+            "1.2.3-..",
+            "1.2.3-a/../../outside",
+            "1.2.3+../../outside",
+            "1.2.3-a\\..\\outside",
+            "1.2.3:stream",
+            "1.2.3-",
+            "1.2.3+",
+            "1.2.3-a.",
+            "1.2.3+abc+def",
+            "2147483648.0.0",
+            "1.2.3\0",
+        ] {
+            assert!(!valid_version_component(value), "{value}");
+        }
+    }
 
     #[test]
     fn layout_matches_velopack_folders() {

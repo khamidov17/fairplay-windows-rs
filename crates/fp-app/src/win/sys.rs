@@ -145,5 +145,6 @@ pub fn battery_percent() -> Option<u8> {
         return None;
     }
     // 128: no battery, 255: unknown
-    (status.BatteryFlag & 128 == 0 && status.BatteryLifePercent <= 100).then_some(status.BatteryLifePercent)
+    (status.BatteryFlag & 128 == 0 && status.BatteryLifePercent <= 100)
+        .then_some(status.BatteryLifePercent)
 }

@@ -55,7 +55,10 @@ pub fn newest_full_release(body: &[u8]) -> Result<Option<FeedRelease>> {
             continue;
         };
         let version = version.trim();
-        if !is_newer(version, "0.0.0") || file_name != full_package_name(version) {
+        if !crate::paths::valid_version_component(version)
+            || !is_newer(version, "0.0.0")
+            || file_name != full_package_name(version)
+        {
             continue;
         }
         let size = field(asset, "Size").and_then(Value::as_u64).unwrap_or(0);

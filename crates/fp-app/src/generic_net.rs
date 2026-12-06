@@ -27,8 +27,6 @@ pub(crate) type ThenFn = Box<dyn FnOnce(&mut App) + Send>;
 const EVENT_REPEAT: Duration = Duration::from_secs(10);
 const MAX_EVENTS: usize = 200;
 /// A failed event post is tried again this many times, this far apart.
-const EVENT_RETRIES: u32 = 3;
-const EVENT_RETRY_AFTER: Duration = Duration::from_secs(5);
 const TICKET_FAILED: &str = "FairPlay could not get the exam ticket.";
 const TICKET_MISMATCH: &str = "The ticket did not match the exam address.";
 
@@ -163,7 +161,7 @@ impl App {
 
     /// The server answered something: the exam server is reachable (any HTTP status counts).
     pub(crate) fn note_server_reached(&mut self) {
-        let now = self.p.clock.wall_ms();
+        let now = self.ext_now_ms().min(i64::MAX as u64) as i64;
         self.generic.reach.note(now);
     }
 
@@ -218,36 +216,9 @@ impl App {
 
     /// Send one event to the server for the running exam, retried a few times when the network fails.
     pub(crate) fn external_post_event(&mut self, kind: &str, detail: &str) {
-        self.log("guard", format!("{kind}: {detail}"));
-        let Some(exam) = self.generic.exam.as_ref() else {
-            return;
-        };
-        let attempt = exam.attempt.clone();
-        let time = ms_to_iso(self.p.clock.server_ms());
-        self.post_event_try(attempt, kind.to_owned(), detail.to_owned(), time, EVENT_RETRIES);
-    }
-
-    fn post_event_try(&mut self, attempt: String, kind: String, detail: String, time: String, left: u32) {
-        let Some(exam) = self.generic.exam.as_ref().filter(|e| e.attempt == attempt) else {
-            return;
-        };
-        let body = json!({"events": [{"type": kind, "detail": detail, "client_time": time}]});
-        let endpoint = format!("api/student/attempts/{attempt}/events");
-        let _ = exam;
-        let Some(request) = self.ext_request(Method::Post, endpoint, Some(body)) else {
-            return;
-        };
-        self.ext_http(request, move |app, status, _| {
-            let retry = match status {
-                Some(code) => code == 429 || code >= 500,
-                None => true,
-            };
-            if retry && left > 0 {
-                app.after(EVENT_RETRY_AFTER, move |app| {
-                    app.post_event_try(attempt, kind, detail, time, left - 1)
-                });
-            }
-        });
+        if let Some(exam) = self.srv.session.binding.current().cloned() {
+            self.server_post_event(&exam, kind, detail, &ms_to_iso(self.p.clock.server_ms()));
+        }
     }
 
     // ---- the locked beat ----

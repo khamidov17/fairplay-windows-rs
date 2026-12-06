@@ -32,6 +32,7 @@ pub struct ViewSpec {
     pub site_name: String,
     /// Makes the policy of every pane of the view.
     pub rules: Rules,
+    pub profile: fp_app::api::ProfileKind,
 }
 
 /// An overlay over a view (the exit screen of the exam lock, the blocking screen, the leave cover).
@@ -127,6 +128,17 @@ pub enum ViewEvent {
 }
 
 pub trait Brain {
+    fn application_rules(&self, _view: u32, _server_page: bool) -> Option<Rules> {
+        None
+    }
+
+    fn application(&self) -> Option<std::sync::Arc<fp_app::host::Host>> {
+        None
+    }
+    fn take_application_commands(&mut self) -> Vec<fp_app::api::UiCommand> {
+        Vec::new()
+    }
+
     /// Typed in the start screen's search bar.
     fn start_search(&mut self, typed: &str) -> Vec<ShellCommand>;
     fn start_card(&mut self, index: usize) -> Vec<ShellCommand>;

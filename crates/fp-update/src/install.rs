@@ -107,7 +107,7 @@ pub fn install(
         .map_err(UpdateError::Refused)?;
     let info = payload::read_info(request.payload)?;
     let version = info.version.clone();
-    if !is_newer(&version, "0.0.0") {
+    if !crate::paths::valid_version_component(&version) || !is_newer(&version, "0.0.0") {
         return Err(UpdateError::Install("payload version is invalid"));
     }
     let previous_kind = detect_install(layout);

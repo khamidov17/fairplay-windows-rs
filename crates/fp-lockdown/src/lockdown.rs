@@ -74,6 +74,7 @@ pub struct LockdownConfig {
 pub enum LockError {
     /// Windows refused the keyboard hook (`tap_unavailable` was raised). Nothing was changed.
     KeyboardHookRefused,
+    InvalidGeneration,
 }
 
 /// Which lock mode is in force.
@@ -276,6 +277,7 @@ struct Shared {
 /// Parts that only the controlling thread touches.
 #[derive(Default)]
 struct Control {
+    generation: u64,
     foreground: Option<ForegroundGuard>,
     shell: Option<ShellGuard>,
     pump: Option<Worker>,
@@ -363,11 +365,12 @@ impl Lockdown {
     }
 
     pub fn status(&self) -> LockStatus {
+        let control = self.control();
         let locked = self.is_locked();
         let state = self.shared.state();
         LockStatus {
             locked,
-            previewing: self.control().preview.is_some(),
+            previewing: control.preview.is_some(),
             summary: state.summary.clone(),
             blocking: state.blocking.clone(),
             lock_mode: locked.then(|| {
@@ -408,12 +411,32 @@ impl Lockdown {
     /// Take the lock. Everything is journaled before it changes and restored by
     /// [`Lockdown::unlock`]. A running device-test preview is replaced.
     pub fn lock(&self, options: LockOptions) -> Result<(), LockError> {
-        self.stop_preview();
-        if self.is_locked() {
-            return Ok(());
-        }
-        let s = &self.shared;
+        self.lock_inner(options, None)
+    }
+
+    pub fn lock_with_generation(
+        &self,
+        options: LockOptions,
+        generation: u64,
+    ) -> Result<(), LockError> {
+        self.lock_inner(options, Some(generation))
+    }
+
+    fn lock_inner(&self, options: LockOptions, generation: Option<u64>) -> Result<(), LockError> {
         let mut control = self.control();
+        if self.is_locked() {
+            return if generation.is_none_or(|value| value == control.generation) {
+                Ok(())
+            } else {
+                Err(LockError::InvalidGeneration)
+            };
+        }
+        let generation = generation
+            .or_else(|| control.generation.checked_add(1))
+            .filter(|value| *value > control.generation)
+            .ok_or(LockError::InvalidGeneration)?;
+        self.stop_preview_held(&mut control);
+        let s = &self.shared;
 
         let keyboard = match s.ports.keyboard.start(hook_policy(options)) {
             Ok(keyboard) => keyboard,
@@ -423,6 +446,7 @@ impl Lockdown {
             }
         };
         *s.keyboard_lock() = Some(keyboard);
+        control.generation = generation;
 
         s.locked.store(true, Ordering::SeqCst);
         s.ports.exam_desktop.set_locked(true); // the desktop host pulls the screen back while set
@@ -443,7 +467,7 @@ impl Lockdown {
         *s.mouse_lock() = s.ports.mouse.start();
 
         s.event(events::LOCK_STARTED, "");
-        if let Err(error) = s.ports.registry.apply_default() {
+        if let Err(error) = s.ports.registry.apply_generation(generation) {
             s.log("lock", &format!("policy apply failed: {error}"));
         }
         s.ports.settings.disable_accessibility_hotkeys(); // restored by restore_all
@@ -637,12 +661,9 @@ impl Lockdown {
     /// policies, no machine settings, no checks, no events, no clipboard wipe, and no other app
     /// is closed or hidden. A keyboard hook Windows refuses is not an error here.
     pub fn start_preview(&self) -> bool {
-        if self.is_locked() {
-            return false;
-        }
-        let s = &self.shared;
         let mut control = self.control();
-        if control.preview.is_some() {
+        let s = &self.shared;
+        if self.is_locked() || control.preview.is_some() {
             return false;
         }
         // Refused by Windows: not an error here, the preview simply has no keyboard blocking.
@@ -707,7 +728,10 @@ impl Lockdown {
 
     /// Undo [`Lockdown::start_preview`] completely. Safe when no preview runs.
     pub fn stop_preview(&self) {
-        let mut control = self.control();
+        self.stop_preview_held(&mut self.control());
+    }
+
+    fn stop_preview_held(&self, control: &mut Control) {
         let Some(mut preview) = control.preview.take() else {
             return;
         };
@@ -719,19 +743,21 @@ impl Lockdown {
         if let Some(mut keyboard) = self.shared.keyboard_lock().take() {
             keyboard.stop();
         }
-        drop(control);
         self.shared.ports.surface.exit_locked_mode();
     }
 
     /// Release the lock and restore everything exactly, in order. Safe when not locked.
     pub fn unlock(&self) {
+        let mut control = self.control();
         if !self.is_locked() {
             return;
         }
         let s = &self.shared;
-        let mut control = self.control();
         s.locked.store(false, Ordering::SeqCst);
-        s.ports.exam_desktop.set_locked(false);
+        let mut clean = s.restore_step("desktop lock", || {
+            s.ports.exam_desktop.set_locked(false);
+            true
+        });
 
         // Let an in-flight check cycle finish before we tear down the hook/guards it is using,
         // so a cycle cannot call into a half-disposed hook.
@@ -753,16 +779,25 @@ impl Lockdown {
             foreground.stop();
         }
         if let Some(mut shell) = control.shell.take() {
-            shell.dispose(); // shows the taskbar and every hidden window again
+            clean &= s.restore_step("shell", || {
+                shell.dispose();
+                true
+            });
         }
         if let Some(worker) = control.pump.take() {
             worker.stop(Duration::from_secs(2));
         }
         if let Some(mut keyboard) = s.keyboard_lock().take() {
-            keyboard.stop();
+            clean &= s.restore_step("keyboard", || {
+                keyboard.stop();
+                true
+            });
         }
         if let Some(mut mouse) = s.mouse_lock().take() {
-            mouse.stop();
+            clean &= s.restore_step("mouse", || {
+                mouse.stop();
+                true
+            });
         }
         if let Some(guard) = s.processes_lock().take() {
             guard.dispose();
@@ -771,13 +806,21 @@ impl Lockdown {
         s.teacher.clear(); // the allowed apps belong to this exam only
 
         let outcome = s.restorer().restore_all();
-        s.restore_pending.store(!outcome.clean(), Ordering::SeqCst);
+        clean &= outcome.clean();
         s.machine_policy.store(false, Ordering::SeqCst);
 
-        let hwnd = s.ports.surface.window_handle();
-        s.ports.capture.release(hwnd);
-        s.ports.surface.hide_blocking();
-        s.ports.surface.exit_locked_mode();
+        clean &= s.restore_step("capture", || {
+            s.ports.capture.release(s.ports.surface.window_handle())
+        });
+        clean &= s.restore_step("blocking screen", || {
+            s.ports.surface.hide_blocking();
+            true
+        });
+        clean &= s.restore_step("window", || {
+            s.ports.surface.exit_locked_mode();
+            true
+        });
+        s.restore_pending.store(!clean, Ordering::SeqCst);
         *s.state() = CheckState::default();
         s.event(events::LOCK_ENDED, "");
     }
@@ -787,6 +830,7 @@ impl Lockdown {
     /// accessibility hotkeys, machine policy and the registry policies, exactly. When something
     /// was restored the `win_policy_restored` event is raised. Never touches a running lock.
     pub fn recover_on_start(&self) -> Recovery {
+        let _control = self.control();
         let s = &self.shared;
         if self.is_locked() {
             return Recovery::default();
@@ -891,6 +935,14 @@ impl Shared {
 
     fn log(&self, category: &str, message: &str) {
         let _ = catch_unwind(AssertUnwindSafe(|| (self.cb.log)(category, message)));
+    }
+
+    fn restore_step(&self, name: &str, action: impl FnOnce() -> bool) -> bool {
+        let ok = catch_unwind(AssertUnwindSafe(action)).unwrap_or(false);
+        if !ok {
+            self.log("restore", &format!("{name} restoration incomplete"));
+        }
+        ok
     }
 
     fn restorer(&self) -> Restorer {
@@ -1057,7 +1109,7 @@ impl Shared {
                     let healthy = keyboard.is_healthy();
                     if !healthy && self.locked.load(Ordering::SeqCst) {
                         if !self.tap_reinstall_reported.swap(true, Ordering::SeqCst) {
-                            self.event(events::TAP_LOST, "keyboard hook unhealthy; reinstalling");
+                            self.log("lock", "keyboard hook unhealthy; reinstalling");
                         }
                         keyboard.reinstall();
                     }
@@ -1325,6 +1377,10 @@ mod tests {
             self.pending.store(true, Ordering::SeqCst);
             Ok(())
         }
+        fn apply_generation(&self, generation: u64) -> Result<(), String> {
+            note(&self.log, &format!("registry.generation {generation}"));
+            self.apply_default()
+        }
         fn restore(&self) -> bool {
             note(&self.log, "restore.registry");
             if self.restore_ok.load(Ordering::SeqCst) {
@@ -1344,8 +1400,9 @@ mod tests {
             note(&self.0, "a11y.disable");
             true
         }
-        fn restore_accessibility_hotkeys(&self) {
+        fn restore_accessibility_hotkeys(&self) -> bool {
             note(&self.0, "restore.a11y");
+            true
         }
         fn apply_machine_policy(&self) -> bool {
             note(&self.0, "machine.apply");
@@ -1541,6 +1598,119 @@ mod tests {
     };
 
     #[test]
+    fn generation_is_bound_to_policy_and_cannot_be_reused_or_changed_while_locked() {
+        let r = rig(false, false);
+        assert_eq!(
+            r.lock.lock_with_generation(OPTS, 0),
+            Err(LockError::InvalidGeneration)
+        );
+        assert!(log_of(&r).is_empty());
+        r.lock.lock_with_generation(OPTS, 5).unwrap();
+        assert!(
+            log_of(&r)
+                .iter()
+                .any(|line| line == "registry.generation 5")
+        );
+        assert_eq!(
+            r.lock.lock_with_generation(OPTS, 6),
+            Err(LockError::InvalidGeneration)
+        );
+        r.lock.lock_with_generation(OPTS, 5).unwrap();
+        assert_eq!(
+            log_of(&r)
+                .iter()
+                .filter(|line| *line == "kbd.start")
+                .count(),
+            1
+        );
+        r.lock.unlock();
+        assert_eq!(
+            r.lock.lock_with_generation(OPTS, 5),
+            Err(LockError::InvalidGeneration)
+        );
+        r.lock.lock_with_generation(OPTS, 6).unwrap();
+        assert!(
+            log_of(&r)
+                .iter()
+                .any(|line| line == "registry.generation 6")
+        );
+        r.lock.unlock();
+    }
+
+    #[test]
+    fn waiting_preview_rechecks_lock_ownership_before_installing_a_hook() {
+        let r = rig(false, false);
+        thread::scope(|scope| {
+            let control = r.lock.control();
+            let (tx, rx) = mpsc::channel();
+            let lock = &r.lock;
+            let worker = scope.spawn(move || {
+                tx.send(()).unwrap();
+                lock.start_preview()
+            });
+            rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            r.lock.shared.locked.store(true, Ordering::SeqCst);
+            drop(control);
+            assert!(!worker.join().unwrap());
+            r.lock.shared.locked.store(false, Ordering::SeqCst);
+        });
+        assert!(log_of(&r).is_empty());
+    }
+
+    #[test]
+    fn status_waiting_for_control_does_not_hold_the_checks_mutex() {
+        let r = rig(false, false);
+        thread::scope(|scope| {
+            let control = r.lock.control();
+            let (tx, rx) = mpsc::channel();
+            let lock = &r.lock;
+            let worker = scope.spawn(move || {
+                tx.send(()).unwrap();
+                lock.status()
+            });
+            rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let available = r.lock.shared.checks.try_lock().is_ok();
+            drop(control);
+            let _ = worker.join().unwrap();
+            assert!(available);
+        });
+    }
+
+    #[test]
+    fn a_panicking_release_step_does_not_skip_remaining_restoration() {
+        struct PanickingSurface(Surface);
+        impl LockSurface for PanickingSurface {
+            fn window_handle(&self) -> Hwnd {
+                self.0.window_handle()
+            }
+            fn enter_locked_mode(&self) {
+                self.0.enter_locked_mode();
+            }
+            fn exit_locked_mode(&self) {
+                self.0.exit_locked_mode();
+            }
+            fn show_blocking(&self, reason: &str, can_close: bool) {
+                self.0.show_blocking(reason, can_close);
+            }
+            fn hide_blocking(&self) {
+                panic!("injected surface failure");
+            }
+        }
+        let mut r = rig(false, false);
+        Arc::get_mut(&mut r.lock.shared).unwrap().ports.surface =
+            Arc::new(PanickingSurface(Surface(r.log.clone())));
+        r.lock.lock(OPTS).unwrap();
+        r.lock.unlock();
+        assert!(r.kb.lock().unwrap().stopped);
+        assert!(!r.pending.load(Ordering::SeqCst));
+        assert!(log_of(&r).iter().any(|line| line == "surface.exit"));
+        assert!(!r.lock.is_locked());
+        assert!(r.lock.status().restore_pending);
+    }
+
+    #[test]
     fn a_refused_keyboard_hook_refuses_the_lock_and_changes_nothing() {
         let r = rig(false, false);
         r.kb_refuse.store(true, Ordering::SeqCst);
@@ -1591,10 +1761,9 @@ mod tests {
         );
         assert!(r.lock.status().machine_policy_applied);
         assert_eq!(r.lock.status().lock_mode, Some(LockMode::NormalDesktop));
-        assert!(
-            r.desktop.with(|s| s.taskbars.iter().all(|t| !t.1)),
-            "taskbar hidden"
-        );
+        wait_for("taskbar hidden", || {
+            r.desktop.with(|s| s.taskbars.iter().all(|t| !t.1))
+        });
 
         r.log.lock().unwrap().clear();
         r.lock.unlock();
@@ -1653,7 +1822,10 @@ mod tests {
         let early = r.lock.check_summary();
         assert!(early == PENDING_SUMMARY || early.starts_with("vm=0"));
         after_first_check(&r);
-        assert!(r.lock.check_summary().starts_with("vm=0,tap=1,proc=0"));
+        let summary = r.lock.check_summary();
+        for fact in ["vm=0", "tap=1", "proc=0", "blk=0"] {
+            assert!(summary.split(',').any(|entry| entry == fact), "{summary}");
+        }
         r.lock.unlock();
         assert_eq!(r.lock.check_summary(), "");
     }

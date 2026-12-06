@@ -108,6 +108,11 @@ pub enum Event {
     /// is an [`ToolbarAction`]; this one is the clipboard/foreground reports the lockdown crate raises.
     /// The shell never sends it; the lockdown callbacks do. Kept here so tests can inject guard events.
     GuardEvent { kind: String, detail: String },
+    NativeGuardEvent {
+        generation: u64,
+        kind: String,
+        detail: String,
+    },
     /// The invigilator's emergency exit shortcut (Ctrl+Alt+E), raised by the lock's keyboard hook.
     EmergencyExit,
 }
@@ -318,6 +323,10 @@ pub enum UiCommand {
     /// Keep the view alive but blank and hidden (the parked unlocked browser).
     ParkView {
         view: ViewId,
+    },
+    CoverView {
+        view: ViewId,
+        text: Option<String>,
     },
     Navigate {
         view: ViewId,

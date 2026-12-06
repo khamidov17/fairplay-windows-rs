@@ -1,4 +1,7 @@
-use crate::{protected_file, runtime::ApplicationLease};
+use crate::{
+    protected_file,
+    runtime::{ApplicationLease, LeaseIdentity, ProcessWatch},
+};
 use fp_core::{
     recovery::Owner,
     watchdog::{READY_BYTES, RELEASE_BYTE, Ready},
@@ -8,7 +11,6 @@ use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
-    marker::PhantomData,
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -135,12 +137,16 @@ impl VerifiedHelper {
         })
     }
 
-    pub fn launch<'a>(
+    pub fn launch(self, lease: &ApplicationLease, generation: u64) -> io::Result<WatchdogChild> {
+        self.launch_with_identity(&lease.identity(), generation)
+    }
+
+    pub fn launch_with_identity(
         self,
-        lease: &'a ApplicationLease,
+        lease: &LeaseIdentity,
         generation: u64,
-    ) -> io::Result<WatchdogChild<'a>> {
-        if generation == 0 || lease.owner().pid() != std::process::id() {
+    ) -> io::Result<WatchdogChild> {
+        if generation == 0 || lease.owner() != ProcessWatch::current()?.identity() {
             return Err(invalid());
         }
         let state_directories = hold_directories(lease.directory())?;
@@ -226,21 +232,21 @@ impl VerifiedHelper {
             ready,
             _helper: self,
             _state_directories: state_directories,
-            _lease: PhantomData,
+            _lease: lease.clone(),
         })
     }
 }
 
-pub struct WatchdogChild<'a> {
+pub struct WatchdogChild {
     process: OwnedHandle,
     control: Option<OwnedHandle>,
     ready: Ready,
     _helper: VerifiedHelper,
     _state_directories: Vec<File>,
-    _lease: PhantomData<&'a ApplicationLease>,
+    _lease: LeaseIdentity,
 }
 
-impl WatchdogChild<'_> {
+impl WatchdogChild {
     pub fn readiness(&self) -> Ready {
         self.ready
     }
@@ -565,6 +571,13 @@ fn command_line(args: &[std::ffi::OsString]) -> io::Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_child_and_identity_can_cross_worker_threads() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<WatchdogChild>();
+        send_sync::<LeaseIdentity>();
+    }
 
     #[test]
     fn command_arguments_quote_spaces_quotes_trailing_slashes_and_unicode() {

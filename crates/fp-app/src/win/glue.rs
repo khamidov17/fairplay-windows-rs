@@ -2,13 +2,9 @@
 //! crate leaves them to the app): `ProcessHost`, `ProcessRules`, `SystemProbe` and `CheckEngine`.
 
 use super::sys::{self, Root};
-use fp_core::checks;
 use fp_core::process_consent::AppAction;
 use fp_core::process_policy::{self, AllowedApps};
-use fp_lockdown::ports::{
-    CheckEngine, CheckFacts, CheckOutcome, CheckReport, DisplayFacts, ProcessEntry, ProcessHost,
-    ProcessRules, SystemProbe,
-};
+use fp_lockdown::ports::{DisplayFacts, ProcessEntry, ProcessHost, ProcessRules, SystemProbe};
 use fp_windows::process_observation::{self, SnapshotProcess};
 use fp_windows::runtime::{ProcessIdentity, ProcessWatch};
 use fp_windows::system_checks::{self, DesktopIdentity};
@@ -87,7 +83,14 @@ impl ProcessHost for WinProcessHost {
         match ProcessWatch::open_matching(identity) {
             Ok(watch) => !watch.has_exited().unwrap_or(false),
             // gone, or the pid now belongs to another process
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData | ErrorKind::InvalidInput) => false,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::InvalidData | ErrorKind::InvalidInput
+                ) =>
+            {
+                false
+            }
             // unreadable (access denied): it is still there as far as anyone can tell
             Err(_) => true,
         }
@@ -278,44 +281,5 @@ impl SystemProbe for WinProbe {
 
     fn machine_policy_summary(&self) -> String {
         "the optional machine policy is applied only when FairPlay runs elevated".to_owned()
-    }
-}
-
-// ---- check engine ----
-
-pub struct WinChecks;
-
-impl CheckEngine for WinChecks {
-    fn evaluate(&self, facts: &CheckFacts) -> CheckOutcome {
-        let outcome = checks::evaluate(&checks::CheckFacts {
-            vm: facts.vm,
-            vm_detail: &facts.vm_detail,
-            display_count: facts.display_count,
-            mirrored: facts.mirrored,
-            on_console: facts.on_console,
-            hook_healthy: facts.hook_healthy,
-            input_ok: facts.input_ok,
-            input_detail: &facts.input_detail,
-            blocked_processes: &facts.blocked_processes,
-            pending_processes: &facts.pending_processes,
-            input_desktop_ours: facts.input_desktop_ours,
-            separate_desktop: facts.separate_desktop,
-            separate_desktop_required: facts.separate_desktop_required,
-            elevated: facts.elevated,
-        });
-        CheckOutcome {
-            blocking_text: outcome.blocking_text(),
-            can_close: outcome.can_close(),
-            reports: outcome
-                .reports
-                .iter()
-                .map(|report| CheckReport {
-                    key: report.key.clone(),
-                    event_type: report.event_type.to_owned(),
-                    detail: report.detail.clone(),
-                })
-                .collect(),
-            summary: outcome.summary,
-        }
     }
 }

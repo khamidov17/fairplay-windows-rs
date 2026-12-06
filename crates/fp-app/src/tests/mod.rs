@@ -1,6 +1,8 @@
-mod oj;
+mod box_homework;
 mod managed;
+mod oj;
+mod site;
 mod smoke;
 mod startup;
-mod box_homework;
-mod site;
+
+mod connect;

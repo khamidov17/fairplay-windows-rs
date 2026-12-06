@@ -89,7 +89,8 @@ impl App {
             self.server_end_exit_flow();
             return;
         }
-        let mut body = String::from("Ask the invigilator for the 6-digit exit code and type it here.");
+        let mut body =
+            String::from("Ask the invigilator for the 6-digit exit code and type it here.");
         if let Some(message) = message {
             body = format!("{message}\n\n{body}");
         }
@@ -228,8 +229,12 @@ impl App {
         let checked = self.srv.offline.check(&code);
         self.log("exit", format!("offline exit code result: {checked:?}"));
         match checked {
-            OfflineResult::Ok => self.server_guard(kinds::OFFLINE_EXIT, "offline invigilator code accepted"),
-            OfflineResult::Wrong => self.server_guard(kinds::OFFLINE_EXIT_REJECTED, "wrong offline code"),
+            OfflineResult::Ok => {
+                self.server_guard(kinds::OFFLINE_EXIT, "offline invigilator code accepted")
+            }
+            OfflineResult::Wrong => {
+                self.server_guard(kinds::OFFLINE_EXIT_REJECTED, "wrong offline code")
+            }
             OfflineResult::TooMany => {
                 self.server_guard(kinds::OFFLINE_EXIT_REJECTED, "too many wrong offline codes")
             }

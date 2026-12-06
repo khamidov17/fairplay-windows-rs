@@ -3,9 +3,8 @@
 //! is whatever the policy said.
 
 use crate::policy::{NavInfo, NavKind, NavVerdict, PanePolicy, PolicyEvent, PopupVerdict};
-use fp_modes::TabKind;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::BTreeSet;
 use std::rc::{Rc, Weak};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
@@ -31,7 +30,7 @@ pub struct PaneParams {
     pub filter: Filter,
     /// Web messages from the page reach the shell (start page, the exam bridge).
     pub messages: bool,
-    pub tab_kind: TabKind,
+    pub private: bool,
 }
 
 pub struct PaneSpec {
@@ -82,12 +81,13 @@ pub trait PaneSink {
 pub struct Pane {
     pub id: PaneId,
     pub view: u32,
-    pub tab_kind: TabKind,
     controller: RefCell<Option<ICoreWebView2Controller>>,
     webview: RefCell<Option<ICoreWebView2>>,
     policy: RefCell<Box<dyn PanePolicy>>,
-    methods: RefCell<HashMap<String, String>>,
     main_uri: RefCell<Option<String>>,
+    origins: RefCell<BTreeSet<String>>,
+    script_pending: Cell<usize>,
+    pending_navigation: RefCell<Option<String>>,
     pending_kind: Cell<NavKind>,
     blank_pending: Cell<bool>,
     blank_id: Cell<u64>,
@@ -112,12 +112,13 @@ impl Pane {
         let pane = Rc::new(Pane {
             id,
             view: spec.view,
-            tab_kind: spec.tab_kind,
             controller: RefCell::new(Some(controller.clone())),
             webview: RefCell::new(Some(webview.clone())),
             policy: RefCell::new(policy),
-            methods: RefCell::new(HashMap::new()),
             main_uri: RefCell::new(None),
+            origins: RefCell::new(BTreeSet::new()),
+            script_pending: Cell::new(0),
+            pending_navigation: RefCell::new(None),
             pending_kind: Cell::new(NavKind::NewDocument),
             blank_pending: Cell::new(false),
             blank_id: Cell::new(0),
@@ -146,6 +147,40 @@ impl Pane {
             settings4.SetIsGeneralAutofillEnabled(false)?;
         }
         pane.register(&webview, environment, spec.filter)?;
+        let scripts = pane.policy.borrow().document_scripts();
+        pane.script_pending.set(scripts.len());
+        for script in scripts {
+            let weak = Rc::downgrade(&pane);
+            unsafe {
+                webview.AddScriptToExecuteOnDocumentCreated(
+                    &HSTRING::from(script),
+                    &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                        move |result, _| {
+                            let Some(pane) = weak.upgrade() else {
+                                return Ok(());
+                            };
+                            if result.is_err() {
+                                pane.pending_navigation.borrow_mut().take();
+                                pane.emit(PaneEvent::Failed);
+                                let _ = pane.close();
+                                return Ok(());
+                            }
+                            pane.script_pending
+                                .set(pane.script_pending.get().saturating_sub(1));
+                            if pane.script_pending.get() == 0 {
+                                let navigation = pane.pending_navigation.borrow_mut().take();
+                                if let Some(url) = navigation {
+                                    if pane.navigate(&url).is_err() {
+                                        pane.emit(PaneEvent::Failed);
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
+                    )),
+                )?;
+            }
+        }
         Ok(pane)
     }
 
@@ -233,13 +268,79 @@ impl Pane {
             let weak = Rc::downgrade(self);
             webview.cast::<ICoreWebView2_4>()?.add_DownloadStarting(
                 &DownloadStartingEventHandler::create(Box::new(move |_, args| {
-                    if let Some(args) = args {
-                        args.SetCancel(true)?;
-                        args.SetHandled(true)?;
-                    }
-                    if let Some(pane) = weak.upgrade() {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    args.SetCancel(true)?;
+                    args.SetHandled(true)?;
+                    let Some(pane) = weak.upgrade() else {
+                        return Ok(());
+                    };
+                    let operation = args.DownloadOperation()?;
+                    let mut uri = PWSTR::null();
+                    operation.Uri(&mut uri)?;
+                    let uri = take_pwstr(uri);
+                    let mut total = -1;
+                    operation.TotalBytesToReceive(&mut total)?;
+                    let mut suggested = PWSTR::null();
+                    args.ResultFilePath(&mut suggested)?;
+                    let suggested = take_pwstr(suggested);
+                    let name = std::path::Path::new(&suggested)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default();
+                    let decision = pane.policy.borrow_mut().download(&uri, name, total);
+                    let fp_app::api::DownloadDecision::Save { folder, name } = decision else {
                         pane.emit(PaneEvent::Download { allowed: false });
-                    }
+                        return Ok(());
+                    };
+                    let Some(reservation) = crate::download_file::reserve(&folder, &name) else {
+                        return Ok(());
+                    };
+                    args.SetResultFilePath(&HSTRING::from(folder.join(&name).as_os_str()))?;
+                    let mut token = 0;
+                    operation.add_BytesReceivedChanged(
+                        &BytesReceivedChangedEventHandler::create(Box::new(|sender, _| {
+                            if let Some(operation) = sender {
+                                let mut bytes = 0;
+                                if operation.BytesReceived(&mut bytes).is_err()
+                                    || bytes < 0
+                                    || bytes > fp_modes::download::MAX_BYTES
+                                {
+                                    let _ = operation.Cancel();
+                                }
+                            }
+                            Ok(())
+                        })),
+                        &mut token,
+                    )?;
+                    let weak = Rc::downgrade(&pane);
+                    let completed = Cell::new(false);
+                    let reservation = RefCell::new(Some(reservation));
+                    operation.add_StateChanged(
+                        &StateChangedEventHandler::create(Box::new(move |sender, _| {
+                            let Some(operation) = sender else {
+                                return Ok(());
+                            };
+                            let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                            operation.State(&mut state)?;
+                            if state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS
+                                && !completed.replace(true)
+                            {
+                                reservation.borrow_mut().take();
+                                if let Some(pane) = weak.upgrade() {
+                                    pane.policy.borrow_mut().download_finished(
+                                        pane.id as u64,
+                                        state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+                                    );
+                                }
+                            }
+                            Ok(())
+                        })),
+                        &mut token,
+                    )?;
+                    args.SetCancel(false)?;
+                    pane.emit(PaneEvent::Download { allowed: true });
                     Ok(())
                 })),
                 &mut token,
@@ -284,13 +385,6 @@ impl Pane {
                         let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                         args.ResourceContext(&mut context)?;
                         let document = context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
-                        if document {
-                            let mut methods = pane.methods.borrow_mut();
-                            if methods.len() > 256 {
-                                methods.clear();
-                            }
-                            methods.insert(strip_fragment(&uri).to_owned(), method.clone());
-                        }
                         if filter == Filter::All
                             && !pane
                                 .policy
@@ -307,11 +401,18 @@ impl Pane {
             let weak = Rc::downgrade(self);
             webview.add_ContentLoading(
                 &ContentLoadingEventHandler::create(Box::new(move |sender, _| {
-                    if let (Some(pane), Some(sender)) = (weak.upgrade(), sender) {
-                        if let Some(url) = source_of(&sender) {
-                            pane.policy.borrow_mut().committed(&url, 0);
-                            pane.emit(PaneEvent::Committed { url });
+                    if let (Some(pane), Some(sender)) = (weak.upgrade(), sender)
+                        && let Some(url) = source_of(&sender)
+                    {
+                        if let Ok(parsed) = url::Url::parse(&url) {
+                            if matches!(parsed.scheme(), "http" | "https") {
+                                pane.origins
+                                    .borrow_mut()
+                                    .insert(parsed.origin().ascii_serialization());
+                            }
                         }
+                        pane.policy.borrow_mut().committed(&url, 0);
+                        pane.emit(PaneEvent::Committed { url });
                     }
                     Ok(())
                 })),
@@ -330,10 +431,10 @@ impl Pane {
             let weak = Rc::downgrade(self);
             webview.add_SourceChanged(
                 &SourceChangedEventHandler::create(Box::new(move |sender, _| {
-                    if let (Some(pane), Some(sender)) = (weak.upgrade(), sender) {
-                        if let Some(url) = source_of(&sender) {
-                            pane.emit(PaneEvent::SourceChanged(url));
-                        }
+                    if let (Some(pane), Some(sender)) = (weak.upgrade(), sender)
+                        && let Some(url) = source_of(&sender)
+                    {
+                        pane.emit(PaneEvent::SourceChanged(url));
                     }
                     Ok(())
                 })),
@@ -429,11 +530,10 @@ impl Pane {
                     args.Source(&mut source)?;
                     let source = take_pwstr(source);
                     let mut message = PWSTR::null();
-                    if args.TryGetWebMessageAsString(&mut message).is_ok() {
-                        pane.emit(PaneEvent::Message {
-                            source,
-                            json: take_pwstr(message),
-                        });
+                    args.WebMessageAsJson(&mut message)?;
+                    if let Some(json) = crate::browser_events::bridge_message(&take_pwstr(message))
+                    {
+                        pane.emit(PaneEvent::Message { source, json });
                     }
                     Ok(())
                 })),
@@ -485,7 +585,17 @@ impl Pane {
             if main_frame && self.pending_kind.get() != NavKind::NewDocument {
                 kind = self.pending_kind.replace(NavKind::NewDocument);
             }
-            let method = self.methods.borrow().get(strip_fragment(&url)).cloned();
+            let mut names = Vec::new();
+            if let Ok(headers) = args.RequestHeaders() {
+                for name in ["Origin", "Content-Type"] {
+                    let mut found = BOOL(0);
+                    if headers.Contains(&HSTRING::from(name), &mut found).is_ok() && found.as_bool()
+                    {
+                        names.push(name);
+                    }
+                }
+            }
+            let method = Some(crate::browser_events::navigation_method(names).to_owned());
             Ok(NavInfo {
                 url,
                 main_frame,
@@ -529,6 +639,10 @@ impl Pane {
     }
 
     pub fn navigate(&self, url: &str) -> Result<()> {
+        if self.script_pending.get() != 0 {
+            *self.pending_navigation.borrow_mut() = Some(url.into());
+            return Ok(());
+        }
         let webview = self.webview().ok_or_else(|| Error::from(E_POINTER))?;
         unsafe { webview.Navigate(&HSTRING::from(url)) }
     }
@@ -536,6 +650,46 @@ impl Pane {
     pub fn navigate_to_string(&self, html: &str) -> Result<()> {
         let webview = self.webview().ok_or_else(|| Error::from(E_POINTER))?;
         unsafe { webview.NavigateToString(&HSTRING::from(html)) }
+    }
+
+    pub fn stop(&self) {
+        if let Some(webview) = self.webview() {
+            unsafe {
+                let _ = webview.Stop();
+            }
+        }
+    }
+
+    pub fn clear_site_data(&self, keep_hosts: &[String]) {
+        let Some(webview) = self.webview() else {
+            return;
+        };
+        for origin in self.origins.borrow().iter() {
+            if url::Url::parse(origin)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .is_some_and(|host| {
+                    keep_hosts
+                        .iter()
+                        .any(|keep| keep.eq_ignore_ascii_case(&host))
+                })
+            {
+                continue;
+            }
+            let params = serde_json::json!({"origin": origin, "storageTypes": "all"}).to_string();
+            unsafe {
+                let _ = webview.CallDevToolsProtocolMethod(
+                    w!("Storage.clearDataForOrigin"),
+                    &HSTRING::from(params),
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|result, _| {
+                        if result.is_err() {
+                            eprintln!("Browser site data cleanup failed.");
+                        }
+                        Ok(())
+                    })),
+                );
+            }
+        }
     }
 
     pub fn reload(&self) {
@@ -584,13 +738,6 @@ impl Pane {
 
     pub fn source(&self) -> Option<String> {
         self.webview().and_then(|w| source_of(&w))
-    }
-
-    pub fn title(&self) -> Option<String> {
-        let w = self.webview()?;
-        let mut title = PWSTR::null();
-        unsafe { w.DocumentTitle(&mut title).ok()? };
-        Some(unsafe { take_pwstr(title) })
     }
 
     pub fn execute_script(&self, script: &str) {
@@ -676,14 +823,10 @@ impl Pane {
             None => Ok(()),
         }
     }
-
-    pub fn is_closed(&self) -> bool {
-        self.controller.borrow().is_none()
-    }
 }
 
 fn source_of(webview: &ICoreWebView2) -> Option<String> {
     let mut source = PWSTR::null();
     unsafe { webview.Source(&mut source).ok()? };
-    Some(unsafe { take_pwstr(source) })
+    Some(take_pwstr(source))
 }

@@ -101,18 +101,26 @@ impl WindowsRegistryPolicy {
     }
 }
 
-impl RegistryPolicy for WindowsRegistryPolicy {
-    fn apply_default(&self) -> Result<(), String> {
+impl WindowsRegistryPolicy {
+    fn apply_bound(&self, requested: Option<u64>) -> Result<(), String> {
         let _held = self.lock();
         let journal = self.open().map_err(|e| format!("policy journal: {e:?}"))?;
         // A journal on disk means policies may already be applied (a run that died, or an earlier
         // lock whose restore failed). Restore first so the journal records the genuine prior state,
         // never the already-disabled values.
         let mut generation = self.generation.load(Ordering::SeqCst);
+        if let Some(requested) = requested {
+            if requested <= generation {
+                return Err("lock generation is not increasing".into());
+            }
+            self.generation.store(requested, Ordering::SeqCst);
+        }
         match journal.pending() {
             Ok(None) => {}
             Ok(Some(old)) => {
-                generation = generation.max(old.owner().generation);
+                if requested.is_none() {
+                    generation = generation.max(old.owner().generation);
+                }
                 let restored = matches!(journal.restore(old.owner()), Ok(r) if r.remaining == 0);
                 if !restored {
                     return Err("an earlier policy journal could not be restored".to_owned());
@@ -125,7 +133,9 @@ impl RegistryPolicy for WindowsRegistryPolicy {
             }
             Err(e) => return Err(format!("policy journal unreadable: {e:?}")),
         }
-        let next = generation + 1;
+        let next = requested
+            .or_else(|| generation.checked_add(1))
+            .ok_or_else(|| "lock generation exhausted".to_owned())?;
         self.generation.store(next, Ordering::SeqCst);
         // A fresh handle: the file was rewritten by the restore above.
         let journal = self.open().map_err(|e| format!("policy journal: {e:?}"))?;
@@ -134,6 +144,16 @@ impl RegistryPolicy for WindowsRegistryPolicy {
             Ok((_, report)) => Err(format!("{} policies could not be applied", report.failed)),
             Err(e) => Err(format!("policy apply: {e:?}")),
         }
+    }
+}
+
+impl RegistryPolicy for WindowsRegistryPolicy {
+    fn apply_default(&self) -> Result<(), String> {
+        self.apply_bound(None)
+    }
+
+    fn apply_generation(&self, generation: u64) -> Result<(), String> {
+        self.apply_bound(Some(generation))
     }
 
     fn restore(&self) -> bool {
@@ -333,6 +353,23 @@ mod tests {
     fn deleting_defaults_with_nothing_there_is_a_success() {
         let fx = Fixture::new("empty");
         assert!(delete_default_values(Some(&fx.root)));
+    }
+
+    #[test]
+    fn reused_zero_and_exhausted_generations_refuse_before_any_policy_changes() {
+        let fx = Fixture::new("generation");
+        let lease = ApplicationLease::acquire(&fx.dir).unwrap();
+        let generation = Arc::new(AtomicU64::new(5));
+        let path = fx.dir.join("policy.journal");
+        let reg = WindowsRegistryPolicy::new(lease.identity(), path.clone(), generation.clone());
+        for value in [0, 4, 5] {
+            assert!(reg.apply_generation(value).is_err());
+            assert_eq!(generation.load(Ordering::SeqCst), 5);
+            assert!(!path.exists());
+        }
+        generation.store(u64::MAX, Ordering::SeqCst);
+        assert!(reg.apply_default().is_err());
+        assert!(!path.exists());
     }
 
     #[test]

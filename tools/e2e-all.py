@@ -52,8 +52,8 @@ def main():
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--schemes", default="http,https")
     args = parser.parse_args()
-    if shutil.disk_usage(ROOT).free < 1.5 * 1024 ** 3:
-        raise SystemExit("fewer than 1.5 GiB free; e2e stopped")
+    if shutil.disk_usage(ROOT).free < 2 * 1024 ** 3:
+        raise SystemExit("fewer than 2 GiB free; e2e stopped")
     import os
     target = args.target_dir or Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
     suffix = ".exe" if sys.platform == "win32" else ""

@@ -8,8 +8,8 @@ use fp_core::crypto::CryptoError;
 use fp_core::crypto::device::DeviceKey;
 use fp_windows::device_identity::WindowsDeviceIdentity;
 use fp_windows::runtime::ApplicationLease;
-use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
+use std::sync::mpsc::{self, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 enum Request {
@@ -22,7 +22,10 @@ struct KeyThread {
 }
 
 impl KeyThread {
-    fn ask<T>(&self, make: impl FnOnce(Sender<Result<T, CryptoError>>) -> Request) -> Result<T, CryptoError> {
+    fn ask<T>(
+        &self,
+        make: impl FnOnce(Sender<Result<T, CryptoError>>) -> Request,
+    ) -> Result<T, CryptoError> {
         let (reply, answer) = mpsc::channel();
         self.requests
             .lock()
@@ -53,7 +56,9 @@ impl WinIdentity {
     /// Resolve this PC's identity under the application lease. A PC without a usable hardware key still gets
     /// an identity (`key()` is `None`; the app raises `device_key_unavailable`).
     pub fn open(lease: &'static ApplicationLease) -> Result<Self, String> {
-        let (ready, resolved) = mpsc::channel::<Result<(String, Option<Sender<Request>>), String>>();
+        let lease = lease.identity();
+        let (ready, resolved) =
+            mpsc::channel::<Result<(String, Option<Sender<Request>>), String>>();
         std::thread::Builder::new()
             .name("fairplay-device-key".into())
             .spawn(move || {
@@ -61,8 +66,11 @@ impl WinIdentity {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
-                let assertion = WindowsDeviceIdentity::open(lease.directory().to_path_buf(), lease)
-                    .and_then(|identity| identity.resolve(now));
+                let assertion = WindowsDeviceIdentity::open_with_identity(
+                    lease.directory().to_path_buf(),
+                    lease,
+                )
+                .and_then(|identity| identity.resolve(now));
                 let assertion = match assertion {
                     Ok(assertion) => assertion,
                     Err(error) => {
@@ -91,7 +99,9 @@ impl WinIdentity {
                 }
             })
             .map_err(|error| error.to_string())?;
-        let (device_id, requests) = resolved.recv().map_err(|_| "the key thread stopped".to_owned())??;
+        let (device_id, requests) = resolved
+            .recv()
+            .map_err(|_| "the key thread stopped".to_owned())??;
         Ok(Self {
             device_id,
             key: requests.map(|requests| KeyThread {

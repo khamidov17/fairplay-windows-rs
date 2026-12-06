@@ -152,7 +152,11 @@ fn the_box_opens_in_a_private_view_and_reports_when_it_loaded() {
     forward_box(&mut rig, &open_box_json("duke.app.box.com"));
     assert!(rig.saw(|c| matches!(
         c,
-        UiCommand::OpenView { kind: ViewKind::Box, profile: ProfileKind::Private, .. }
+        UiCommand::OpenView {
+            kind: ViewKind::Box,
+            profile: ProfileKind::Private,
+            ..
+        }
     )));
     rig.ready_views();
     let view = rig.view_of(ViewKind::Box).unwrap();
@@ -173,7 +177,13 @@ fn the_box_opens_in_a_private_view_and_reports_when_it_loaded() {
     assert_eq!(
         rig.commands
             .iter()
-            .filter(|c| matches!(c, UiCommand::OpenView { kind: ViewKind::Box, .. }))
+            .filter(|c| matches!(
+                c,
+                UiCommand::OpenView {
+                    kind: ViewKind::Box,
+                    ..
+                }
+            ))
             .count(),
         0
     );
@@ -182,10 +192,20 @@ fn the_box_opens_in_a_private_view_and_reports_when_it_loaded() {
 #[test]
 fn the_box_page_policy_is_enforced() {
     let (mut rig, view) = locked_rig_with_box();
+    rig.send(Event::NavigationCompleted {
+        view,
+        nav_id: 1,
+        ok: true,
+        url: BOX_START.into(),
+        http_status: Some(200),
+    });
     let app = &mut rig.app;
     let allow = Answer::Nav(NavDecision::Allow);
     assert_eq!(app.query(view, &nav(&format!("{BOX_START}/folder"))), allow);
-    assert_eq!(app.query(view, &nav("https://sso.services.box.net/login")), allow);
+    assert_eq!(
+        app.query(view, &nav("https://sso.services.box.net/login")),
+        allow
+    );
     for blocked in [
         "https://duke.app.box.com/other/path",
         "https://example.com/",
@@ -193,33 +213,100 @@ fn the_box_page_policy_is_enforced() {
         "ftp://duke.app.box.com/s/AbCdEf0123456789",
     ] {
         assert!(
-            matches!(app.query(view, &nav(blocked)), Answer::Nav(NavDecision::Block { .. })),
+            matches!(
+                app.query(view, &nav(blocked)),
+                Answer::Nav(NavDecision::Block { .. })
+            ),
             "{blocked}"
         );
     }
-    let res = |url: &str, kind| Query::Resource { url: url.into(), kind, source: String::new() };
-    assert_eq!(app.query(view, &res("https://cdn01.boxcdn.net/a.js", ResourceKind::Subresource)), Answer::Allow(true));
-    assert_eq!(app.query(view, &res("https://tracker.example.com/a.js", ResourceKind::Subresource)), Answer::Allow(false));
-    assert_eq!(app.query(view, &res("https://duke.app.box.com/upload/x", ResourceKind::Subresource)), Answer::Allow(false));
-    assert_eq!(app.query(view, &res("http://cdn01.boxcdn.net/a.js", ResourceKind::Subresource)), Answer::Allow(false));
+    let res = |url: &str, kind| Query::Resource {
+        url: url.into(),
+        kind,
+        source: String::new(),
+    };
     assert_eq!(
-        app.query(view, &Query::FrameNavigation { url: "https://example.com/".into(), source: String::new() }),
-        Answer::Allow(false)
-    );
-    assert_eq!(
-        app.query(view, &Query::FrameNavigation { url: "about:blank".into(), source: String::new() }),
+        app.query(
+            view,
+            &res("https://cdn01.boxcdn.net/a.js", ResourceKind::Subresource)
+        ),
         Answer::Allow(true)
     );
     assert_eq!(
-        app.query(view, &Query::Download { url: BOX_START.into(), suggested_name: "a.pdf".into(), total_bytes: 1 }),
-        Answer::Download(DownloadDecision::Refuse)
-    );
-    assert_eq!(
-        app.query(view, &Query::Permission { origin: "https://duke.app.box.com".into(), kind: "camera".into() }),
+        app.query(
+            view,
+            &res(
+                "https://tracker.example.com/a.js",
+                ResourceKind::Subresource
+            )
+        ),
         Answer::Allow(false)
     );
     assert_eq!(
-        app.query(view, &Query::ExternalScheme { url: "mailto:a@b.c".into() }),
+        app.query(
+            view,
+            &res(
+                "https://duke.app.box.com/upload/x",
+                ResourceKind::Subresource
+            )
+        ),
+        Answer::Allow(false)
+    );
+    assert_eq!(
+        app.query(
+            view,
+            &res("http://cdn01.boxcdn.net/a.js", ResourceKind::Subresource)
+        ),
+        Answer::Allow(false)
+    );
+    assert_eq!(
+        app.query(
+            view,
+            &Query::FrameNavigation {
+                url: "https://example.com/".into(),
+                source: String::new()
+            }
+        ),
+        Answer::Allow(false)
+    );
+    assert_eq!(
+        app.query(
+            view,
+            &Query::FrameNavigation {
+                url: "about:blank".into(),
+                source: String::new()
+            }
+        ),
+        Answer::Allow(true)
+    );
+    assert_eq!(
+        app.query(
+            view,
+            &Query::Download {
+                url: BOX_START.into(),
+                suggested_name: "a.pdf".into(),
+                total_bytes: 1
+            }
+        ),
+        Answer::Download(DownloadDecision::Refuse)
+    );
+    assert_eq!(
+        app.query(
+            view,
+            &Query::Permission {
+                origin: "https://duke.app.box.com".into(),
+                kind: "camera".into()
+            }
+        ),
+        Answer::Allow(false)
+    );
+    assert_eq!(
+        app.query(
+            view,
+            &Query::ExternalScheme {
+                url: "mailto:a@b.c".into()
+            }
+        ),
         Answer::Allow(false)
     );
 }
@@ -228,16 +315,30 @@ fn the_box_page_policy_is_enforced() {
 fn a_box_popup_loads_in_the_same_view_for_a_sign_in_page_only() {
     let (mut rig, view) = locked_rig_with_box();
     rig.take();
-    let popup = |url: &str| Query::NewWindow { url: url.into(), user_initiated: true, source: BOX_START.into() };
+    let popup = |url: &str| Query::NewWindow {
+        url: url.into(),
+        user_initiated: true,
+        source: BOX_START.into(),
+    };
     assert_eq!(
-        rig.app.query(view, &popup("https://sso.services.box.net/auth")),
+        rig.app
+            .query(view, &popup("https://sso.services.box.net/auth")),
         Answer::NewWindow(NewWindowDecision::Refuse)
     );
     rig.pump();
-    assert_eq!(navigations(&rig), vec!["https://sso.services.box.net/auth".to_owned()]);
+    assert_eq!(
+        navigations(&rig),
+        vec!["https://sso.services.box.net/auth".to_owned()]
+    );
     rig.take();
-    for refused in ["https://example.com/", "https://duke.app.box.com/s/AbCdEf0123456789/x"] {
-        assert_eq!(rig.app.query(view, &popup(refused)), Answer::NewWindow(NewWindowDecision::Refuse));
+    for refused in [
+        "https://example.com/",
+        "https://duke.app.box.com/s/AbCdEf0123456789/x",
+    ] {
+        assert_eq!(
+            rig.app.query(view, &popup(refused)),
+            Answer::NewWindow(NewWindowDecision::Refuse)
+        );
         rig.pump();
     }
     assert!(navigations(&rig).is_empty());
@@ -246,14 +347,28 @@ fn a_box_popup_loads_in_the_same_view_for_a_sign_in_page_only() {
 #[test]
 fn a_box_that_leaves_its_folder_is_sent_back_then_closed() {
     let (mut rig, view) = locked_rig_with_box();
-    rig.send(Event::NavigationCompleted { view, nav_id: 1, ok: true, url: BOX_START.into(), http_status: Some(200) });
+    rig.send(Event::NavigationCompleted {
+        view,
+        nav_id: 1,
+        ok: true,
+        url: BOX_START.into(),
+        http_status: Some(200),
+    });
     rig.take();
-    rig.send(Event::SourceChanged { view, url: "https://duke.app.box.com/s/OtherShare0000000".into() });
+    rig.send(Event::SourceChanged {
+        view,
+        url: "https://duke.app.box.com/s/OtherShare0000000".into(),
+    });
     assert_eq!(navigations(&rig), vec![BOX_START.to_owned()]);
-    assert!(rig.saw(|c| matches!(c, UiCommand::Notice { text, .. } if text == "Not part of this exam page")));
+    assert!(rig.saw(
+        |c| matches!(c, UiCommand::Notice { text, .. } if text == "Not part of this exam page")
+    ));
     rig.take();
     rig.advance(Duration::from_secs(1), 1);
-    rig.send(Event::SourceChanged { view, url: "https://duke.app.box.com/s/Another00000000000".into() });
+    rig.send(Event::SourceChanged {
+        view,
+        url: "https://duke.app.box.com/s/Another00000000000".into(),
+    });
     assert!(rig.saw(|c| matches!(c, UiCommand::CloseView { view: v, wipe: true } if *v == view)));
     assert!(told_contains(&rig, "\"state\":\"closed\""));
 }
@@ -317,7 +432,12 @@ fn the_box_command_close_and_the_strip_button_close_it() {
 #[test]
 fn a_view_that_is_not_the_box_gets_no_box_answers() {
     let (mut rig, _) = locked_rig_with_box();
-    assert_eq!(rig.app.query(4242, &nav(BOX_START)), Answer::Nav(NavDecision::Block { notice: String::new() }));
+    assert_eq!(
+        rig.app.query(4242, &nav(BOX_START)),
+        Answer::Nav(NavDecision::Block {
+            notice: String::new()
+        })
+    );
 }
 
 // ---------------------------------------------------------------- homework
@@ -355,10 +475,17 @@ fn the_homework_panel_opens_in_a_private_view() {
     forward_hw(&mut rig, &open_hw_json());
     assert!(rig.saw(|c| matches!(
         c,
-        UiCommand::OpenView { kind: ViewKind::Homework, profile: ProfileKind::Private, .. }
+        UiCommand::OpenView {
+            kind: ViewKind::Homework,
+            profile: ProfileKind::Private,
+            ..
+        }
     )));
     rig.ready_views();
-    assert_eq!(navigations(&rig), vec!["https://login.example.edu/start".to_owned()]);
+    assert_eq!(
+        navigations(&rig),
+        vec!["https://login.example.edu/start".to_owned()]
+    );
     assert!(told(&rig).is_empty());
 }
 
@@ -369,7 +496,10 @@ fn the_homework_panel_refuses_during_a_lock() {
         lock(&mut rig, owner);
         forward_hw(&mut rig, &open_hw_json());
         assert!(rig.view_of(ViewKind::Homework).is_none(), "{owner:?}");
-        assert!(told_contains(&rig, "Not available during an exam"), "{owner:?}");
+        assert!(
+            told_contains(&rig, "Not available during an exam"),
+            "{owner:?}"
+        );
         assert!(told_contains(&rig, HW_STATE), "{owner:?}");
     }
 }
@@ -406,29 +536,73 @@ fn the_homework_panel_shows_only_sign_in_pages() {
     let view = open_hw(&mut rig);
     let app = &mut rig.app;
     let allow = Answer::Nav(NavDecision::Allow);
-    assert_eq!(app.query(view, &nav("https://login.example.edu/start")), allow);
-    assert_eq!(app.query(view, &nav("https://idp.sso.example.edu/saml")), allow);
-    for blocked in ["https://example.com/", "http://login.example.edu/start", "https://login.example.edu:8443/", "file:///C:/x"] {
-        assert!(matches!(app.query(view, &nav(blocked)), Answer::Nav(NavDecision::Block { .. })), "{blocked}");
+    assert_eq!(
+        app.query(view, &nav("https://login.example.edu/start")),
+        allow
+    );
+    assert_eq!(
+        app.query(view, &nav("https://idp.sso.example.edu/saml")),
+        allow
+    );
+    for blocked in [
+        "https://example.com/",
+        "http://login.example.edu/start",
+        "https://login.example.edu:8443/",
+        "file:///C:/x",
+    ] {
+        assert!(
+            matches!(
+                app.query(view, &nav(blocked)),
+                Answer::Nav(NavDecision::Block { .. })
+            ),
+            "{blocked}"
+        );
     }
     assert_eq!(
-        app.query(view, &Query::FrameNavigation { url: "https://example.com/".into(), source: String::new() }),
+        app.query(
+            view,
+            &Query::FrameNavigation {
+                url: "https://example.com/".into(),
+                source: String::new()
+            }
+        ),
         Answer::Allow(false)
     );
     assert_eq!(
-        app.query(view, &Query::FrameNavigation { url: "about:blank".into(), source: String::new() }),
+        app.query(
+            view,
+            &Query::FrameNavigation {
+                url: "about:blank".into(),
+                source: String::new()
+            }
+        ),
         Answer::Allow(true)
     );
     assert_eq!(
-        app.query(view, &Query::Download { url: "https://login.example.edu/a".into(), suggested_name: "a".into(), total_bytes: 1 }),
+        app.query(
+            view,
+            &Query::Download {
+                url: "https://login.example.edu/a".into(),
+                suggested_name: "a".into(),
+                total_bytes: 1
+            }
+        ),
         Answer::Download(DownloadDecision::Refuse)
     );
     assert_eq!(
-        app.query(view, &Query::Permission { origin: "https://login.example.edu".into(), kind: "camera".into() }),
+        app.query(
+            view,
+            &Query::Permission {
+                origin: "https://login.example.edu".into(),
+                kind: "camera".into()
+            }
+        ),
         Answer::Allow(false)
     );
     rig.pump();
-    assert!(rig.saw(|c| matches!(c, UiCommand::Notice { text, .. } if text == "This page isn't part of sign-in")));
+    assert!(rig.saw(
+        |c| matches!(c, UiCommand::Notice { text, .. } if text == "This page isn't part of sign-in")
+    ));
 }
 
 #[test]
@@ -437,14 +611,20 @@ fn the_finish_address_with_the_right_state_hands_the_ticket_to_the_page() {
     let view = open_hw(&mut rig);
     rig.take();
     let done = format!("https://hw.example.edu/done#ticket={HW_TICKET}&state={HW_STATE}");
-    assert!(matches!(rig.app.query(view, &nav(&done)), Answer::Nav(NavDecision::Block { .. })));
+    assert!(matches!(
+        rig.app.query(view, &nav(&done)),
+        Answer::Nav(NavDecision::Block { .. })
+    ));
     rig.pump();
     assert!(rig.saw(|c| matches!(c, UiCommand::CloseView { view: v, wipe: true } if *v == view)));
     assert!(told_contains(&rig, "homeworkLoginResult"));
     assert!(told_contains(&rig, HW_TICKET));
     assert!(told_contains(&rig, HW_STATE));
     // The panel is gone: nothing more is answered for it.
-    assert!(matches!(rig.app.query(view, &nav(&done)), Answer::Nav(NavDecision::Block { .. })));
+    assert!(matches!(
+        rig.app.query(view, &nav(&done)),
+        Answer::Nav(NavDecision::Block { .. })
+    ));
 }
 
 #[test]
@@ -452,8 +632,12 @@ fn a_finish_address_with_the_wrong_state_is_ignored() {
     let mut rig = rig_with_page();
     let view = open_hw(&mut rig);
     rig.take();
-    let done = format!("https://hw.example.edu/done#ticket={HW_TICKET}&state=other-state-0123456789");
-    assert!(matches!(rig.app.query(view, &nav(&done)), Answer::Nav(NavDecision::Block { .. })));
+    let done =
+        format!("https://hw.example.edu/done#ticket={HW_TICKET}&state=other-state-0123456789");
+    assert!(matches!(
+        rig.app.query(view, &nav(&done)),
+        Answer::Nav(NavDecision::Block { .. })
+    ));
     rig.pump();
     assert!(!rig.saw(|c| matches!(c, UiCommand::CloseView { .. })));
     assert!(told(&rig).is_empty());
@@ -464,7 +648,9 @@ fn closing_the_homework_panel_answers_cancelled() {
     let mut rig = rig_with_page();
     let view = open_hw(&mut rig);
     rig.take();
-    rig.send(Event::Toolbar(ToolbarAction::Button("close_homework".into())));
+    rig.send(Event::Toolbar(ToolbarAction::Button(
+        "close_homework".into(),
+    )));
     assert!(rig.saw(|c| matches!(c, UiCommand::CloseView { view: v, wipe: true } if *v == view)));
     assert!(told_contains(&rig, "\"cancelled\":true"));
     assert!(told_contains(&rig, HW_STATE));
@@ -475,14 +661,20 @@ fn a_failed_homework_page_answers_an_error() {
     let mut rig = rig_with_page();
     let view = open_hw(&mut rig);
     rig.take();
-    rig.send(Event::ProcessFailed { view, kind: ProcessFailure::Crashed });
+    rig.send(Event::ProcessFailed {
+        view,
+        kind: ProcessFailure::Crashed,
+    });
     assert!(told_contains(&rig, "The sign-in page stopped working"));
     assert!(rig.saw(|c| matches!(c, UiCommand::CloseView { wipe: true, .. })));
 
     let mut rig = rig_with_page();
     let view = open_hw(&mut rig);
     rig.take();
-    rig.send(Event::ViewFailed { view, reason: "no webview".into() });
+    rig.send(Event::ViewFailed {
+        view,
+        reason: "no webview".into(),
+    });
     assert!(told_contains(&rig, "could not be opened"));
 }
 
@@ -492,16 +684,31 @@ fn the_homework_start_page_is_loaded_again_at_most_three_times() {
     let view = open_hw(&mut rig);
     let done = |rig: &mut Rig| {
         rig.take();
-        rig.send(Event::NavigationCompleted { view, nav_id: 2, ok: true, url: "https://login.example.edu/start".into(), http_status: Some(200) });
+        rig.send(Event::NavigationCompleted {
+            view,
+            nav_id: 2,
+            ok: true,
+            url: "https://login.example.edu/start".into(),
+            http_status: Some(200),
+        });
         navigations(rig)
     };
     for _ in 0..3 {
-        assert_eq!(done(&mut rig), vec!["https://login.example.edu/start".to_owned()]);
+        assert_eq!(
+            done(&mut rig),
+            vec!["https://login.example.edu/start".to_owned()]
+        );
     }
     assert!(done(&mut rig).is_empty());
     // A failed load or another page never resumes.
     rig.take();
-    rig.send(Event::NavigationCompleted { view, nav_id: 3, ok: false, url: "https://login.example.edu/start".into(), http_status: None });
+    rig.send(Event::NavigationCompleted {
+        view,
+        nav_id: 3,
+        ok: false,
+        url: "https://login.example.edu/start".into(),
+        http_status: None,
+    });
     assert!(navigations(&rig).is_empty());
 }
 
@@ -624,14 +831,20 @@ fn remember_me_saves_and_gives_the_token_back_only_after_the_prompt() {
     rig.app.set_remember_device(device.clone());
     forward_hw(&mut rig, &save_json(REMEMBERED));
     assert!(told_contains(&rig, "\"saved\":true"));
-    assert!(!told_contains(&rig, REMEMBERED), "the token is never sent back on save");
+    assert!(
+        !told_contains(&rig, REMEMBERED),
+        "the token is never sent back on save"
+    );
     let state = rig.app.homework_remember_state();
     assert_eq!(state, json!({ "available": true, "name": "Student One" }));
     assert!(!state.to_string().contains(REMEMBERED));
 
     rig.take();
     forward_hw(&mut rig, UNLOCK);
-    assert_eq!(device.log.lock().unwrap().prompts, vec!["Sign in to your homework".to_owned()]);
+    assert_eq!(
+        device.log.lock().unwrap().prompts,
+        vec!["Sign in to your homework".to_owned()]
+    );
     assert!(told_contains(&rig, REMEMBERED));
     assert!(told_contains(&rig, "rememberResult"));
 }
@@ -660,7 +873,10 @@ fn remember_me_gives_no_token_during_an_exam() {
     forward_hw(&mut rig, UNLOCK);
     assert!(told_contains(&rig, "Not available during an exam"));
     assert!(!told_contains(&rig, REMEMBERED));
-    assert!(device.log.lock().unwrap().prompts.is_empty(), "no prompt during an exam");
+    assert!(
+        device.log.lock().unwrap().prompts.is_empty(),
+        "no prompt during an exam"
+    );
 }
 
 #[test]
@@ -691,7 +907,10 @@ fn forgetting_and_a_save_without_a_token_drop_the_old_one() {
     forward_hw(&mut rig, &save_json(REMEMBERED));
     assert!(device.log.lock().unwrap().token.is_some());
     // A refresh that lost its token must not leave the stale one behind.
-    forward_hw(&mut rig, r#"{"action":"rememberSave","name":"Student One"}"#);
+    forward_hw(
+        &mut rig,
+        r#"{"action":"rememberSave","name":"Student One"}"#,
+    );
     assert_eq!(device.log.lock().unwrap().token, None);
 }
 

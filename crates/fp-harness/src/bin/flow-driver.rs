@@ -22,6 +22,7 @@ use fp_core::crypto::native_exit::{self, ServerSecretRequest, SignedVerifierRepl
 use fp_core::native_lock::{
     AttemptResult, Monotonic, NativeExitEngine, NativeLockState, NativeLockStore, StoreError,
 };
+use fp_core::native_schedule::{Kind as PollKind, PollPlan};
 use fp_core::native_trust::{NativeSession, Request, VerifierTrust, verify_live};
 use fp_core::transport_policy::{CertificateEvidence, TlsDecision, pinned_tls_decision};
 use fp_core::update::UpdateContext;
@@ -29,7 +30,6 @@ use fp_session::generic_flow::{
     FlowEffect, FlowTimer, GenericExamConfig, GenericExamFlow, recover_interrupted_leave,
 };
 use fp_session::leave::{FileLeaveMarkerStore, LeaveEffect, LeaveMarkerStore, QuitChoice};
-use fp_session::poll::{NativePollPlan, PollKind};
 use fp_session::release::decide as release_decide;
 use fp_update::check::{ApiReply, ApiSource, CheckEnv, CheckResult, Found, check_for_update};
 use fp_update::download::{ByteSource, Opened, Options, Sleeper, SourceError};
@@ -172,7 +172,7 @@ struct Native {
     engine: NativeExitEngine<SharedState>,
     session: NativeSession,
     request: Option<Request>,
-    plan: NativePollPlan,
+    plan: PollPlan,
 }
 
 type Failure = String;
@@ -382,7 +382,7 @@ impl Driver {
                     engine: NativeExitEngine::new(store.clone()),
                     store,
                     request: None,
-                    plan: NativePollPlan::new(),
+                    plan: PollPlan::default(),
                 });
                 Ok(
                     json!({"lock_id":lock_id,"display":native_exit::display_lock_id(&lock_id).map_err(fail)?}),
@@ -503,9 +503,10 @@ impl Driver {
             }
             Command::NativePoll { now_s, renewed } => {
                 let n = self.native()?;
-                let kind = n.plan.next(now_s);
+                let now = Duration::try_from_secs_f64(now_s).map_err(fail)?;
+                let kind = n.plan.next(now);
                 if renewed && kind == PollKind::Renew {
-                    n.plan.renew_succeeded(now_s);
+                    n.plan.renew_succeeded(now);
                 }
                 Ok(json!({"kind":format!("{kind:?}")}))
             }

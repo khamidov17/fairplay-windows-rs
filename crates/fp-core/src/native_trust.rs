@@ -424,6 +424,10 @@ impl NativeSession {
         Ok(request)
     }
 
+    pub fn is_current_request(&self, request: &Request) -> bool {
+        self.pending.as_ref() == Some(request)
+    }
+
     pub fn binding(&self) -> Option<&Binding> {
         self.binding.as_ref()
     }

@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, HSTRING, PCWSTR, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 pub const fn rgb((r, g, b): (u8, u8, u8)) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
@@ -107,6 +107,7 @@ pub fn scale(v: i32, dpi: u32) -> i32 {
     v * dpi as i32 / 96
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn child(
     parent: HWND,
     instance: HINSTANCE,
@@ -202,6 +203,7 @@ pub struct ViewState {
     pub toolbar: RECT,
     pub content: RECT,
     pub tab_titles: Vec<String>,
+    pub shared_profile: bool,
 }
 
 impl ViewState {
@@ -230,6 +232,7 @@ impl ViewState {
             toolbar: RECT::default(),
             content: RECT::default(),
             tab_titles: Vec::new(),
+            shared_profile: false,
         }
     }
 }
@@ -298,8 +301,4 @@ impl View {
             }
         }
     }
-}
-
-pub fn last_error() -> Error {
-    Error::from_thread()
 }

@@ -82,7 +82,9 @@ fn start_shows_the_start_page_without_top_sites() {
     let mut rig = Rig::new();
     rig.app.start();
     rig.pump();
-    assert!(rig.saw(|c| matches!(c, UiCommand::ShowStart { notice: None, top_sites } if top_sites.is_empty())));
+    assert!(rig.saw(
+        |c| matches!(c, UiCommand::ShowStart { notice: None, top_sites } if top_sites.is_empty())
+    ));
     assert!(rig.view_of(ViewKind::Site).is_none());
 }
 
@@ -94,12 +96,18 @@ fn a_typed_address_opens_a_private_site_view() {
     let view = site_view(&rig);
     assert!(rig.saw(|c| matches!(
         c,
-        UiCommand::OpenView { kind: ViewKind::Site, profile: ProfileKind::Private, .. }
+        UiCommand::OpenView {
+            kind: ViewKind::Site,
+            profile: ProfileKind::Private,
+            ..
+        }
     )));
     assert!(navigated_to(&rig).contains(&"https://example.com/".to_owned()));
     assert!(rig.saw(|c| matches!(c, UiCommand::ShowView { view: v } if *v == view)));
-    assert!(rig.saw(|c| matches!(c, UiCommand::SetToolbar(t) if t.mode == ToolbarMode::Site
-        && t.address.as_deref() == Some("example.com") && t.address_editable)));
+    assert!(rig.saw(
+        |c| matches!(c, UiCommand::SetToolbar(t) if t.mode == ToolbarMode::Site
+        && t.address.as_deref() == Some("example.com") && t.address_editable)
+    ));
 }
 
 #[test]
@@ -119,7 +127,6 @@ fn addresses_the_policy_refuses_never_open() {
         "javascript:alert(1)",
         "file:///C:/Windows/win.ini",
         "https://user:secret@example.com/",
-        "http://192.168.1.10/",
     ] {
         let mut rig = started();
         rig.take();
@@ -151,7 +158,10 @@ fn a_challenge_header_starts_a_connect_exam() {
     });
     assert_eq!(
         rig.app.site.begun,
-        vec![(CHALLENGE_SCHOOL.to_owned(), "https://school.test/quiz".to_owned())]
+        vec![(
+            CHALLENGE_SCHOOL.to_owned(),
+            "https://school.test/quiz".to_owned()
+        )]
     );
 }
 
@@ -236,7 +246,12 @@ fn top_sites_survive_a_restart_on_the_same_disk() {
     rig.pump();
     typed(&mut rig, "https://news.example.org/today?id=7#top");
     let view = site_view(&rig);
-    visit(&mut rig, view, "https://news.example.org/today?id=7#top", "Daily News");
+    visit(
+        &mut rig,
+        view,
+        "https://news.example.org/today?id=7#top",
+        "Daily News",
+    );
     drop(rig);
 
     let mut again = Rig::with(state.clone(), stores);
@@ -247,7 +262,13 @@ fn top_sites_survive_a_restart_on_the_same_disk() {
     assert_eq!(cards[0].title, "Daily News");
     // The query and the fragment are never kept.
     assert_eq!(cards[0].address, "https://news.example.org/today");
-    let saved = state.0.lock().unwrap().get("top-sites.json").cloned().unwrap();
+    let saved = state
+        .0
+        .lock()
+        .unwrap()
+        .get("top-sites.json")
+        .cloned()
+        .unwrap();
     let saved = String::from_utf8(saved).unwrap();
     assert!(!saved.contains("id=7"));
 }
@@ -288,7 +309,10 @@ fn a_locked_pc_refuses_to_open_sites() {
     typed(&mut rig, "example.com");
     assert!(rig.view_of(ViewKind::Site).is_none());
     assert!(navigated_to(&rig).is_empty());
-    assert_eq!(start_notice(&rig).as_deref(), Some("Finish or leave the current exam first."));
+    assert_eq!(
+        start_notice(&rig).as_deref(),
+        Some("Finish or leave the current exam first.")
+    );
     rig.send(Event::OpenLink {
         url: "fairplay://open?url=https%3A%2F%2Fexample.com%2F".into(),
     });
@@ -312,7 +336,6 @@ fn broken_or_dangerous_fairplay_links_open_nothing() {
     for link in [
         "fairplay://open?url=javascript%3Aalert(1)",
         "fairplay://open?url=https%3A%2F%2Fu%3Ap%40exam.example.edu%2F",
-        "fairplay://open?url=http%3A%2F%2F10.200.31.64%2F",
         "fairplay://open",
         "fairplay://other?url=https%3A%2F%2Fexample.com%2F",
     ] {
@@ -329,24 +352,62 @@ fn the_site_browser_answers_the_policy_questions() {
     typed(&mut rig, "example.com");
     let view = site_view(&rig);
     let app = &mut rig.app;
-    assert_eq!(app.query(view, &nav_query("https://example.com/a")), Answer::Nav(NavDecision::Allow));
-    for blocked in ["ftp://example.com/", "file:///C:/x", "ms-settings:", "intent://x"] {
-        assert!(matches!(app.query(view, &nav_query(blocked)), Answer::Nav(NavDecision::Block { .. })), "{blocked}");
+    assert_eq!(
+        app.query(view, &nav_query("https://example.com/a")),
+        Answer::Nav(NavDecision::Allow)
+    );
+    for blocked in [
+        "ftp://example.com/",
+        "file:///C:/x",
+        "ms-settings:",
+        "intent://x",
+    ] {
+        assert!(
+            matches!(
+                app.query(view, &nav_query(blocked)),
+                Answer::Nav(NavDecision::Block { .. })
+            ),
+            "{blocked}"
+        );
     }
     assert_eq!(
-        app.query(view, &Query::Download { url: "https://example.com/a.zip".into(), suggested_name: "a.zip".into(), total_bytes: 10 }),
+        app.query(
+            view,
+            &Query::Download {
+                url: "https://example.com/a.zip".into(),
+                suggested_name: "a.zip".into(),
+                total_bytes: 10
+            }
+        ),
         Answer::Download(DownloadDecision::Refuse)
     );
     assert_eq!(
-        app.query(view, &Query::Permission { origin: "https://example.com".into(), kind: "camera".into() }),
+        app.query(
+            view,
+            &Query::Permission {
+                origin: "https://example.com".into(),
+                kind: "camera".into()
+            }
+        ),
         Answer::Allow(false)
     );
     assert_eq!(
-        app.query(view, &Query::ExternalScheme { url: "mailto:a@b.c".into() }),
+        app.query(
+            view,
+            &Query::ExternalScheme {
+                url: "mailto:a@b.c".into()
+            }
+        ),
         Answer::Allow(false)
     );
     assert_eq!(
-        app.query(view, &Query::Certificate { host: "example.com".into(), chain: vec![[0; 32]] }),
+        app.query(
+            view,
+            &Query::Certificate {
+                host: "example.com".into(),
+                chain: vec![[0; 32]]
+            }
+        ),
         Answer::Allow(false)
     );
 }
@@ -357,13 +418,20 @@ fn a_new_window_loads_in_the_same_view_for_allowed_schemes_only() {
     typed(&mut rig, "example.com");
     let view = site_view(&rig);
     rig.take();
-    let popup = |url: &str| Query::NewWindow { url: url.into(), user_initiated: true, source: "https://example.com/".into() };
+    let popup = |url: &str| Query::NewWindow {
+        url: url.into(),
+        user_initiated: true,
+        source: "https://example.com/".into(),
+    };
     assert_eq!(
         rig.app.query(view, &popup("https://example.com/popup")),
         Answer::NewWindow(NewWindowDecision::Refuse)
     );
     rig.pump();
-    assert_eq!(navigated_to(&rig), vec!["https://example.com/popup".to_owned()]);
+    assert_eq!(
+        navigated_to(&rig),
+        vec!["https://example.com/popup".to_owned()]
+    );
     rig.take();
     assert_eq!(
         rig.app.query(view, &popup("ms-settings:network")),
@@ -384,7 +452,14 @@ fn a_site_view_that_outlives_a_lock_answers_no_to_everything() {
         Answer::Nav(NavDecision::Block { .. })
     ));
     assert_eq!(
-        rig.app.query(view, &Query::Resource { url: "https://example.com/x.js".into(), kind: ResourceKind::Subresource, source: String::new() }),
+        rig.app.query(
+            view,
+            &Query::Resource {
+                url: "https://example.com/x.js".into(),
+                kind: ResourceKind::Subresource,
+                source: String::new()
+            }
+        ),
         Answer::Allow(false)
     );
 }
@@ -392,12 +467,17 @@ fn a_site_view_that_outlives_a_lock_answers_no_to_everything() {
 #[test]
 fn the_site_status_question_carries_only_the_origin() {
     let mut rig = started();
-    rig.net.when("site-status", |_| reply(200, serde_json::json!({ "state": "connected" })));
+    rig.net.when("site-status", |_| {
+        reply(200, serde_json::json!({ "state": "connected" }))
+    });
     rig.take();
     typed(&mut rig, "https://school.test/secret/path?token=abc");
     let seen = rig.net.seen_to("site-status");
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].json(), serde_json::json!({ "origin": "https://school.test" }));
+    assert_eq!(
+        seen[0].json(),
+        serde_json::json!({ "origin": "https://school.test" })
+    );
     assert!(rig.saw(|c| matches!(c, UiCommand::SetToolbar(t)
         if t.status.as_deref() == Some("Connected to FairPlay"))));
 }
@@ -445,18 +525,20 @@ fn the_toolbar_of_another_flow_is_not_ours() {
 #[test]
 fn a_finished_leave_marker_is_cleared_at_start() {
     let state = MemState::default();
-    state
-        .0
-        .lock()
-        .unwrap()
-        .insert(
-            "exam-leave-marker.json".into(),
-            br#"{"attemptId":"a1","hosts":["school.test"],"startedAt":1.0}"#.to_vec(),
-        );
+    state.0.lock().unwrap().insert(
+        "exam-leave-marker.json".into(),
+        br#"{"attemptId":"a1","hosts":["school.test"],"startedAt":1.0}"#.to_vec(),
+    );
     let mut rig = Rig::with(state.clone(), MemStores::default());
     rig.app.start();
     rig.pump();
-    assert!(!state.0.lock().unwrap().contains_key("exam-leave-marker.json"));
+    assert!(
+        !state
+            .0
+            .lock()
+            .unwrap()
+            .contains_key("exam-leave-marker.json")
+    );
     assert!(rig.view_of(ViewKind::Site).is_none());
     assert!(rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })));
 }
@@ -467,7 +549,10 @@ fn a_failed_site_view_returns_to_the_start_page_with_a_notice() {
     typed(&mut rig, "example.com");
     let view = site_view(&rig);
     rig.take();
-    rig.send(Event::ViewFailed { view, reason: "profile locked".into() });
+    rig.send(Event::ViewFailed {
+        view,
+        reason: "profile locked".into(),
+    });
     assert!(rig.saw(|c| matches!(c, UiCommand::CloseView { wipe: true, .. })));
     assert!(start_notice(&rig).is_some());
 }
@@ -478,11 +563,34 @@ fn back_forward_reload_and_stop_reach_the_view() {
     typed(&mut rig, "example.com");
     let view = site_view(&rig);
     rig.take();
-    for action in [ToolbarAction::Back, ToolbarAction::Forward, ToolbarAction::Reload, ToolbarAction::Stop] {
+    for action in [
+        ToolbarAction::Back,
+        ToolbarAction::Forward,
+        ToolbarAction::Reload,
+        ToolbarAction::Stop,
+    ] {
         rig.send(Event::Toolbar(action));
     }
     assert!(rig.saw(|c| matches!(c, UiCommand::GoBack { view: v } if *v == view)));
     assert!(rig.saw(|c| matches!(c, UiCommand::GoForward { view: v } if *v == view)));
     assert!(rig.saw(|c| matches!(c, UiCommand::Reload { view: v } if *v == view)));
     assert!(rig.saw(|c| matches!(c, UiCommand::StopLoading { view: v } if *v == view)));
+}
+
+#[test]
+fn plain_http_private_exam_sites_keep_their_transport_for_addresses_and_links() {
+    for input in ["http://192.168.1.10/", "http://10.200.31.64/"] {
+        let mut rig = started();
+        rig.take();
+        typed(&mut rig, input);
+        assert!(rig.view_of(ViewKind::Site).is_some());
+        assert!(navigated_to(&rig).contains(&input.to_owned()));
+    }
+    let mut rig = started();
+    rig.take();
+    rig.send(Event::OpenLink {
+        url: "fairplay://open?url=http%3A%2F%2F10.200.31.64%2F".into(),
+    });
+    rig.ready_views();
+    assert!(navigated_to(&rig).contains(&"http://10.200.31.64/".to_owned()));
 }

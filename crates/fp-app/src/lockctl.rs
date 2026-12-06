@@ -70,13 +70,22 @@ impl App {
         if self.lockctl.owner.is_some() || self.p.lock.is_locked() {
             return Err(LockRefusal::Busy);
         }
-        let generation = self.lockctl.generation + 1;
+        let generation = self
+            .lockctl
+            .generation
+            .checked_add(1)
+            .ok_or(LockRefusal::Refused)?;
         let started_here = !self.p.helper.is_running();
-        if started_here && self.p.helper.start(generation).is_err() {
+        if self.p.helper.start(generation).is_err() {
             self.log("lock", "the safety helper did not answer ready: no lock");
             return Err(LockRefusal::HelperNotReady);
         }
-        if self.p.lock.lock(options).is_err() {
+        if self
+            .p
+            .lock
+            .lock_with_generation(options, generation)
+            .is_err()
+        {
             if started_here {
                 let _ = self
                     .p

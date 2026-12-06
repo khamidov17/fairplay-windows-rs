@@ -19,9 +19,9 @@ param(
     [Parameter(Mandatory = $true)][string]$Version,
     # The app exe (renamed to FairPlay.Shell.exe in the package) and the optional watchdog exe.
     [string]$ShellPackage = "fp-shell",
-    [string]$ShellBin = "fairplay-shell-development",
-    [string]$WatchdogPackage = "",
-    [string]$WatchdogBin = "",
+    [string]$ShellBin = "fairplay",
+    [string]$WatchdogPackage = "fp-watchdog",
+    [string]$WatchdogBin = "fairplay-watchdog-development",
     # A folder copied into the app as app-assets (optional).
     [string]$AssetsDir = "",
     # Extra files copied next to the exe (README.txt, Check-This-PC.cmd, ...). Optional.
@@ -34,6 +34,8 @@ param(
     [string]$VpkVersion = "1.2.161",
     # Cargo profile: "dist" (opt-level z, fat LTO, 1 codegen unit, strip; see the root Cargo.toml) or "release".
     [string]$BuildProfile = "dist",
+    [string]$Target = "x86_64-pc-windows-msvc",
+    [switch]$SkipBuild,
     [int64]$BudgetBytes = 20971520
 )
 
@@ -55,9 +57,12 @@ foreach ($p in @($ShellPackage, $WatchdogPackage)) {
     if ($p -and ($packages -notcontains $p)) { $packages += @("-p", $p) }
 }
 $profileArgs = if ($BuildProfile -eq "release") { @("--release") } else { @("--profile", $BuildProfile) }
-Invoke-Checked "cargo build" { cargo build @profileArgs --locked @packages }
+if (-not $SkipBuild) {
+    Invoke-Checked "cargo build" { cargo build @profileArgs --locked --target $Target @packages }
+}
 $metadata = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json)
-$release = Join-Path $metadata.target_directory $(if ($BuildProfile -eq "release") { "release" } else { $BuildProfile })
+if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed." }
+$release = Join-Path (Join-Path $metadata.target_directory $Target) $(if ($BuildProfile -eq "release") { "release" } else { $BuildProfile })
 
 function Resolve-Exe([string]$name) {
     $path = Join-Path $release "$name.exe"
@@ -66,7 +71,7 @@ function Resolve-Exe([string]$name) {
     $bytes = [System.IO.File]::ReadAllBytes($path)
     if ($bytes.Length -lt 0x100 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw "$path is not a PE file." }
     $pe = [BitConverter]::ToUInt32($bytes, 0x3c)
-    if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x00004550 -or [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) {
+    if ($pe -gt $bytes.Length - 6 -or [BitConverter]::ToUInt32($bytes, $pe) -ne 0x00004550 -or [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) {
         throw "$path is not an x64 Windows executable."
     }
     return $path
@@ -74,6 +79,11 @@ function Resolve-Exe([string]$name) {
 
 # 2. The application folder (what current\ will contain).
 $outDir = Join-Path $repo $Out
+$outDir = [System.IO.Path]::GetFullPath($outDir)
+$allowedOutput = [System.IO.Path]::GetFullPath((Join-Path $repo "out")) + [System.IO.Path]::DirectorySeparatorChar
+if (-not $outDir.StartsWith($allowedOutput, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Package output must be a subfolder of this repository's out directory."
+}
 if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
 $app = Join-Path $outDir "app"
 New-Item -ItemType Directory -Path $app -Force | Out-Null

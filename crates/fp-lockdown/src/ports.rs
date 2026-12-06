@@ -274,6 +274,12 @@ pub trait AccessibilityLauncherHost: Send + Sync {
 pub trait RegistryPolicy: Send + Sync {
     /// Apply the default exam policy set, journaling the true prior state first.
     fn apply_default(&self) -> Result<(), String>;
+    fn apply_generation(&self, generation: u64) -> Result<(), String> {
+        if generation == 0 {
+            return Err("invalid lock generation".into());
+        }
+        self.apply_default()
+    }
     /// Restore every journaled value exactly. True when nothing is left to restore; false when
     /// some entries could not be restored (they stay journaled for the next attempt).
     fn restore(&self) -> bool;
@@ -285,7 +291,7 @@ pub trait RegistryPolicy: Send + Sync {
 pub trait SystemSettings: Send + Sync {
     /// Clear the three hotkey bits. False when Windows refused.
     fn disable_accessibility_hotkeys(&self) -> bool;
-    fn restore_accessibility_hotkeys(&self);
+    fn restore_accessibility_hotkeys(&self) -> bool;
     /// Apply the machine-wide policy (only when elevated). True when in force.
     fn apply_machine_policy(&self) -> bool;
     fn restore_machine_policy(&self) -> bool;

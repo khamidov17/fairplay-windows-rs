@@ -8,7 +8,7 @@ use crate::config::AppConfig;
 use crate::ports::{HelperError, HelperHost, ReleaseAuthority};
 use fp_update::paths::WATCHDOG_EXE;
 use fp_windows::helper_launch::{HelperPin, VerifiedHelper, WatchdogChild};
-use fp_windows::runtime::ApplicationLease;
+use fp_windows::runtime::{ApplicationLease, LeaseIdentity};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -18,8 +18,8 @@ const DEVELOPMENT_HELPER: &str = "fairplay-watchdog-development.exe";
 pub struct WinHelper {
     pin: Option<[u8; 32]>,
     development: bool,
-    lease: &'static ApplicationLease,
-    child: Mutex<Option<WatchdogChild<'static>>>,
+    lease: LeaseIdentity,
+    child: Mutex<Option<WatchdogChild>>,
 }
 
 impl WinHelper {
@@ -27,7 +27,7 @@ impl WinHelper {
         Self {
             pin: config.native_trust().map(|trust| *trust.watchdog_sha256),
             development: config.is_dev(),
-            lease,
+            lease: lease.identity(),
             child: Mutex::new(None),
         }
     }
@@ -54,7 +54,7 @@ impl WinHelper {
         Ok(HelperPin::sha256(Sha256::digest(bytes).into()))
     }
 
-    fn guard(&self) -> std::sync::MutexGuard<'_, Option<WatchdogChild<'static>>> {
+    fn guard(&self) -> std::sync::MutexGuard<'_, Option<WatchdogChild>> {
         self.child.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -62,19 +62,22 @@ impl WinHelper {
 impl HelperHost for WinHelper {
     fn start(&self, lock_generation: u64) -> Result<(), HelperError> {
         let mut child = self.guard();
-        if child
-            .as_ref()
-            .is_some_and(|child| child.is_running().unwrap_or(false))
+        if let Some(running) = child.as_ref()
+            && running.is_running().unwrap_or(false)
         {
-            return Ok(());
+            return if running.readiness().owner.generation == lock_generation {
+                Ok(())
+            } else {
+                Err(HelperError::NotReady)
+            };
         }
         *child = None;
         let path = self.path()?;
-        let helper = VerifiedHelper::open(&path, self.pin_for(&path)?)
-            .map_err(|_| HelperError::NotReady)?;
+        let helper =
+            VerifiedHelper::open(&path, self.pin_for(&path)?).map_err(|_| HelperError::NotReady)?;
         // `launch` returns only after the helper reported ready and bound to this process.
         let launched = helper
-            .launch(self.lease, lock_generation)
+            .launch_with_identity(&self.lease, lock_generation)
             .map_err(|_| HelperError::NotReady)?;
         *child = Some(launched);
         Ok(())

@@ -9,20 +9,26 @@ use crate::oj_setup::unit_random;
 use crate::ports::NetFailure;
 use fp_core::deadline::{self, Step};
 use fp_core::native_lock::{Binding, NativeLockState};
-use fp_core::native_schedule::{Kind, Outcome, POLICY_WINDOW, Pace, PollPlan, RENEW_INTERVAL, RetryAfter, is_overloaded};
-use fp_core::native_trust::{ContextError, ContextState, NativeSession, Request, SessionError, verify_live};
+use fp_core::native_schedule::{
+    Kind, Outcome, POLICY_WINDOW, Pace, PollPlan, RENEW_INTERVAL, RetryAfter, is_overloaded,
+};
+use fp_core::native_trust::{
+    ContextError, ContextState, NativeSession, Request, SessionError, verify_live,
+};
 use fp_modes::native_request::{self as nr, FailureKind, NetworkFailureKind};
-use fp_session::poll::{NativePollPlan, release_retry_delay};
+use fp_session::poll::release_retry_delay;
 use fp_session::release::{ReleaseAction, decide};
 use std::time::Duration;
 
 const KEEPER_EVERY: Duration = Duration::from_secs(3);
-const CLOCK_OFF_TEXT: &str =
-    "This PC's clock does not match DKU OJ's. Set the date and time automatically. Your PC remains locked.";
-const CLOSED_EXAM_TEXT: &str = "This exam is closed. Ask your instructor to reopen it, or choose another assignment.";
+const CLOCK_OFF_TEXT: &str = "This PC's clock does not match DKU OJ's. Set the date and time automatically. Your PC remains locked.";
+const CLOSED_EXAM_TEXT: &str =
+    "This exam is closed. Ask your instructor to reopen it, or choose another assignment.";
 
 /// One request in flight.
 pub(crate) struct Sent {
+    lock_generation: u64,
+    lock_id: String,
     path: String,
     request: Request,
     joining: bool,
@@ -90,7 +96,11 @@ impl App {
                     Pace::Renew
                 };
                 exam.renew
-                    .next(PollPlan::schedule_outcome(kind, outcome), pace, unit_random())
+                    .next(
+                        PollPlan::schedule_outcome(kind, outcome),
+                        pace,
+                        unit_random(),
+                    )
                     .unwrap_or(RENEW_INTERVAL)
             }
         };
@@ -112,13 +122,15 @@ impl App {
             Some((format!("claim/{contest}"), true))
         } else if let Some(binding) = exam.session.binding() {
             let path = if exam.poll.next(now) == Kind::State {
-                NativePollPlan::state_path(&binding.session)
+                PollPlan::state_path(&binding.session)
             } else {
                 format!("session/{}/renew", binding.session)
             };
             Some((path, false))
         } else {
-            exam.contest.as_ref().map(|contest| (format!("recover/{contest}"), true))
+            exam.contest
+                .as_ref()
+                .map(|contest| (format!("recover/{contest}"), true))
         };
         let sent = next.is_some_and(|(path, joining)| self.oj_request(path, joining, false));
         if !sent {
@@ -176,6 +188,7 @@ impl App {
         let Some(gateway) = self.oj.gateway.clone() else {
             return false;
         };
+        let lock_generation = self.lock_generation();
         let Some(exam) = self.oj.exam.as_mut() else {
             return false;
         };
@@ -194,7 +207,7 @@ impl App {
         if !chained {
             exam.in_flight = true;
         }
-        let state_get = NativePollPlan::is_state_path(&path);
+        let state_get = PollPlan::is_state_path(&path);
         let reports_unclean = path.starts_with("recover/") && exam.unclean;
         let lock_id = nr::sends_lock(&path).then_some(exam.lock_id.as_str());
         let call = OjRequest {
@@ -210,18 +223,28 @@ impl App {
             body: (!state_get).then(|| nr::body(request.nonce(), reports_unclean, lock_id)),
         };
         let sent = Sent {
+            lock_generation,
+            lock_id: exam.lock_id.clone(),
             path,
             request,
             joining,
             state_get,
             reports_unclean,
         };
-        self.spawn(move || gateway.send(call), move |app, result| app.oj_answer(sent, result));
+        self.spawn(
+            move || gateway.send(call),
+            move |app, result| app.oj_answer(sent, result),
+        );
         true
     }
 
     fn oj_answer(&mut self, sent: Sent, result: Result<OjReply, NetFailure>) {
-        if !self.oj_owns_lock() {
+        if !self.oj_owns_lock()
+            || sent.lock_generation != self.lock_generation()
+            || self.oj.exam.as_ref().is_none_or(|exam| {
+                exam.lock_id != sent.lock_id || !exam.session.is_current_request(&sent.request)
+            })
+        {
             return;
         }
         let mut done = Done {
@@ -234,7 +257,9 @@ impl App {
                 self.oj_failed_call(&sent, failure, &mut done);
                 false
             }
-            Ok(reply) if (200..300).contains(&reply.status) => self.oj_signed_answer(&sent, &reply, &mut done),
+            Ok(reply) if (200..300).contains(&reply.status) => {
+                self.oj_signed_answer(&sent, &reply, &mut done)
+            }
             Ok(reply) => self.oj_refused_answer(&sent, &reply, &mut done),
         };
         if handed_on {
@@ -247,7 +272,11 @@ impl App {
         if let Some((text, error)) = done.status.take() {
             self.oj_status(text, error);
         }
-        let kind = if sent.state_get { Kind::State } else { Kind::Renew };
+        let kind = if sent.state_get {
+            Kind::State
+        } else {
+            Kind::Renew
+        };
         self.oj_schedule(kind, done.outcome, done.fixed);
     }
 
@@ -322,7 +351,10 @@ impl App {
             FailureKind::Other => {}
         }
         if nr::is_bare_refusal(&sent.path, Some(status), body) {
-            done.status = Some((format!("DKU OJ answered HTTP {status}. Your PC remains locked."), true));
+            done.status = Some((
+                format!("DKU OJ answered HTTP {status}. Your PC remains locked."),
+                true,
+            ));
         } else if let Some(notice) = nr::failure_notice(&sent.path, Some(status), body) {
             done.status = Some((notice, true));
         }
@@ -355,7 +387,9 @@ impl App {
             return;
         }
         let contest = exam.contest.clone().unwrap_or_default();
-        let _ = exam.claims.refused(&mut exam.session, &sent.request, &contest);
+        let _ = exam
+            .claims
+            .refused(&mut exam.session, &sent.request, &contest);
         if exam.session.binding().is_none() {
             exam.contest = None;
         }
@@ -415,7 +449,10 @@ impl App {
             exam.poll.state_succeeded();
         }
         if let Some(context) = exam.session.accepted_context() {
-            let expires = context.context().expires().max(now + POLICY_WINDOW.as_secs() as i64);
+            let expires = context
+                .context()
+                .expires()
+                .max(now + POLICY_WINDOW.as_secs() as i64);
             exam.policy.apply_context(context.context(), expires);
         }
         let marks_recovered = sent.reports_unclean;
@@ -432,7 +469,10 @@ impl App {
         };
         match decide(&accepted, sent.joining, had_binding) {
             ReleaseAction::ReleaseToFirstScreen => {
-                self.log("oj", format!("signed {state:?} receipt for this session: releasing"));
+                self.log(
+                    "oj",
+                    format!("signed {state:?} receipt for this session: releasing"),
+                );
                 if self.oj_release("signed OJ release") {
                     return true;
                 }
@@ -445,7 +485,9 @@ impl App {
             }
             ReleaseAction::ClosedExamNotice => {
                 exam.session = NativeSession::restore(None, None, Some(&exam.lock_id))
-                    .unwrap_or_else(|_| NativeSession::new(None).expect("an empty session is valid"));
+                    .unwrap_or_else(|_| {
+                        NativeSession::new(None).expect("an empty session is valid")
+                    });
                 exam.contest = None;
                 done.status = Some((CLOSED_EXAM_TEXT.to_owned(), false));
             }
@@ -454,7 +496,13 @@ impl App {
         false
     }
 
-    fn oj_persist(&mut self, contest: Option<String>, binding: Option<Binding>, envelope: String, recovered: bool) {
+    fn oj_persist(
+        &mut self,
+        contest: Option<String>,
+        binding: Option<Binding>,
+        envelope: String,
+        recovered: bool,
+    ) {
         self.oj_update_saved(move |state| {
             let mut changed = false;
             if state.contest != contest {
@@ -497,7 +545,10 @@ impl App {
         let Some(mut exam) = self.oj.exam.take() else {
             return true;
         };
-        for timer in [exam.poll_timer.take(), exam.keeper_timer.take()].into_iter().flatten() {
+        for timer in [exam.poll_timer.take(), exam.keeper_timer.take()]
+            .into_iter()
+            .flatten()
+        {
             self.cancel(timer);
         }
         if let Some(dialog) = exam.leave_dialog.take() {
@@ -568,8 +619,14 @@ impl App {
         if self.lock_owner() == Some(LockOwner::Native) && !self.p.helper.is_running() {
             let generation = self.lock_generation();
             match self.p.helper.start(generation) {
-                Ok(()) => self.log("lock", "the native lock's helper was stopped; started again"),
-                Err(error) => self.log("lock", format!("the native lock's helper could not start again: {error:?}")),
+                Ok(()) => self.log(
+                    "lock",
+                    "the native lock's helper was stopped; started again",
+                ),
+                Err(error) => self.log(
+                    "lock",
+                    format!("the native lock's helper could not start again: {error:?}"),
+                ),
             }
             self.handle(Event::GuardEvent {
                 kind: "client_watchdog_missing".into(),
@@ -581,7 +638,11 @@ impl App {
 }
 
 /// What the student is told when a verified answer was refused by the session.
-fn refusal_status(had_binding: bool, state: ContextState, error: SessionError) -> Option<(String, bool)> {
+fn refusal_status(
+    had_binding: bool,
+    state: ContextState,
+    error: SessionError,
+) -> Option<(String, bool)> {
     let terminal = matches!(
         state,
         ContextState::Completed | ContextState::Released | ContextState::Rejected
@@ -592,5 +653,78 @@ fn refusal_status(had_binding: bool, state: ContextState, error: SessionError) -
         Some((nr::UNMATCHED_RECEIPT_TEXT.to_owned(), true))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::Rig;
+    use fp_lockdown::lockdown::LockOptions;
+
+    fn exam(rig: &mut Rig, lock_id: &str) {
+        rig.app
+            .begin_lock(LockOwner::Native, LockOptions::default())
+            .unwrap();
+        rig.app.oj_open_exam(lock_id.into(), None, None, false);
+        let exam = rig.app.oj.exam.as_mut().unwrap();
+        exam.session.begin_claim("new-contest").unwrap();
+        exam.contest = Some("new-contest".into());
+        exam.in_flight = true;
+    }
+
+    fn request(rig: &mut Rig) -> Sent {
+        let lock_generation = rig.app.lock_generation();
+        let exam = rig.app.oj.exam.as_mut().unwrap();
+        Sent {
+            lock_generation,
+            lock_id: exam.lock_id.clone(),
+            path: "claim/new-contest".into(),
+            request: exam.session.request().unwrap(),
+            joining: true,
+            state_get: false,
+            reports_unclean: false,
+        }
+    }
+
+    #[test]
+    fn stale_unsigned_completion_cannot_clear_the_next_exam_or_change_its_poll() {
+        for failure in [
+            Err(NetFailure::Unreachable),
+            Ok(OjReply {
+                status: 409,
+                body: r#"{"error":"This lock belongs to another exam"}"#.into(),
+                retry_after: None,
+            }),
+        ] {
+            let mut rig = Rig::new();
+            exam(&mut rig, "ABCD2345");
+            let sent = request(&mut rig);
+            assert!(rig.app.oj_release("test signed release"));
+            exam(&mut rig, "ABCD2346");
+            let _current = request(&mut rig);
+            let timer = rig.app.oj.exam.as_ref().unwrap().poll_timer;
+            rig.app.oj_answer(sent, failure);
+            let current = rig.app.oj.exam.as_ref().unwrap();
+            assert!(current.in_flight);
+            assert_eq!(current.contest.as_deref(), Some("new-contest"));
+            assert_eq!(current.poll_timer, timer);
+            assert!(!current.lock_conflict);
+            assert!(current.status.is_none());
+        }
+    }
+
+    #[test]
+    fn superseded_request_in_the_same_lock_cannot_change_in_flight_state() {
+        let mut rig = Rig::new();
+        exam(&mut rig, "ABCD2345");
+        let old = request(&mut rig);
+        let current = request(&mut rig);
+        let timer = rig.app.oj.exam.as_ref().unwrap().poll_timer;
+        rig.app.oj_answer(old, Err(NetFailure::Timeout));
+        let exam = rig.app.oj.exam.as_ref().unwrap();
+        assert!(exam.in_flight && exam.session.is_current_request(&current.request));
+        assert_eq!(exam.poll_timer, timer);
+        assert!(exam.status.is_none());
     }
 }

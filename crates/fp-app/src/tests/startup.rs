@@ -61,7 +61,11 @@ impl UpdateHost for FakeUpdate {
     fn layout(&self) -> Layout {
         self.layout.clone()
     }
-    fn check_and_stage(&self, context: UpdateContext, _: &dyn Fn() -> bool) -> Result<Option<String>, String> {
+    fn check_and_stage(
+        &self,
+        context: UpdateContext,
+        _: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().staged.push(context);
         Ok(self.available.clone())
     }
@@ -156,7 +160,10 @@ fn a_failed_first_screen_is_never_confirmed() {
     write_journal(&layout, State::Swapped, 0, now_secs(&rig));
     rig.app.start();
     rig.pump();
-    rig.send(Event::ViewFailed { view: 1, reason: "no webview".into() });
+    rig.send(Event::ViewFailed {
+        view: 1,
+        reason: "no webview".into(),
+    });
     rig.send(Event::ViewReady { view: 2 });
     rig.advance(Duration::from_secs(1), 10);
     assert_eq!(Journal::read(&layout).unwrap().state, State::Swapped);

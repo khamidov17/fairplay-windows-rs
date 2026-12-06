@@ -78,7 +78,10 @@ impl App {
         }
         self.started = true;
         if self.cfg.is_dev() && !cfg!(feature = "development") {
-            self.log("startup", "a development configuration in a release build: refused");
+            self.log(
+                "startup",
+                "a development configuration in a release build: refused",
+            );
             self.refuse_to_run();
             return;
         }
@@ -110,21 +113,24 @@ impl App {
                     let failures = first_start_failures(&layout, self.p.system.webview2_present());
                     self.log(
                         "update",
-                        format!("first start of {version} (attempt {attempt}), problems: {failures:?}"),
+                        format!(
+                            "first start of {version} (attempt {attempt}), problems: {failures:?}"
+                        ),
                     );
                     self.startup.first_start_ok = failures.is_empty();
                     self.startup.first_start = Some(version);
                 }
-                StartupAction::RollbackNow => {
-                    match update.begin_rollback() {
-                        Ok(()) => {
-                            self.log("update", "the new version did not confirm itself: rolling back");
-                            self.quit(0);
-                            return;
-                        }
-                        Err(error) => self.log("update", format!("rollback could not start: {error}")),
+                StartupAction::RollbackNow => match update.begin_rollback() {
+                    Ok(()) => {
+                        self.log(
+                            "update",
+                            "the new version did not confirm itself: rolling back",
+                        );
+                        self.quit(0);
+                        return;
                     }
-                }
+                    Err(error) => self.log("update", format!("rollback could not start: {error}")),
+                },
                 StartupAction::UpdaterBusy => {
                     self.notice("FairPlay is being updated. Please wait a moment.", false);
                     self.after(UPDATER_BUSY_RETRY, |app| app.startup_update_gate());
@@ -169,7 +175,7 @@ impl App {
             Event::ViewFailed { .. } => self.startup.view_failed = true,
             Event::Tick => {
                 self.confirm_first_start();
-                if self.startup.checking && self.lock_held() {
+                if self.startup.checking && !self.update_context().may_check() {
                     self.startup.stop.store(true, Ordering::Release);
                 }
             }
@@ -178,7 +184,10 @@ impl App {
     }
 
     fn confirm_first_start(&mut self) {
-        let (Some(version), Some(ready)) = (self.startup.first_start.clone(), self.startup.first_view_ready) else {
+        let (Some(version), Some(ready)) = (
+            self.startup.first_start.clone(),
+            self.startup.first_view_ready,
+        ) else {
             return;
         };
         if self.startup.confirmed
@@ -201,10 +210,41 @@ impl App {
         }
     }
 
+    pub(crate) fn update_exam_allowed(&mut self) -> bool {
+        let Some(update) = self.p.update.as_ref() else {
+            return true;
+        };
+        let cached = fp_update::cache::read(&update.layout().update_cache(), self.cfg.server_url());
+        if let fp_update::decision::ExamEntry::MustUpdate { minimum } =
+            fp_update::decision::exam_entry(cached.answer.as_ref(), APP_VERSION)
+        {
+            let mut spec = crate::app::notice_dialog(
+                "Update required",
+                &format!("Install FairPlay {minimum} or later before starting this exam."),
+            );
+            spec.kind = DialogKind::UpdateRequired;
+            spec.buttons = vec![
+                button("later", "Later"),
+                button("update", "Check for update"),
+            ];
+            spec.default_button = Some("update".into());
+            self.ask(spec, |app, answer| {
+                if answer.button.as_deref() == Some("update") {
+                    app.update_install_now();
+                }
+            });
+            return false;
+        }
+        true
+    }
+
     fn update_context(&self) -> UpdateContext {
         UpdateContext {
             installed: true,
-            locked: self.lock_held() || self.oj_active() || self.connect_busy() || self.external_active(),
+            locked: self.lock_held()
+                || self.oj_active()
+                || self.connect_busy()
+                || self.external_active(),
             exam_bound: false,
             device_preview: self.p.lock.is_previewing(),
         }
@@ -216,7 +256,12 @@ impl App {
         }
         let random = unit_random();
         let delay = if first {
-            first_check_delay(false, random)
+            let below = self.p.update.as_ref().is_some_and(|update| {
+                fp_update::cache::read(&update.layout().update_cache(), self.cfg.server_url())
+                    .answer
+                    .is_some_and(|answer| answer.below_minimum(APP_VERSION))
+            });
+            first_check_delay(below, random)
         } else {
             recheck_delay(random)
         };
@@ -298,7 +343,10 @@ impl App {
         };
         let context = self.update_context();
         if context.may_install().is_err() {
-            self.notice("An update cannot be installed while an exam is running.", true);
+            self.notice(
+                "An update cannot be installed while an exam is running.",
+                true,
+            );
             return;
         }
         match update.begin_apply(&version, context) {
@@ -309,7 +357,10 @@ impl App {
             Err(error) => {
                 self.log("update", format!("apply failed: {error}"));
                 self.startup.staged = None;
-                self.notice("The update could not be installed. FairPlay keeps working as it is.", true);
+                self.notice(
+                    "The update could not be installed. FairPlay keeps working as it is.",
+                    true,
+                );
                 self.schedule_update_check(false);
             }
         }

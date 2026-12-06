@@ -35,20 +35,15 @@ pub(crate) struct SealedRecord {
     saved_ms: i64,
 }
 
-pub(crate) fn load_sealed(ports: &Ports) -> Vec<SealedRecord> {
-    ports
-        .state
-        .read(SEALED_FILE)
-        .ok()
-        .flatten()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+pub(crate) fn load_sealed(ports: &Ports) -> std::io::Result<Vec<SealedRecord>> {
+    match ports.state.read(SEALED_FILE)? {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Status, JSON body and `Retry-After` of an answer (no answer: no status and no body).
-pub(crate) fn split(
-    result: Result<ApiResponse, NetFailure>,
-) -> (Option<u16>, Value, Option<u32>) {
+pub(crate) fn split(result: Result<ApiResponse, NetFailure>) -> (Option<u16>, Value, Option<u32>) {
     match result {
         Ok(response) => {
             let retry = response.retry_after_seconds(SystemTime::now());
@@ -70,7 +65,10 @@ impl App {
         then: impl FnOnce(&mut App, Result<ApiResponse, NetFailure>) + Send + 'static,
     ) {
         self.http(request, move |app, result| {
-            if result.as_ref().is_ok_and(|response| response.date.is_some()) {
+            if result
+                .as_ref()
+                .is_ok_and(|response| response.date.is_some())
+            {
                 app.srv.clock_seen = true;
             }
             then(app, result)
@@ -107,11 +105,11 @@ impl App {
         let server_ms = self.p.clock.server_ms();
         let real_locked = self.p.lock.is_locked();
         let checks = self.p.lock.check_summary();
-        let begun = self
-            .srv
-            .managed
-            .as_mut()
-            .and_then(|managed| managed.begin_beat(now, server_ms, real_locked, &checks).ok());
+        let begun = self.srv.managed.as_mut().and_then(|managed| {
+            managed
+                .begin_beat(now, server_ms, real_locked, &checks)
+                .ok()
+        });
         let Some(request) = begun else {
             return;
         };
@@ -296,7 +294,10 @@ impl App {
             match outcome {
                 Some(Ok(done)) => {
                     if done.discarded > 0 {
-                        app.log("events", format!("{} event(s) were refused for good", done.discarded));
+                        app.log(
+                            "events",
+                            format!("{} event(s) were refused for good", done.discarded),
+                        );
                     }
                     if done.refreshed || done.delivered > 0 {
                         app.server_flush_outbox();
@@ -336,6 +337,9 @@ impl App {
             .as_ref()
             .and_then(|managed| managed.offline_key().copied());
         let failed = |reason: &str| json!({"type": "sealed", "attempt_id": attempt, "ok": false, "reason": reason});
+        if !self.srv.sealed_available {
+            return reply(self, failed("write_failed"));
+        }
         let Some(exam) = exam else {
             return reply(self, failed("no_session"));
         };
@@ -350,8 +354,9 @@ impl App {
             return reply(self, failed("no_key"));
         };
         let server_ms = self.p.clock.server_ms();
-        let sealed_at = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(server_ms) * 1_000_000)
-            .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+        let sealed_at =
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(server_ms) * 1_000_000)
+                .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
         let device = self.p.identity.device_id();
         let created = SealedAnswers::create(
             SealInput {
@@ -388,14 +393,23 @@ impl App {
             return reply(self, failed("stale"));
         }
         let (sealed_at_text, clock) = (record.sealed_at.clone(), record.clock.clone());
-        self.srv.sealed.retain(|old| old.attempt_id != record.attempt_id);
+        let previous = self.srv.sealed.clone();
+        self.srv
+            .sealed
+            .retain(|old| old.attempt_id != record.attempt_id);
         self.srv.sealed.push(record);
         if self.server_save_sealed().is_err() {
-            self.srv.sealed.retain(|old| old.attempt_id != exam.attempt_id);
+            self.srv.sealed = previous;
             self.log("seal", "seal failed: write_failed");
             return reply(self, failed("write_failed"));
         }
-        self.log("seal", format!("sealed attempt={} seq={seq} at={sealed_at_text} clock={clock}", exam.attempt_id));
+        self.log(
+            "seal",
+            format!(
+                "sealed attempt={} seq={seq} at={sealed_at_text} clock={clock}",
+                exam.attempt_id
+            ),
+        );
         self.server_guard(kinds::ANSWERS_SEALED, &format!("seq={seq} clock={clock}"));
         reply(
             self,
@@ -407,16 +421,33 @@ impl App {
     }
 
     fn server_save_sealed(&mut self) -> std::io::Result<()> {
+        if !self.srv.sealed_available {
+            return Err(std::io::Error::other(
+                "sealed answer storage is unavailable",
+            ));
+        }
         if self.srv.sealed.is_empty() {
-            return self.p.state.remove(SEALED_FILE);
+            self.p.state.remove(SEALED_FILE)?;
+            return if self.p.state.read(SEALED_FILE)?.is_none() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    "sealed answer removal was not durable",
+                ))
+            };
         }
         let bytes = serde_json::to_vec(&self.srv.sealed).map_err(std::io::Error::other)?;
-        self.p.state.write(SEALED_FILE, &bytes)
+        self.p.state.write(SEALED_FILE, &bytes)?;
+        if self.p.state.read(SEALED_FILE)?.as_deref() == Some(bytes.as_slice()) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("sealed answer write was not durable"))
+        }
     }
 
     /// Upload the sealed sheets, one at a time. A sheet is deleted only after the server accepted it (200).
     pub(crate) fn server_upload_sealed(&mut self) {
-        if self.srv.upload_busy || self.srv.sealed.is_empty() {
+        if self.srv.upload_busy || self.srv.sealed.is_empty() || !self.srv.sealed_available {
             return;
         }
         self.srv.upload_busy = true;
@@ -444,10 +475,17 @@ impl App {
         );
         self.srv_http(wire, move |app, result| {
             let status = result.ok().map(|response| response.status);
-            app.log("seal", format!("upload attempt={} -> {}", record.attempt_id,
-                status.map_or("unreachable".to_owned(), |s| s.to_string())));
+            app.log(
+                "seal",
+                format!(
+                    "upload attempt={} -> {}",
+                    record.attempt_id,
+                    status.map_or("unreachable".to_owned(), |s| s.to_string())
+                ),
+            );
             let mut next = index + 1;
             if status == Some(200) {
+                let previous = app.srv.sealed.clone();
                 // Only the copy that was uploaded: a newer seal may have replaced it meanwhile.
                 let before = app.srv.sealed.len();
                 app.srv.sealed.retain(|now| {
@@ -458,7 +496,15 @@ impl App {
                 if app.srv.sealed.len() < before {
                     next = index;
                 }
-                let _ = app.server_save_sealed();
+                if app.server_save_sealed().is_err() {
+                    app.srv.sealed = previous;
+                    app.srv.upload_busy = false;
+                    app.log(
+                        "seal",
+                        "accepted upload retained because durable removal failed",
+                    );
+                    return;
+                }
                 let time = iso(app.p.clock.server_ms());
                 app.server_enqueue(
                     record.attempt_id.clone(),
@@ -471,8 +517,17 @@ impl App {
             } else {
                 let age_ms = app.p.clock.wall_ms().saturating_sub(record.saved_ms);
                 if age_ms > RETRY_SECONDS * 1000 {
+                    let previous = app.srv.sealed.clone();
                     app.srv.sealed.retain(|now| now.proof != record.proof);
-                    let _ = app.server_save_sealed();
+                    if app.server_save_sealed().is_err() {
+                        app.srv.sealed = previous;
+                        app.srv.upload_busy = false;
+                        app.log(
+                            "seal",
+                            "expired upload retained because durable removal failed",
+                        );
+                        return;
+                    }
                     next = index;
                 }
             }

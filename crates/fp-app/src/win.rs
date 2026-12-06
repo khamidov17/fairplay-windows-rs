@@ -16,7 +16,7 @@ mod transport;
 mod updater;
 
 pub use clock::WinClock;
-pub use glue::{WinChecks, WinProbe, WinProcessHost, WinProcessRules};
+pub use glue::{WinProbe, WinProcessHost, WinProcessRules};
 pub use helper::WinHelper;
 pub use identity::WinIdentity;
 pub use lock::WinLock;
@@ -47,7 +47,9 @@ pub enum PlatformError {
 impl std::fmt::Display for PlatformError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::DataFolder(error) => write!(f, "the FairPlay data folder is unavailable: {error}"),
+            Self::DataFolder(error) => {
+                write!(f, "the FairPlay data folder is unavailable: {error}")
+            }
             Self::Identity(text) => write!(f, "the device identity is unavailable: {text}"),
             Self::Transport(text) => write!(f, "the network layer could not start: {text}"),
             Self::Lock(text) => write!(f, "the lock could not be prepared: {text}"),
@@ -77,16 +79,16 @@ pub fn platform(
         ApplicationLease::acquire(&data_dir).map_err(PlatformError::DataFolder)?,
     ));
     let clock = Arc::new(WinClock::new());
-    let transport = Arc::new(WinTransport::new(config).map_err(|e| PlatformError::Transport(e.to_string()))?);
+    let transport =
+        Arc::new(WinTransport::new(config).map_err(|e| PlatformError::Transport(e.to_string()))?);
     let identity = Arc::new(WinIdentity::open(lease).map_err(|e| PlatformError::Identity(e))?);
     let state = Arc::new(WinStateStore::new(lease.directory().to_path_buf()));
     let stores = Arc::new(WinStores::new(lease.directory().to_path_buf()));
     let system = Arc::new(WinSystem::new());
-    let lock = Arc::new(
-        WinLock::new(config, surface, poster, lease).map_err(PlatformError::Lock)?,
-    );
+    let lock = Arc::new(WinLock::new(config, surface, poster, lease).map_err(PlatformError::Lock)?);
     let helper = Arc::new(WinHelper::new(config, lease));
-    let update = WinUpdater::detect(config).map(|u| Arc::new(u) as Arc<dyn crate::ports::UpdateHost>);
+    let update =
+        WinUpdater::detect(config).map(|u| Arc::new(u) as Arc<dyn crate::ports::UpdateHost>);
     Ok(Ports {
         transport,
         clock,

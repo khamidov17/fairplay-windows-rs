@@ -8,7 +8,6 @@ use crate::pages::{self, ExitDialogModel, ExitMsg, NoticeMsg};
 use crate::pane::{Filter, Pane, PaneEvent, PaneParams, PaneSpec};
 use crate::policy::HostedPagePolicy;
 use crate::shell::{DIALOG_BASE, Shell, current};
-use fp_modes::TabKind;
 use fp_session::exit::ExitOutcome;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -161,7 +160,7 @@ fn open(shell: &Rc<Shell>, kind: Kind, title: &str, width: i32, height: i32) {
             view: key,
             filter: Filter::None,
             messages: true,
-            tab_kind: TabKind::Main,
+            private: true,
         },
         policy: Box::new(HostedPagePolicy::new(nav.clone())),
         profile: "fpd".to_owned(),
@@ -233,10 +232,10 @@ pub fn close_exit(shell: &Rc<Shell>) {
 
 pub fn exit_result(shell: &Rc<Shell>, outcome: &ExitOutcome) {
     let found = shell.dialogs.borrow().iter().find(|d| d.is_exit()).cloned();
-    if let Some(d) = found {
-        if let Some(pane) = d.pane.borrow().as_ref() {
-            pane.execute_script(&pages::exit_result_script(outcome));
-        }
+    if let Some(d) = found
+        && let Some(pane) = d.pane.borrow().as_ref()
+    {
+        pane.execute_script(&pages::exit_result_script(outcome));
     }
 }
 
@@ -295,45 +294,45 @@ unsafe extern "system" fn dialog_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let key = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as u32;
-    if key >= DIALOG_BASE {
-        if let Some(shell) = current() {
-            let dialog = shell
-                .dialogs
-                .borrow()
-                .iter()
-                .find(|d| d.key == key)
-                .cloned();
-            if let Some(dialog) = dialog {
-                match message {
-                    WM_SIZE => {
-                        dialog.resize();
-                        return LRESULT(0);
-                    }
-                    WM_SETFOCUS => {
-                        if let Some(pane) = dialog.pane.borrow().as_ref() {
-                            pane.focus();
-                        }
-                        return LRESULT(0);
-                    }
-                    WM_CLOSE => {
-                        if dialog.is_exit() {
-                            shell.ask(|b| b.exit_code_cancelled());
-                            dialog.close_later();
-                        } else {
-                            dialog.close_later();
-                        }
-                        return LRESULT(0);
-                    }
-                    WM_TEARDOWN => {
-                        shell.dialogs.borrow_mut().retain(|d| d.key != key);
-                        dialog.destroy();
-                        unsafe {
-                            let _ = SetFocus(Some(shell.hwnd));
-                        }
-                        return LRESULT(0);
-                    }
-                    _ => {}
+    if key >= DIALOG_BASE
+        && let Some(shell) = current()
+    {
+        let dialog = shell
+            .dialogs
+            .borrow()
+            .iter()
+            .find(|d| d.key == key)
+            .cloned();
+        if let Some(dialog) = dialog {
+            match message {
+                WM_SIZE => {
+                    dialog.resize();
+                    return LRESULT(0);
                 }
+                WM_SETFOCUS => {
+                    if let Some(pane) = dialog.pane.borrow().as_ref() {
+                        pane.focus();
+                    }
+                    return LRESULT(0);
+                }
+                WM_CLOSE => {
+                    if dialog.is_exit() {
+                        shell.ask(|b| b.exit_code_cancelled());
+                        dialog.close_later();
+                    } else {
+                        dialog.close_later();
+                    }
+                    return LRESULT(0);
+                }
+                WM_TEARDOWN => {
+                    shell.dialogs.borrow_mut().retain(|d| d.key != key);
+                    dialog.destroy();
+                    unsafe {
+                        let _ = SetFocus(Some(shell.hwnd));
+                    }
+                    return LRESULT(0);
+                }
+                _ => {}
             }
         }
     }

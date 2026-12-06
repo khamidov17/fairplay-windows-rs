@@ -209,9 +209,6 @@ impl WindowHider {
                     continue;
                 }
             }
-            if self.desktop.is_app_window(window.hwnd) {
-                self.hidden_apps.insert(pid);
-            }
             if let std::collections::btree_map::Entry::Vacant(slot) = self.hidden.entry(window.hwnd)
             {
                 slot.insert(Recorded {
@@ -219,7 +216,19 @@ impl WindowHider {
                     pid,
                     class: class.to_owned(),
                 });
-                self.persist(); // record BEFORE hiding
+                if !self.persist() {
+                    self.hidden.remove(&window.hwnd);
+                    if self.failed_reported.insert(window.hwnd) {
+                        (self.event)(
+                            events::CLIENT_WINDOW_HIDE_FAILED,
+                            "window journal unavailable",
+                        );
+                    }
+                    continue;
+                }
+            }
+            if self.desktop.is_app_window(window.hwnd) {
+                self.hidden_apps.insert(pid);
             }
             self.desktop.hide(window.hwnd);
 
@@ -240,23 +249,27 @@ impl WindowHider {
 
     /// Show everything we hid (this instance).
     pub fn restore_all(&mut self) {
-        for (&hwnd, recorded) in &self.hidden {
-            if self.desktop.is_window(hwnd) && same_window(&*self.desktop, hwnd, recorded) {
-                self.desktop.show_no_activate(hwnd);
+        self.hidden.retain(|&hwnd, recorded| {
+            if !self.desktop.is_window(hwnd) || !same_window(&*self.desktop, hwnd, recorded) {
+                return false;
             }
-        }
-        self.hidden.clear();
+            self.desktop.show_no_activate(hwnd);
+            !self.desktop.is_visible(hwnd)
+        });
         self.hidden_apps.clear();
-        let _ = std::fs::remove_file(self.dir.join(FILE_NAME));
-        (self.log)("shell", "restored hidden windows");
+        if self.hidden.is_empty() {
+            let _ = std::fs::remove_file(self.dir.join(FILE_NAME));
+        } else {
+            let _ = self.persist();
+        }
+        (self.log)("shell", "hidden window restoration attempted");
     }
 
-    fn persist(&self) {
+    fn persist(&self) -> bool {
         let entries: Vec<&Recorded> = self.hidden.values().collect();
-        let _ = std::fs::create_dir_all(&self.dir);
-        if let Ok(json) = serde_json::to_vec(&entries) {
-            let _ = std::fs::write(self.dir.join(FILE_NAME), json);
-        }
+        serde_json::to_vec(&entries)
+            .ok()
+            .is_some_and(|json| crate::journal::write(&self.dir.join(FILE_NAME), &json).is_ok())
     }
 }
 
@@ -289,10 +302,11 @@ fn our_tree(my_pid: u32, image_of: &BTreeMap<u32, (&str, u32)>) -> BTreeSet<u32>
 /// Understands the C# format (`[handle, ...]`) too. Returns how many windows were shown again.
 pub fn restore_from_file(dir: &Path, desktop: &dyn DesktopHost) -> usize {
     let path = dir.join(FILE_NAME);
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(bytes) = crate::journal::read(&path, 256 * 1024) else {
         return 0;
     };
     let mut shown = 0;
+    let mut incomplete = false;
     let current = desktop.top_level_windows();
     if let Ok(entries) = serde_json::from_slice::<Vec<Recorded>>(&bytes) {
         for entry in &entries {
@@ -302,7 +316,11 @@ pub fn restore_from_file(dir: &Path, desktop: &dyn DesktopHost) -> usize {
                 .any(|w| w.hwnd == hwnd && w.pid == entry.pid && w.class == entry.class)
             {
                 desktop.show_no_activate(hwnd);
-                shown += 1;
+                if desktop.is_visible(hwnd) {
+                    shown += 1;
+                } else {
+                    incomplete = true;
+                }
             }
         }
     } else if let Ok(handles) = serde_json::from_slice::<Vec<i64>>(&bytes) {
@@ -310,13 +328,19 @@ pub fn restore_from_file(dir: &Path, desktop: &dyn DesktopHost) -> usize {
             let hwnd = handle as Hwnd;
             if desktop.is_window(hwnd) {
                 desktop.show_no_activate(hwnd);
-                shown += 1;
+                if desktop.is_visible(hwnd) {
+                    shown += 1;
+                } else {
+                    incomplete = true;
+                }
             }
         }
     } else {
         // An unreadable record cannot be restored; drop it rather than retry for ever.
     }
-    let _ = std::fs::remove_file(path);
+    if !incomplete {
+        let _ = std::fs::remove_file(path);
+    }
     shown
 }
 
@@ -370,6 +394,39 @@ mod tests {
             dir,
             hider,
         }
+    }
+
+    #[test]
+    fn unavailable_journal_keeps_the_window_visible_and_does_not_mark_it_hidden() {
+        let mut r = rig();
+        r.desktop.add_window(50, 100, "Notepad", true);
+        std::fs::create_dir(r.dir.join(FILE_NAME)).unwrap();
+        r.hider.sweep();
+        assert!(r.desktop.visible(50));
+        assert!(!r.apps.contains(100));
+        assert_eq!(r.hider.hidden_count(), 0);
+        std::fs::remove_dir(r.dir.join(FILE_NAME)).unwrap();
+        r.hider.sweep();
+        assert!(!r.desktop.visible(50));
+        let records: Vec<Recorded> =
+            serde_json::from_slice(&std::fs::read(r.dir.join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(records.len(), 1);
+    }
+
+    #[test]
+    fn refused_window_restoration_keeps_the_journal_for_a_later_retry() {
+        let mut r = rig();
+        r.desktop.add_window(50, 100, "Notepad", true);
+        r.hider.sweep();
+        r.desktop.with(|state| state.refuse_show = true);
+        r.hider.restore_all();
+        assert_eq!(r.hider.hidden_count(), 1);
+        assert_eq!(restore_from_file(&r.dir, &*r.desktop), 0);
+        assert!(r.dir.join(FILE_NAME).exists());
+        r.desktop.with(|state| state.refuse_show = false);
+        assert_eq!(restore_from_file(&r.dir, &*r.desktop), 1);
+        assert!(!r.dir.join(FILE_NAME).exists());
+        assert!(r.desktop.visible(50));
     }
 
     #[test]

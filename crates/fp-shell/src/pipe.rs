@@ -135,7 +135,7 @@ fn serve(
             )
         };
         let handle = match handle {
-            Ok(h) if !h.is_invalid() => h,
+            h if !h.is_invalid() => h,
             _ => {
                 if let Some(r) = ready.take() {
                     let _ = r.send(false);
@@ -153,12 +153,13 @@ fn serve(
         let alive = connected.is_ok()
             || unsafe { windows::Win32::Foundation::GetLastError() }
                 == windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
-        if alive && !stop.load(Ordering::SeqCst) {
-            if let Some(line) = read_line(handle) {
-                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                if q.len() < 8 {
-                    q.push_back(line);
-                }
+        if alive
+            && !stop.load(Ordering::SeqCst)
+            && let Some(line) = read_line(handle)
+        {
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() < 8 {
+                q.push_back(line);
             }
         }
         unsafe {

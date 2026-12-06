@@ -8,7 +8,7 @@ use crate::lifecycle::BrowserLifecycle;
 use crate::navigation::OfflineNavigation;
 use crate::pages;
 use crate::pane::{Filter, Pane, PaneEvent, PaneParams, PaneSink, PaneSpec};
-use crate::policy::{HostedPagePolicy, NavVerdict, PolicyEvent, PopupVerdict, Rules};
+use crate::policy::{HostedPagePolicy, NavVerdict, PopupVerdict, Rules};
 use crate::profile::Profile;
 use crate::ui::{self, Slot, Tool, ViewKind, toolbar_spec};
 use fp_modes::TabKind;
@@ -26,13 +26,15 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{FillRect, HDC, SetBkMode, SetTextColor, TRANSPARENT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::{
+    SS_CENTER, SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, Interface, PCWSTR, Result, w};
 
 pub const WM_ADDRESS: u32 = WM_APP + 1;
-pub const WM_LINK: u32 = WM_APP + 2;
 pub const WM_ADDRESS_CANCEL: u32 = WM_APP + 4;
 const TICK: usize = 1;
 const INIT: usize = 2;
@@ -65,9 +67,9 @@ pub enum RunMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Smoke {
-    WaitStart,
-    WaitSite,
-    WaitReuse,
+    Start,
+    Site,
+    Reuse,
 }
 
 type PaneDone = Box<dyn FnOnce(&Rc<Shell>, Result<Rc<Pane>>)>;
@@ -100,9 +102,10 @@ pub struct Shell {
     pub stopping: Cell<bool>,
     result: Cell<i32>,
     links: Arc<Mutex<VecDeque<String>>>,
-    sheet_token: Cell<u32>,
     me: RefCell<Weak<Shell>>,
     stage: Cell<&'static str>,
+    application_surface: RefCell<Option<Arc<crate::surface::NativeSurface>>>,
+    application_buttons: RefCell<Vec<(HWND, fp_app::api::ToolbarButton)>>,
 }
 
 fn is_http(url: &str) -> bool {
@@ -181,7 +184,7 @@ impl Shell {
                 instance,
                 brain: RefCell::new(brain),
                 mode,
-                smoke: Cell::new(Smoke::WaitStart),
+                smoke: Cell::new(Smoke::Start),
                 env: RefCell::new(None),
                 lifecycle: RefCell::new(BrowserLifecycle::default()),
                 pending_controllers: Cell::new(0),
@@ -198,9 +201,10 @@ impl Shell {
                 stopping: Cell::new(false),
                 result: Cell::new(1),
                 links,
-                sheet_token: Cell::new(1),
                 me: RefCell::new(Weak::new()),
                 stage: Cell::new("native window"),
+                application_surface: RefCell::new(None),
+                application_buttons: RefCell::new(Vec::new()),
             });
             *shell.me.borrow_mut() = Rc::downgrade(&shell);
             SHELL.with(|slot| *slot.borrow_mut() = Rc::downgrade(&shell));
@@ -229,24 +233,16 @@ impl Shell {
         budget.expired(&self.lifecycle.borrow(), self.created.elapsed())
     }
 
-    pub fn lifecycle_callbacks_pending(&self) -> bool {
-        self.lifecycle.borrow().callbacks_pending() || self.pending_controllers.get() > 0
-    }
-
     pub fn lifecycle_stage(&self) -> &'static str {
         self.lifecycle.borrow().pending_stage()
     }
 
-    pub fn created(&self) -> Instant {
-        self.created
+    pub fn font(&self) -> windows::Win32::Graphics::Gdi::HFONT {
+        self.gdi.borrow().font
     }
 
     pub fn instance(&self) -> HINSTANCE {
         self.instance
-    }
-
-    pub fn font(&self) -> windows::Win32::Graphics::Gdi::HFONT {
-        self.gdi.borrow().font
     }
 
     pub fn fail(&self, error: Error) {
@@ -347,7 +343,12 @@ impl Shell {
         };
         let id = self.next_pane.get();
         self.next_pane.set(id + 1);
-        let profile = format!("{}{id}", spec.profile);
+        let profile = if spec.params.private {
+            format!("{}{id}", spec.profile)
+        } else {
+            spec.profile.clone()
+        };
+        let private = spec.params.private;
         let slot = Rc::new(RefCell::new(Some((spec, done))));
         let weak = Rc::downgrade(self);
         let slot_cb = slot.clone();
@@ -356,7 +357,7 @@ impl Shell {
             let env10 = environment.cast::<ICoreWebView2Environment10>()?;
             unsafe {
                 let options = env10.CreateCoreWebView2ControllerOptions()?;
-                options.SetIsInPrivateModeEnabled(true)?;
+                options.SetIsInPrivateModeEnabled(private)?;
                 options.SetProfileName(&HSTRING::from(profile.as_str()))?;
                 self.lifecycle.borrow_mut().controller_requested();
                 self.pending_controllers
@@ -410,10 +411,10 @@ impl Shell {
                 result
             }
         })();
-        if let Err(error) = started {
-            if let Some((_, done)) = slot.borrow_mut().take() {
-                done(self, Err(error));
-            }
+        if let Err(error) = started
+            && let Some((_, done)) = slot.borrow_mut().take()
+        {
+            done(self, Err(error));
         }
     }
 
@@ -512,7 +513,11 @@ impl Shell {
                         Some(WPARAM(1)),
                         Some(LPARAM(w!("Search or enter website").as_ptr() as isize)),
                     );
-                    let old = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as usize as isize);
+                    let old = SetWindowLongPtrW(
+                        edit,
+                        GWLP_WNDPROC,
+                        edit_proc as *const () as usize as isize,
+                    );
                     OLD_EDIT.with(|c| c.set(old));
                 }
                 address = Some(edit);
@@ -605,12 +610,22 @@ impl Shell {
         let spec = PaneSpec {
             params: PaneParams {
                 view: view.key,
-                filter: filter_for(view.kind),
+                filter: if self.brain.borrow().application().is_some()
+                    && view.kind != ViewKind::Start
+                {
+                    Filter::All
+                } else {
+                    filter_for(view.kind)
+                },
                 messages: messages_for(view.kind),
-                tab_kind,
+                private: !view.state.borrow().shared_profile,
             },
             policy,
-            profile: "fp".to_owned(),
+            profile: if view.state.borrow().shared_profile {
+                "fairplay_shared".to_owned()
+            } else {
+                format!("fpv{}", view.key)
+            },
         };
         view.tab_count.set(view.tab_count.get() + 1);
         let view_key = view.key;
@@ -632,6 +647,11 @@ impl Shell {
                             view.active.set(0);
                         }
                         let url = url.or_else(|| view.state.borrow_mut().pending_url.take());
+                        if first && view.brain_id != 0 {
+                            shell.application_event(fp_app::api::Event::ViewReady {
+                                view: view.brain_id,
+                            });
+                        }
                         if view.kind == ViewKind::Start {
                             shell.start_nav.borrow_mut().arm();
                             let _ = pane.navigate_to_string(pages::START_HTML);
@@ -642,6 +662,13 @@ impl Shell {
                         shell.layout();
                     }
                     Err(error) => {
+                        shell.application_event(fp_app::api::Event::ViewFailed {
+                            view: view.brain_id,
+                            reason: format!(
+                                "browser creation failed: {:08x}",
+                                error.code().0 as u32
+                            ),
+                        });
                         view.tab_count.set(view.tab_count.get().saturating_sub(1));
                         if view.kind == ViewKind::Site {
                             shell.set_message(&view, ui::SITE_FAILED, true);
@@ -693,7 +720,17 @@ impl Shell {
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
-        let (w, h) = (rc.right, rc.bottom);
+        let (w, mut h) = (rc.right, rc.bottom);
+        {
+            let buttons = self.application_buttons.borrow();
+            if !buttons.is_empty() {
+                h = (h - 40).max(0);
+                let width = (w / buttons.len() as i32).max(40);
+                for (index, (hwnd, _)) in buttons.iter().enumerate() {
+                    place(*hwnd, index as i32 * width + 4, h + 4, width - 8, 30, true);
+                }
+            }
+        }
         let dpi = self.gdi.borrow().dpi;
         let ver = scale(VERSION_ROW, dpi);
         place(
@@ -828,16 +865,16 @@ impl Shell {
                 place(hwnd, sx, sy, width, sh, true);
                 sx += width + gap;
             }
-            if let Some(edit) = view.address {
-                if !st.editing {
-                    let text = if st.full_address.is_empty() {
-                        String::new()
-                    } else {
-                        fp_session::site_browser::short_address(&st.full_address)
-                    };
-                    if get_text(edit) != text {
-                        set_text(edit, &text);
-                    }
+            if let Some(edit) = view.address
+                && !st.editing
+            {
+                let text = if st.full_address.is_empty() {
+                    String::new()
+                } else {
+                    fp_session::site_browser::short_address(&st.full_address)
+                };
+                if get_text(edit) != text {
+                    set_text(edit, &text);
                 }
             }
             for (slot, hwnd) in &view.slots {
@@ -878,15 +915,15 @@ impl Shell {
             place(bar, 0, y, fw, scale(2, dpi), fw > 0);
             y += scale(2, dpi);
         }
-        if let Some(msg) = view.message {
-            if message {
-                let st = view.state.borrow();
-                if let Some((text, _)) = &st.message {
-                    set_text(msg, text);
-                }
-                place(msg, 0, y, w, scale(MESSAGE_ROW, dpi), true);
-                y += scale(MESSAGE_ROW, dpi);
+        if let Some(msg) = view.message
+            && message
+        {
+            let st = view.state.borrow();
+            if let Some((text, _)) = &st.message {
+                set_text(msg, text);
             }
+            place(msg, 0, y, w, scale(MESSAGE_ROW, dpi), true);
+            y += scale(MESSAGE_ROW, dpi);
         }
         let content = RECT {
             left: 0,
@@ -1036,12 +1073,294 @@ impl Shell {
 
     // ---------------------------------------------------------------- brain and commands
 
+    pub fn install_application(
+        self: &Rc<Self>,
+        config: Arc<fp_app::config::AppConfig>,
+    ) -> std::result::Result<(), String> {
+        let surface = Arc::new(crate::surface::NativeSurface::new(self.hwnd));
+        let poster = fp_app::host::Poster::new();
+        let ports = fp_app::win::platform(&config, surface.clone(), poster.clone())
+            .map_err(|error| error.to_string())?;
+        let queue = crate::application::CommandQueue::default();
+        let server_origin = fp_modes::file_access::origin(config.server_url());
+        let host = Arc::new(fp_app::host::Host::start_with(
+            ports,
+            config,
+            crate::application::command_sink(queue.clone()),
+            &poster,
+        ));
+        *self.brain.borrow_mut() = Box::new(crate::application::ApplicationBrain::new(
+            host,
+            queue,
+            server_origin,
+        ));
+        *self.application_surface.borrow_mut() = Some(surface);
+        Ok(())
+    }
+
+    pub fn application_event(self: &Rc<Self>, event: fp_app::api::Event) {
+        let host = self.brain.borrow().application();
+        if let Some(host) = host {
+            host.send(event);
+            self.ask(|_| Vec::new());
+        }
+    }
+
+    fn application_toolbar(&self, state: fp_app::api::ToolbarState) {
+        if let Some(view) = self.top_view().filter(|view| view.kind != ViewKind::Start) {
+            let mut current = view.state.borrow_mut();
+            if let Some(address) = state.address {
+                current.full_address = address;
+            }
+            current.clock = state.time_text.unwrap_or_default();
+            current.message = state.status.map(|text| (text, state.status_is_error));
+            current
+                .hidden
+                .extend(ui::ALL_TOOLS.into_iter().filter(|tool| {
+                    !matches!(tool, Tool::Home | Tool::Back | Tool::Forward | Tool::Reload)
+                }));
+            current.enabled.insert(Tool::Back, state.can_back);
+            current.enabled.insert(Tool::Forward, state.can_forward);
+            if let Some(edit) = view.address {
+                unsafe {
+                    let _ = EnableWindow(edit, state.address_editable);
+                }
+            }
+            if let Some(fraction) = state.loading {
+                if !current.bar.visible() {
+                    current.bar.start();
+                }
+                current.bar.advance(fraction as f64);
+                current.bar_hide = None;
+            } else {
+                current.bar.reset();
+            }
+        }
+        let unchanged = self
+            .application_buttons
+            .borrow()
+            .iter()
+            .map(|(_, b)| b)
+            .eq(state.buttons.iter());
+        if !unchanged {
+            for (hwnd, _) in self.application_buttons.borrow_mut().drain(..) {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            for (index, button) in state.buttons.into_iter().take(32).enumerate() {
+                if let Ok(hwnd) = child(
+                    self.hwnd,
+                    self.instance,
+                    w!("BUTTON"),
+                    &button.label,
+                    WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    WINDOW_EX_STYLE::default(),
+                    6000 + index as u16,
+                    self.font(),
+                ) {
+                    unsafe {
+                        let _ = EnableWindow(hwnd, button.enabled);
+                    }
+                    self.application_buttons.borrow_mut().push((hwnd, button));
+                }
+            }
+        }
+        self.layout();
+    }
+
+    fn application_command(self: &Rc<Self>, command: fp_app::api::UiCommand) {
+        use fp_app::api::{Event, UiCommand};
+        match command {
+            UiCommand::OpenView {
+                view,
+                kind,
+                profile,
+            } => {
+                let Some(rules) = self
+                    .brain
+                    .borrow()
+                    .application_rules(view, kind == fp_app::api::ViewKind::ServerPage)
+                else {
+                    return;
+                };
+                let kind = match kind {
+                    fp_app::api::ViewKind::ServerPage => ViewKind::ServerPage,
+                    fp_app::api::ViewKind::OjNative => ViewKind::University,
+                    fp_app::api::ViewKind::Site => ViewKind::Site,
+                    fp_app::api::ViewKind::ConnectExam => ViewKind::ConnectExam,
+                    fp_app::api::ViewKind::Canvas => ViewKind::Canvas,
+                    fp_app::api::ViewKind::External => ViewKind::GenericExam,
+                    fp_app::api::ViewKind::Box => ViewKind::Box,
+                    fp_app::api::ViewKind::Homework => ViewKind::Homework,
+                };
+                self.open_view(ViewSpec {
+                    id: view,
+                    kind,
+                    title: ui::APP_TITLE.into(),
+                    first_url: None,
+                    site_name: String::new(),
+                    rules,
+                    profile,
+                });
+            }
+            UiCommand::CloseView { view, wipe } => {
+                if let Some(view) = self.view_by_brain(view) {
+                    self.remove_view(&view, wipe);
+                }
+            }
+            UiCommand::ShowView { view } => {
+                if let Some(view) = self.view_by_brain(view) {
+                    if let Some(pane) = view.main_pane() {
+                        let _ = pane.unpark();
+                    }
+                    view.state.borrow_mut().parked = false;
+                    self.show_view(&view);
+                }
+            }
+            UiCommand::CoverView { view, text } => {
+                if let Some(view) = self.view_by_brain(view) {
+                    self.view_command(&view, ViewCommand::Cover(text));
+                }
+            }
+            UiCommand::ParkView { view } => {
+                if let Some(view) = self.view_by_brain(view) {
+                    for pane in view.panes.borrow().iter() {
+                        let _ = pane.park();
+                    }
+                    view.state.borrow_mut().parked = true;
+                    self.hide_view_logically(&view);
+                }
+            }
+            UiCommand::Navigate { view, url } => {
+                if let Some(view) = self.view_by_brain(view) {
+                    self.view_command(&view, ViewCommand::Navigate(url));
+                }
+            }
+            UiCommand::Reload { view } => {
+                if let Some(view) = self.view_by_brain(view) {
+                    self.view_command(&view, ViewCommand::Reload);
+                }
+            }
+            UiCommand::GoBack { view } => {
+                if let Some(view) = self.view_by_brain(view) {
+                    self.view_command(&view, ViewCommand::GoBack);
+                }
+            }
+            UiCommand::GoForward { view } => {
+                if let Some(view) = self.view_by_brain(view) {
+                    self.view_command(&view, ViewCommand::GoForward);
+                }
+            }
+            UiCommand::StopLoading { view } => {
+                if let Some(pane) = self.view_by_brain(view).and_then(|view| view.active_pane()) {
+                    pane.stop();
+                }
+            }
+            UiCommand::RunScript { view, script } => {
+                if let Some(view) = self.view_by_brain(view) {
+                    self.view_command(&view, ViewCommand::Script(script));
+                }
+            }
+            UiCommand::ClearSiteData { view, keep_hosts } => {
+                if let Some(view) = self.view_by_brain(view) {
+                    for pane in view.panes.borrow().iter() {
+                        pane.clear_site_data(&keep_hosts);
+                    }
+                }
+            }
+            UiCommand::ShowDialog { id, spec } => {
+                if crate::app_dialog::show(self, id, spec).is_err() {
+                    self.application_event(Event::DialogResult {
+                        id,
+                        result: fp_app::api::DialogResult {
+                            button: None,
+                            text: None,
+                            checked: Vec::new(),
+                        },
+                    });
+                }
+            }
+            UiCommand::CloseDialog { id } => crate::app_dialog::close(id),
+            UiCommand::SetToolbar(state) => self.application_toolbar(state),
+            UiCommand::Notice { text, error } => {
+                if let Some(view) = self.top_view() {
+                    self.set_message(&view, &text, error);
+                }
+            }
+            UiCommand::ShowStart { .. } => {
+                self.application_toolbar(fp_app::api::ToolbarState::default());
+                self.show_start();
+            }
+            UiCommand::SetExternalStrip {
+                title,
+                deadline_text,
+                can_finish,
+            } => {
+                if let Some(view) = self.top_view() {
+                    self.view_command(&view, ViewCommand::SetTitle(title));
+                    self.view_command(
+                        &view,
+                        ViewCommand::SetClock(deadline_text.unwrap_or_default()),
+                    );
+                    self.view_command(&view, ViewCommand::ButtonEnabled(Tool::Finish, can_finish));
+                }
+            }
+            UiCommand::WindowMode { locked, .. } => {
+                if locked {
+                    for view in self.views() {
+                        for pane in view.panes.borrow().iter() {
+                            pane.execute_script(&fp_modes::file_access::set_script(false));
+                        }
+                    }
+                }
+                self.layout();
+            }
+            UiCommand::BringToFront => self.bring_to_front(),
+            UiCommand::CloseWindow { handle } => unsafe {
+                let _ = PostMessageW(Some(HWND(handle as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            UiCommand::OpenSystemUrl { url } => {
+                if self
+                    .application_surface
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|surface| !surface.locked())
+                {
+                    if Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "https" | "http")) {
+                        unsafe {
+                            windows::Win32::UI::Shell::ShellExecuteW(
+                                Some(self.hwnd),
+                                w!("open"),
+                                &HSTRING::from(url),
+                                None,
+                                None,
+                                SW_SHOWNORMAL,
+                            );
+                        }
+                    }
+                }
+            }
+            UiCommand::Toast { text } => {
+                if let Some(view) = self.top_view() {
+                    self.set_message(&view, &text, false);
+                }
+            }
+            UiCommand::Quit { code } => self.finish(code),
+            UiCommand::Log { channel, text } => eprintln!("[{channel}] {text}"),
+        }
+    }
+
     pub fn ask(self: &Rc<Self>, f: impl FnOnce(&mut dyn Brain) -> Vec<ShellCommand>) {
         let commands = {
             let mut brain = self.brain.borrow_mut();
             f(&mut **brain)
         };
         self.execute(commands);
+        let commands = self.brain.borrow_mut().take_application_commands();
+        for command in commands {
+            self.application_command(command);
+        }
     }
 
     pub fn execute(self: &Rc<Self>, commands: Vec<ShellCommand>) {
@@ -1077,18 +1396,12 @@ impl Shell {
         }
     }
 
-    pub fn next_sheet_token(&self) -> u32 {
-        let t = self.sheet_token.get();
-        self.sheet_token.set(t + 1);
-        t
-    }
-
     fn refresh_start(&self) {
-        if let Some(view) = self.view_of_kind(ViewKind::Start) {
-            if let Some(pane) = view.main_pane() {
-                let script = self.brain.borrow().start_script();
-                pane.execute_script(&script);
-            }
+        if let Some(view) = self.view_of_kind(ViewKind::Start)
+            && let Some(pane) = view.main_pane()
+        {
+            let script = self.brain.borrow().start_script();
+            pane.execute_script(&script);
         }
     }
 
@@ -1234,6 +1547,7 @@ impl Shell {
             Ok(view) => {
                 {
                     let mut st = view.state.borrow_mut();
+                    st.shared_profile = spec.profile == fp_app::api::ProfileKind::Shared;
                     st.title = if spec.site_name.is_empty() {
                         spec.title.clone()
                     } else {
@@ -1480,14 +1794,14 @@ impl Shell {
             (Tool::Back, pane.can_go_back()),
             (Tool::Forward, pane.can_go_forward()),
         ] {
-            if let Some(b) = view.button(tool) {
-                if matches!(
+            if let Some(b) = view.button(tool)
+                && matches!(
                     view.kind,
                     ViewKind::Site | ViewKind::ConnectExam | ViewKind::University
-                ) {
-                    unsafe {
-                        let _ = EnableWindow(b, ok);
-                    }
+                )
+            {
+                unsafe {
+                    let _ = EnableWindow(b, ok);
                 }
             }
         }
@@ -1496,6 +1810,12 @@ impl Shell {
     // ---------------------------------------------------------------- tools and typed addresses
 
     fn on_tool(self: &Rc<Self>, view: &Rc<View>, tool: Tool) {
+        if self.brain.borrow().application().is_some() {
+            self.application_event(fp_app::api::Event::Toolbar(
+                crate::application::toolbar_action(tool),
+            ));
+            return;
+        }
         let local_history = matches!(
             view.kind,
             ViewKind::Site | ViewKind::ConnectExam | ViewKind::University
@@ -1581,7 +1901,10 @@ impl Shell {
             .active_pane()
             .is_some_and(|active| Rc::ptr_eq(&active, pane));
         match event {
-            PaneEvent::NavigationStarted { .. } => {
+            PaneEvent::NavigationStarted { url } => {
+                if view.kind == ViewKind::Site && is_active {
+                    view.state.borrow_mut().full_address = url;
+                }
                 if is_active && view.spec.loading_bar {
                     {
                         let mut st = view.state.borrow_mut();
@@ -1616,10 +1939,10 @@ impl Shell {
                 }
                 match view.kind {
                     ViewKind::Site => {
-                        if let Ok(u) = Url::parse(&url) {
-                            if matches!(u.scheme(), "http" | "https") {
-                                self.ask(|b| b.site_committed(&u));
-                            }
+                        if let Ok(u) = Url::parse(&url)
+                            && matches!(u.scheme(), "http" | "https")
+                        {
+                            self.ask(|b| b.site_committed(&u));
                         }
                     }
                     ViewKind::Start => {}
@@ -1646,12 +1969,20 @@ impl Shell {
                 self.pane_completed(&view, pane, url, title, success, is_active);
             }
             PaneEvent::SourceChanged(url) => {
+                self.application_event(fp_app::api::Event::SourceChanged {
+                    view: view.brain_id,
+                    url: url.clone(),
+                });
                 if view.kind == ViewKind::Site && is_http(&url) {
                     view.state.borrow_mut().full_address = url;
                     self.layout();
                 }
             }
             PaneEvent::TitleChanged(title) => {
+                self.application_event(fp_app::api::Event::TitleChanged {
+                    view: view.brain_id,
+                    title: title.clone(),
+                });
                 if view.spec.tabs {
                     let index = view.panes.borrow().iter().position(|p| Rc::ptr_eq(p, pane));
                     if let Some(i) = index {
@@ -1666,12 +1997,21 @@ impl Shell {
                 }
             }
             PaneEvent::Response { header, url } => {
-                if view.kind == ViewKind::Site {
-                    if let Ok(u) = Url::parse(&url) {
-                        let http = matches!(u.scheme(), "http" | "https");
-                        view.state.borrow_mut().exam_in_flight = true;
-                        self.ask(|b| b.site_response(Some(&header), &u, http));
-                    }
+                if self.brain.borrow().application().is_some() {
+                    self.application_event(fp_app::api::Event::MainFrameResponse {
+                        view: view.brain_id,
+                        challenge_header: Some(header),
+                        http: is_http(&url),
+                        url,
+                    });
+                    return;
+                }
+                if view.kind == ViewKind::Site
+                    && let Ok(u) = Url::parse(&url)
+                {
+                    let http = matches!(u.scheme(), "http" | "https");
+                    view.state.borrow_mut().exam_in_flight = true;
+                    self.ask(|b| b.site_response(Some(&header), &u, http));
                 }
             }
             PaneEvent::Message { source, json } => self.pane_message(&view, source, json),
@@ -1687,7 +2027,11 @@ impl Shell {
                 let id = view.brain_id;
                 self.ask(|b| b.view_event(id, ViewEvent::Policy(event)));
             }
-            PaneEvent::Download { .. } => {}
+            PaneEvent::Download { allowed } => {
+                if !allowed {
+                    self.show_notice(&view, "Downloads are not available in this browser.");
+                }
+            }
         }
     }
 
@@ -1747,18 +2091,16 @@ impl Shell {
         self.update_history_buttons(view);
         match view.kind {
             ViewKind::Start => {
-                if self.mode != RunMode::Normal && self.smoke.get() == Smoke::WaitStart {
+                if self.mode != RunMode::Normal && self.smoke.get() == Smoke::Start {
                     // waits for the page's own ready message
                 }
             }
             ViewKind::Site => {
                 if success && is_http(&url) {
                     let exam = view.state.borrow().exam_in_flight;
-                    if !exam {
-                        if let Ok(u) = Url::parse(&url) {
-                            let t = (!title.is_empty()).then_some(title.clone());
-                            self.ask(|b| b.site_finished(&u, t.as_deref()));
-                        }
+                    if !exam && let Ok(u) = Url::parse(&url) {
+                        let t = (!title.is_empty()).then_some(title.clone());
+                        self.ask(|b| b.site_finished(&u, t.as_deref()));
                     }
                 }
                 self.smoke_site_completed(view, pane, &url, &title, success);
@@ -1812,7 +2154,7 @@ impl Shell {
         let RunMode::Smoke { site } = self.mode.clone() else {
             return;
         };
-        if self.smoke.get() != Smoke::WaitStart {
+        if self.smoke.get() != Smoke::Start {
             return;
         }
         let Some(pane) = view.main_pane() else { return };
@@ -1848,7 +2190,7 @@ impl Shell {
                     return;
                 }
                 println!("FAIRPLAY_SMOKE start page loaded");
-                shell.smoke.set(Smoke::WaitSite);
+                shell.smoke.set(Smoke::Site);
                 shell.ask(|b| b.start_search(&site));
             }),
         );
@@ -1866,7 +2208,7 @@ impl Shell {
             return;
         };
         match self.smoke.get() {
-            Smoke::WaitSite => {
+            Smoke::Site => {
                 if !success
                     || title != "FairPlay smoke page"
                     || !url.starts_with(&site[..site.len().min(16)])
@@ -1879,7 +2221,7 @@ impl Shell {
                     return;
                 }
                 println!("FAIRPLAY_SMOKE site browser opened the local page");
-                self.smoke.set(Smoke::WaitReuse);
+                self.smoke.set(Smoke::Reuse);
                 SMOKE_PANE.with(|c| c.set(pane.id));
                 self.ask(|b| b.site_home());
                 let parked = view.state.borrow().parked
@@ -1893,7 +2235,7 @@ impl Shell {
                 println!("FAIRPLAY_SMOKE home parked the browser");
                 self.ask(|b| b.start_search(&site));
             }
-            Smoke::WaitReuse => {
+            Smoke::Reuse => {
                 let same = SMOKE_PANE.with(|c| c.get()) == pane.id;
                 if !success || title != "FairPlay smoke page" || !same {
                     eprintln!(
@@ -1907,7 +2249,7 @@ impl Shell {
                 self.result.set(0);
                 self.finish(0);
             }
-            Smoke::WaitStart => {}
+            Smoke::Start => {}
         }
     }
 
@@ -1918,11 +2260,7 @@ impl Shell {
         if self.stopping.replace(true) {
             return;
         }
-        if code != 0 || self.result.get() == 1 {
-            self.result.set(code);
-        } else {
-            self.result.set(code);
-        }
+        self.result.set(code);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TICK);
             let _ = KillTimer(Some(self.hwnd), INIT);
@@ -1935,6 +2273,7 @@ impl Shell {
     }
 
     pub fn close_everything(&self) {
+        crate::app_dialog::close_all();
         for dialog in self.dialogs.borrow_mut().drain(..) {
             dialog.destroy();
         }
@@ -1962,16 +2301,59 @@ impl Shell {
             }
         }
         self.ask(|b| b.tick());
+        if self.brain.borrow().application().is_some() {
+            let mut processes = std::collections::BTreeSet::new();
+            if let Some(environment) = self.env.borrow().as_ref() {
+                if let Ok(environment) = environment.cast::<ICoreWebView2Environment8>() {
+                    unsafe {
+                        if let Ok(infos) = environment.GetProcessInfos() {
+                            let mut count = 0;
+                            if infos.Count(&mut count).is_ok() {
+                                for index in 0..count.min(256) {
+                                    if let Ok(info) = infos.GetValueAtIndex(index) {
+                                        let mut pid = 0;
+                                        if info.ProcessId(&mut pid).is_ok() && pid > 0 {
+                                            processes.insert(pid as u32);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for window in crate::browser_windows::observe(&processes) {
+                self.application_event(fp_app::api::Event::BrowserWindow {
+                    handle: window.handle,
+                    class: window.class,
+                    children: window.children,
+                    owned_by_browser: true,
+                });
+            }
+        }
+        if let Some(surface) = self.application_surface.borrow().clone() {
+            if let Some(view) = self.top_view() {
+                let blocking = surface.blocking();
+                let next = blocking.map(|body| Overlay {
+                    title: "Check this PC".into(),
+                    body,
+                    buttons: Vec::new(),
+                });
+                if view.state.borrow().overlay != next {
+                    self.set_overlay(&view, next);
+                }
+            }
+        }
         let now = Instant::now();
         let mut redraw = false;
         for view in self.views() {
             let mut st = view.state.borrow_mut();
-            if let Some((at, g)) = st.bar_hide {
-                if now >= at {
-                    st.bar_hide = None;
-                    if st.bar.hide(g) {
-                        redraw = true;
-                    }
+            if let Some((at, g)) = st.bar_hide
+                && now >= at
+            {
+                st.bar_hide = None;
+                if st.bar.hide(g) {
+                    redraw = true;
                 }
             }
             if st.bar.visible() && !st.bar.completing() {
@@ -2003,6 +2385,16 @@ impl Shell {
 
     fn handle(self: &Rc<Self>, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match message {
+            WM_ENDSESSION if wparam.0 != 0 => {
+                if let Some(host) = self.brain.borrow().application() {
+                    host.send(fp_app::api::Event::SessionEnding);
+                }
+                Some(LRESULT(0))
+            }
+            WM_DISPLAYCHANGE => {
+                self.application_event(fp_app::api::Event::DisplayChanged);
+                Some(LRESULT(0))
+            }
             WM_SIZE => {
                 self.layout();
                 Some(LRESULT(0))
@@ -2040,6 +2432,21 @@ impl Shell {
             WM_COMMAND => {
                 let id = loword(wparam.0);
                 let code = hiword(wparam.0);
+                if let Some(button) = id
+                    .checked_sub(6000)
+                    .and_then(|index| {
+                        self.application_buttons
+                            .borrow()
+                            .get(index as usize)
+                            .map(|(_, button)| button.clone())
+                    })
+                    .filter(|button| button.enabled)
+                {
+                    self.application_event(fp_app::api::Event::Toolbar(
+                        fp_app::api::ToolbarAction::Button(button.id),
+                    ));
+                    return Some(LRESULT(0));
+                }
                 if id == ID_ADDRESS {
                     match code {
                         EN_SETFOCUS => self.on_address_focus(true),
@@ -2053,7 +2460,7 @@ impl Shell {
                         self.on_tool(&view, tool);
                         return Some(LRESULT(0));
                     }
-                    if id >= TAB_BASE && id < TAB_BASE + 32 {
+                    if (TAB_BASE..TAB_BASE + 32).contains(&id) {
                         let index = (id - TAB_BASE) as usize;
                         if index < view.panes.borrow().len() {
                             let from = view.active.replace(index);
@@ -2073,10 +2480,10 @@ impl Shell {
                 Some(LRESULT(0))
             }
             WM_ADDRESS_CANCEL => {
-                if let Some(view) = self.site_view() {
-                    if let Some(p) = view.active_pane() {
-                        p.focus();
-                    }
+                if let Some(view) = self.site_view()
+                    && let Some(p) = view.active_pane()
+                {
+                    p.focus();
                 }
                 Some(LRESULT(0))
             }
@@ -2129,10 +2536,10 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let shell = SHELL.with(|slot| slot.borrow().upgrade());
-    if let Some(shell) = shell.filter(|s| s.hwnd == hwnd) {
-        if let Some(result) = shell.handle(message, wparam, lparam) {
-            return result;
-        }
+    if let Some(shell) = shell.filter(|s| s.hwnd == hwnd)
+        && let Some(result) = shell.handle(message, wparam, lparam)
+    {
+        return result;
     }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }

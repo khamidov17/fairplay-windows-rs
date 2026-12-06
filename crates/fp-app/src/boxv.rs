@@ -14,7 +14,9 @@ use crate::app::{App, TimerId};
 use crate::config::AppConfig;
 use crate::lockctl::LockOwner;
 use crate::ports::Ports;
-use fp_modes::box_policy::{ALREADY_OPEN, BoxPolicy, BoxSpec, LOAD_FAILED, NOT_AVAILABLE, UrlDecision};
+use fp_modes::box_policy::{
+    ALREADY_OPEN, BoxPolicy, BoxSpec, LOAD_FAILED, NOT_AVAILABLE, UrlDecision,
+};
 use fp_session::bridge::{InMessage, actions, dispatch_script};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -94,9 +96,9 @@ impl App {
             {
                 self.close_box(Some(LOAD_FAILED), true);
             }
-            Event::NavigationCompleted {
-                view, ok, url, ..
-            } if self.boxv.mine(*view) => self.box_navigation_completed(*ok, url),
+            Event::NavigationCompleted { view, ok, url, .. } if self.boxv.mine(*view) => {
+                self.box_navigation_completed(*ok, url)
+            }
             Event::SourceChanged { view, url } if self.boxv.mine(*view) => {
                 self.box_enforce(url);
             }

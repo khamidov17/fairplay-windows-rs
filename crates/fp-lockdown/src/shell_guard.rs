@@ -140,8 +140,13 @@ impl ShellGuardCore {
                 continue;
             }
             // BEFORE hiding: a crash right after must still find the flag.
-            let _ = std::fs::create_dir_all(&self.p.dir);
-            let _ = std::fs::write(self.p.dir.join(FLAG_FILE), "taskbar hidden by FairPlay\n");
+            let flag = self.p.dir.join(FLAG_FILE);
+            let bytes = b"taskbar hidden by FairPlay\n";
+            let saved = crate::journal::read(&flag, 64).is_ok_and(|saved| saved == bytes);
+            if !saved && crate::journal::write(&flag, bytes).is_err() {
+                (self.p.log)("shell", "taskbar journal unavailable");
+                continue;
+            }
             self.p.desktop.hide(hwnd);
             if !self.hidden_once {
                 self.hidden_once = true;
@@ -236,10 +241,12 @@ pub fn restore_taskbars(dir: &Path, desktop: &dyn DesktopHost, log: &dyn Fn(&str
     if !flag.exists() {
         return;
     }
+    let mut complete = true;
     for hwnd in desktop.taskbar_windows() {
         desktop.show(hwnd);
+        complete &= desktop.is_visible(hwnd);
     }
-    if std::fs::remove_file(&flag).is_ok() {
+    if complete && std::fs::remove_file(&flag).is_ok() {
         log("shell", "taskbar restored");
     }
 }
@@ -416,6 +423,33 @@ mod tests {
             dir,
             core,
         }
+    }
+
+    #[test]
+    fn taskbar_is_not_hidden_when_its_recovery_flag_cannot_be_written() {
+        let mut r = rig(true, false);
+        std::fs::create_dir(r.dir.join(FLAG_FILE)).unwrap();
+        r.core.step();
+        assert!(
+            r.desktop
+                .with(|state| state.taskbars.iter().all(|entry| entry.1))
+        );
+    }
+
+    #[test]
+    fn taskbar_restore_failure_preserves_the_flag_until_visibility_is_confirmed() {
+        let mut r = rig(true, false);
+        r.core.step();
+        r.desktop.with(|state| state.refuse_show = true);
+        restore_taskbars(&r.dir, &*r.desktop, &|_, _| {});
+        assert!(r.dir.join(FLAG_FILE).exists());
+        r.desktop.with(|state| state.refuse_show = false);
+        restore_taskbars(&r.dir, &*r.desktop, &|_, _| {});
+        assert!(!r.dir.join(FLAG_FILE).exists());
+        assert!(
+            r.desktop
+                .with(|state| state.taskbars.iter().all(|entry| entry.1))
+        );
     }
 
     #[test]

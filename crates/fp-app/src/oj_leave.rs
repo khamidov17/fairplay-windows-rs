@@ -48,7 +48,9 @@ impl App {
         match self.oj_try_exit_code(typed.trim()) {
             AttemptResult::Accepted => {
                 if !self.oj_release("native exit code accepted") {
-                    self.oj_leave_dialog(Some("The PC could not be released just now. Try the code again.".into()));
+                    self.oj_leave_dialog(Some(
+                        "The PC could not be released just now. Try the code again.".into(),
+                    ));
                 }
             }
             other => {
@@ -81,7 +83,8 @@ impl App {
             now_seconds: now_ms / 1000,
             session: Some(&exam.session),
         };
-        NativeExitEngine::new(BoxedNative(store)).attempt(typed, now_ms, &mono, |state| trust.trusts(state))
+        NativeExitEngine::new(BoxedNative(store))
+            .attempt(typed, now_ms, &mono, |state| trust.trusts(state))
     }
 
     fn oj_attempt_text(&self, result: AttemptResult) -> String {

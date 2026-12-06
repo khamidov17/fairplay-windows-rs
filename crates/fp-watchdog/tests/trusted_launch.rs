@@ -87,6 +87,29 @@ fn trusted_real_helper_returns_bound_readiness_and_releases_cleanly() {
 }
 
 #[test]
+fn trusted_helper_launches_and_releases_on_a_worker_with_the_main_thread_lease_held() {
+    let fixture = Fixture::new();
+    let image = fixture.image();
+    let state = fixture.state();
+    let lease = ApplicationLease::acquire(&state).unwrap();
+    let identity = lease.identity();
+    let child = std::thread::spawn(move || {
+        VerifiedHelper::open(&image, pin(&image))
+            .unwrap()
+            .launch_with_identity(&identity, 704)
+            .unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(child.readiness().owner.generation, 704);
+    assert_eq!(child.readiness().owner.pid, lease.owner().pid());
+    assert!(child.is_running().unwrap());
+    std::thread::spawn(move || child.release().unwrap())
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn held_image_and_parent_cannot_be_mutated_or_renamed_before_launch() {
     let fixture = Fixture::new();
     let image = fixture.image();

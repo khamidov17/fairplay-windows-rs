@@ -52,7 +52,9 @@ use fp_core::native_trust::NativeSession;
 use fp_modes::download::{self, DownloadVerdict};
 use fp_modes::mode::ResourceKind as ModeResource;
 use fp_modes::open_book::MAX_TABS;
-use fp_modes::{DialogAction, ModePolicy, NavigationVerdict, NewWindowVerdict, TabContext, TabKind, TabState};
+use fp_modes::{
+    DialogAction, ModePolicy, NavigationVerdict, NewWindowVerdict, TabContext, TabKind, TabState,
+};
 use fp_session::release::ClaimRetry;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -182,11 +184,9 @@ impl App {
                 handle,
             } => {
                 let kids: Vec<&str> = children.iter().map(String::as_str).collect();
-                let close = self
-                    .oj
-                    .exam
-                    .as_ref()
-                    .is_some_and(|e| e.policy.on_dialog(class, *owned_by_browser, &kids) == DialogAction::Close);
+                let close = self.oj.exam.as_ref().is_some_and(|e| {
+                    e.policy.on_dialog(class, *owned_by_browser, &kids) == DialogAction::Close
+                });
                 if close {
                     self.emit(UiCommand::CloseWindow { handle: *handle });
                 }
@@ -199,7 +199,10 @@ impl App {
     }
 
     fn oj_tab_exists(&self, view: ViewId) -> bool {
-        self.oj.exam.as_ref().is_some_and(|e| e.tabs.contains_key(&view))
+        self.oj
+            .exam
+            .as_ref()
+            .is_some_and(|e| e.tabs.contains_key(&view))
     }
 
     fn oj_toolbar_action(&mut self, action: &ToolbarAction) {
@@ -208,8 +211,12 @@ impl App {
         };
         match action {
             ToolbarAction::Back => self.view_command(active, UiCommand::GoBack { view: active }),
-            ToolbarAction::Forward => self.view_command(active, UiCommand::GoForward { view: active }),
-            ToolbarAction::Stop => self.view_command(active, UiCommand::StopLoading { view: active }),
+            ToolbarAction::Forward => {
+                self.view_command(active, UiCommand::GoForward { view: active })
+            }
+            ToolbarAction::Stop => {
+                self.view_command(active, UiCommand::StopLoading { view: active })
+            }
             ToolbarAction::Reload => self.view_command(active, UiCommand::Reload { view: active }),
             ToolbarAction::Home => {
                 let Some(exam) = self.oj.exam.as_ref() else {
@@ -217,11 +224,19 @@ impl App {
                 };
                 let (main, start) = (exam.main, exam.policy.university().start().to_string());
                 self.oj_show_tab(main);
-                self.view_command(main, UiCommand::Navigate { view: main, url: start });
+                self.view_command(
+                    main,
+                    UiCommand::Navigate {
+                        view: main,
+                        url: start,
+                    },
+                );
             }
             ToolbarAction::Button(id) if id == "leave" => self.oj_leave_dialog(None),
             ToolbarAction::Button(id) => {
-                if let Some(view) = id.strip_prefix("tab:").and_then(|v| v.parse::<ViewId>().ok())
+                if let Some(view) = id
+                    .strip_prefix("tab:")
+                    .and_then(|v| v.parse::<ViewId>().ok())
                     && self.oj_tab_exists(view)
                 {
                     self.oj_show_tab(view);
@@ -237,8 +252,14 @@ impl App {
             return;
         };
         let order: Vec<ViewId> = exam.tabs.keys().copied().collect();
-        let from = order.iter().position(|v| *v == exam.active).map_or(-1, |i| i as i32);
-        let to = order.iter().position(|v| *v == view).map_or(-1, |i| i as i32);
+        let from = order
+            .iter()
+            .position(|v| *v == exam.active)
+            .map_or(-1, |i| i as i32);
+        let to = order
+            .iter()
+            .position(|v| *v == view)
+            .map_or(-1, |i| i as i32);
         let clear = exam.policy.on_tab_switch(from, to);
         exam.active = view;
         if clear {
@@ -274,7 +295,13 @@ impl App {
             exam.active = fresh;
         }
         self.view_command(fresh, UiCommand::ShowView { view: fresh });
-        self.view_command(fresh, UiCommand::Navigate { view: fresh, url: start });
+        self.view_command(
+            fresh,
+            UiCommand::Navigate {
+                view: fresh,
+                url: start,
+            },
+        );
         self.oj_toolbar();
     }
 
@@ -300,10 +327,20 @@ impl App {
         let Some(exam) = self.oj.exam.as_ref() else {
             return;
         };
-        let others: Vec<ViewId> = exam.tabs.keys().copied().filter(|v| *v != exam.main).collect();
+        let others: Vec<ViewId> = exam
+            .tabs
+            .keys()
+            .copied()
+            .filter(|v| *v != exam.main)
+            .collect();
         let sources: Vec<String> = others
             .iter()
-            .map(|v| self.views.get(v).map(|i| i.source.clone()).unwrap_or_default())
+            .map(|v| {
+                self.views
+                    .get(v)
+                    .map(|i| i.source.clone())
+                    .unwrap_or_default()
+            })
             .collect();
         let states: Vec<TabState<'_>> = others
             .iter()
@@ -339,12 +376,22 @@ impl App {
             exam.tabs.insert(
                 view,
                 Tab {
-                    kind: if box_tab { TabKind::Box } else { TabKind::Reference },
+                    kind: if box_tab {
+                        TabKind::Box
+                    } else {
+                        TabKind::Reference
+                    },
                     requested: Some(url.to_owned()),
                 },
             );
         }
-        self.view_command(view, UiCommand::Navigate { view, url: url.to_owned() });
+        self.view_command(
+            view,
+            UiCommand::Navigate {
+                view,
+                url: url.to_owned(),
+            },
+        );
         self.oj_show_tab(view);
     }
 
@@ -409,7 +456,12 @@ impl App {
             .map(|left| {
                 let seconds = (left.max(0) / 1000) as u64;
                 if seconds >= 3600 {
-                    format!("{}:{:02}:{:02}", seconds / 3600, seconds % 3600 / 60, seconds % 60)
+                    format!(
+                        "{}:{:02}:{:02}",
+                        seconds / 3600,
+                        seconds % 3600 / 60,
+                        seconds % 60
+                    )
                 } else {
                     format!("{:02}:{:02}", seconds / 60, seconds % 60)
                 }
@@ -432,12 +484,16 @@ impl App {
             return Answer::deny(query);
         };
         let owns = self.oj_owns_lock();
-        let source_of = |source: &str| (!source.is_empty() && source != "about:blank").then(|| source.to_owned());
+        let source_of = |source: &str| {
+            (!source.is_empty() && source != "about:blank").then(|| source.to_owned())
+        };
         match query {
             Query::Navigation(info) => {
                 if let Some(contest) = self.oj_launch_contest(&info.url) {
                     self.oj_begin_claim(contest);
-                    return Answer::Nav(NavDecision::Block { notice: String::new() });
+                    return Answer::Nav(NavDecision::Block {
+                        notice: String::new(),
+                    });
                 }
                 let source = source_of(&info.source);
                 let verdict = {
@@ -478,7 +534,11 @@ impl App {
                         .is_some_and(|e| e.policy.on_frame_navigation(owns, &tab, url)),
                 )
             }
-            Query::Resource { url, kind: resource, source } => {
+            Query::Resource {
+                url,
+                kind: resource,
+                source,
+            } => {
                 let source = source_of(source);
                 let tab = TabContext {
                     kind,
@@ -507,11 +567,9 @@ impl App {
                     source: source.as_deref(),
                     open_tabs,
                 };
-                let verdict = self
-                    .oj
-                    .exam
-                    .as_ref()
-                    .map_or(NewWindowVerdict::Refuse, |e| e.policy.on_new_window(owns, &tab, url));
+                let verdict = self.oj.exam.as_ref().map_or(NewWindowVerdict::Refuse, |e| {
+                    e.policy.on_new_window(owns, &tab, url)
+                });
                 if let NewWindowVerdict::OpenTab { box_tab } = verdict
                     && *user_initiated
                 {
@@ -550,14 +608,20 @@ impl App {
         }
         let downloads = self.p.system.downloads_folder();
         let folder = downloads.join(download::FOLDER_NAME);
-        let profile = downloads.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let profile = downloads
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let system = self.p.system.clone();
         let reparse = move |path: &str| system.is_junction(std::path::Path::new(path));
         if !download::folder_safe(&folder.to_string_lossy(), &profile, &reparse) {
             return refuse(self, DownloadVerdict::UnsafeFolder);
         }
         let unique = download::unique_name(&file, &|candidate| folder.join(candidate).exists());
-        Answer::Download(DownloadDecision::Save { folder, name: unique })
+        Answer::Download(DownloadDecision::Save {
+            folder,
+            name: unique,
+        })
     }
 
     /// The contest of a navigation to `/contest/<id>/fairplay-launch` on the institution's own host.

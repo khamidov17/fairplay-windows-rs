@@ -1,6 +1,6 @@
 use crate::cng::CngDeviceKey;
 use crate::protected_file::{self, FileGate};
-use crate::runtime::ApplicationLease;
+use crate::runtime::{ApplicationLease, LeaseIdentity};
 use fp_core::crypto::device::DeviceKey;
 use fp_core::device_identity::{self, IdentityError, IdentityRecord, LegacyStore, Origin};
 use rand_core::{OsRng, RngCore};
@@ -49,14 +49,21 @@ impl std::fmt::Debug for DeviceAssertion {
     }
 }
 
-pub struct WindowsDeviceIdentity<'a> {
+pub struct WindowsDeviceIdentity {
     folder: PathBuf,
     gate: PathBuf,
-    _lease: &'a ApplicationLease,
+    _lease: LeaseIdentity,
 }
 
-impl<'a> WindowsDeviceIdentity<'a> {
-    pub fn open(folder: PathBuf, lease: &'a ApplicationLease) -> Result<Self, IdentityError> {
+impl WindowsDeviceIdentity {
+    pub fn open(folder: PathBuf, lease: &ApplicationLease) -> Result<Self, IdentityError> {
+        Self::open_with_identity(folder, lease.identity())
+    }
+
+    pub fn open_with_identity(
+        folder: PathBuf,
+        lease: LeaseIdentity,
+    ) -> Result<Self, IdentityError> {
         let folder = std::fs::canonicalize(folder).map_err(|_| IdentityError::Unavailable)?;
         if folder != lease.directory() {
             return Err(IdentityError::Mismatch);

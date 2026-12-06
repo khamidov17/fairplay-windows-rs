@@ -59,11 +59,32 @@ pub struct Journal {
 
 impl Journal {
     pub fn read(layout: &Layout) -> Option<Journal> {
-        let bytes = read_limited(&layout.journal(), 16 * 1024).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        Self::load(layout).ok().flatten()
+    }
+
+    pub fn load(layout: &Layout) -> Result<Option<Journal>> {
+        let bytes = match read_limited(&layout.journal(), 16 * 1024) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let journal: Self =
+            serde_json::from_slice(&bytes).map_err(|_| UpdateError::Journal("invalid journal"))?;
+        journal.validate()?;
+        Ok(Some(journal))
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !crate::paths::valid_version_component(&self.from)
+            || !crate::paths::valid_version_component(&self.to)
+        {
+            return Err(UpdateError::Journal("invalid version directory"));
+        }
+        Ok(())
     }
 
     pub fn write(&self, layout: &Layout) -> Result<()> {
+        self.validate()?;
         let bytes = serde_json::to_vec(self).map_err(|_| UpdateError::Journal("cannot encode"))?;
         write_atomic(&layout.journal(), &bytes)?;
         Ok(())
@@ -95,8 +116,14 @@ pub struct MarkerActivity {
 
 impl ExamActivity for MarkerActivity {
     fn context(&self) -> UpdateContext {
-        let locked = self.data_dir.join(crate::paths::LOCK_MARKER).exists()
-            || self.data_dir.join(crate::paths::PRELOCK_MARKER).exists();
+        let locked = [crate::paths::LOCK_MARKER, crate::paths::PRELOCK_MARKER]
+            .into_iter()
+            .any(
+                |name| match fs::symlink_metadata(self.data_dir.join(name)) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    _ => true,
+                },
+            );
         UpdateContext {
             installed: true,
             locked,
@@ -153,6 +180,9 @@ pub fn staged_app_dir(layout: &Layout, version: &str) -> PathBuf {
 }
 
 pub fn load_manifest(layout: &Layout, version: &str) -> Result<Manifest> {
+    if !crate::paths::valid_version_component(version) {
+        return Err(UpdateError::BadPackage("invalid version directory"));
+    }
     let bytes = read_limited(
         &layout.staged(version).join("manifest.json"),
         4 * 1024 * 1024,
@@ -177,6 +207,18 @@ pub fn begin_apply(
     own_pid: u32,
     now: u64,
 ) -> Result<()> {
+    if !crate::paths::valid_version_component(staged_version)
+        || !crate::paths::valid_version_component(current_version)
+    {
+        return Err(UpdateError::Journal("invalid version directory"));
+    }
+    if let Some(journal) = Journal::load(layout)? {
+        match journal.state {
+            State::Confirmed | State::RolledBack => {}
+            State::Staged if now.saturating_sub(journal.updated) >= BUSY_SECONDS => {}
+            _ => return Err(UpdateError::Journal("another update requires recovery")),
+        }
+    }
     activity
         .context()
         .may_install()
@@ -203,6 +245,15 @@ pub fn begin_apply(
 
 /// Shell side, after [`startup_check`] said `RollbackNow`: start the helper in rollback mode, then exit.
 pub fn begin_rollback(layout: &Layout, launcher: &dyn Launcher, own_pid: u32) -> Result<()> {
+    if !Journal::load(layout)?.is_some_and(|journal| journal.state == State::Swapped) {
+        return Err(UpdateError::Journal("no swapped update to roll back"));
+    }
+    MarkerActivity {
+        data_dir: layout.data_dir(),
+    }
+    .context()
+    .may_install()
+    .map_err(UpdateError::Refused)?;
     let helper_dir = layout.helper_dir();
     remove_dir_all_if_exists(&helper_dir)?;
     // The helper must not run from `current\` (it is about to be renamed away): use the preserved copy of the app.
@@ -232,8 +283,10 @@ pub enum StartupAction {
 
 /// Called by the app at the very start (before any window, before the lock code).
 pub fn startup_check(layout: &Layout, running_version: &str, now: u64) -> StartupAction {
-    let Some(mut journal) = Journal::read(layout) else {
-        return StartupAction::Proceed;
+    let mut journal = match Journal::load(layout) {
+        Ok(Some(journal)) => journal,
+        Ok(None) => return StartupAction::Proceed,
+        Err(_) => return StartupAction::UpdaterBusy,
     };
     let fresh = now.saturating_sub(journal.updated) < BUSY_SECONDS;
     match journal.state {
@@ -242,21 +295,35 @@ pub fn startup_check(layout: &Layout, running_version: &str, now: u64) -> Startu
         State::Staged => StartupAction::Proceed,
         State::Swapping => {
             // The helper died in the middle of the swap long ago: put the folders back in a consistent state.
-            let _ = recover_interrupted(layout, now);
-            StartupAction::Proceed
+            if (MarkerActivity {
+                data_dir: layout.data_dir(),
+            })
+            .context()
+            .may_install()
+            .is_err()
+                || recover_interrupted(layout, now).is_err()
+            {
+                StartupAction::UpdaterBusy
+            } else {
+                StartupAction::Proceed
+            }
         }
         State::Swapped => {
             if running_version != journal.to {
                 return StartupAction::Proceed;
             }
-            journal.starts += 1;
+            journal.starts = journal.starts.saturating_add(1);
             journal.updated = now;
             if journal.starts > MAX_UNCONFIRMED_STARTS {
-                let _ = journal.write(layout);
+                if journal.write(layout).is_err() {
+                    return StartupAction::UpdaterBusy;
+                }
                 return StartupAction::RollbackNow;
             }
             let attempt = journal.starts;
-            let _ = journal.write(layout);
+            if journal.write(layout).is_err() {
+                return StartupAction::UpdaterBusy;
+            }
             StartupAction::ProceedFirstStart {
                 version: journal.to,
                 attempt,
@@ -296,7 +363,7 @@ pub fn first_start_failures(layout: &Layout, webview2_present: bool) -> Vec<&'st
 /// The new version reports itself healthy. The helper (waiting for `health.ok`) then finishes; if the helper is gone,
 /// this removes `previous` itself.
 pub fn confirm_healthy(layout: &Layout, version: &str, now: u64) -> Result<()> {
-    let Some(mut journal) = Journal::read(layout) else {
+    let Some(mut journal) = Journal::load(layout)? else {
         return Ok(());
     };
     if journal.state != State::Swapped || journal.to != version {
@@ -313,7 +380,7 @@ pub fn confirm_healthy(layout: &Layout, version: &str, now: u64) -> Result<()> {
 
 /// Restore folders after a helper that died between its two renames. Idempotent.
 pub fn recover_interrupted(layout: &Layout, now: u64) -> Result<()> {
-    let Some(journal) = Journal::read(layout) else {
+    let Some(journal) = Journal::load(layout)? else {
         return Ok(());
     };
     if journal.state != State::Swapping {
@@ -383,6 +450,9 @@ fn restore_after_failed_swap(layout: &Layout, sleeper: &dyn Sleeper) {
 
 /// `current` -> `previous`, staged `app` -> `current`. On failure of the second rename the first is undone.
 pub fn swap(layout: &Layout, to: &str, sleeper: &dyn Sleeper) -> Result<()> {
+    if !crate::paths::valid_version_component(to) {
+        return Err(UpdateError::Journal("invalid version directory"));
+    }
     let (current, previous) = (layout.current(), layout.previous());
     let staged_app = staged_app_dir(layout, to);
     remove_dir_all_if_exists(&previous)?;
@@ -424,6 +494,9 @@ fn roll_back(
     child: Option<&mut Box<dyn AppProcess>>,
     now: u64,
 ) -> Result<Outcome> {
+    if services.activity.context().may_install().is_err() {
+        return Ok(Outcome::RefusedLocked);
+    }
     if let Some(child) = child {
         child.kill();
     }
@@ -458,19 +531,22 @@ pub fn run_apply(
     wait_pid: u32,
     now: &dyn Fn() -> u64,
 ) -> Result<Outcome> {
-    let _ = recover_interrupted(layout, now());
-    let Some(mut journal) = Journal::read(layout) else {
-        return Ok(Outcome::Nothing);
-    };
-    if journal.state != State::Staged {
-        return Ok(Outcome::Nothing);
-    }
+    Journal::load(layout)?;
     if wait_pid != 0 && !services.waiter.wait_exit(wait_pid, PARENT_EXIT_TIMEOUT) {
         return Ok(Outcome::ParentStillRunning);
     }
     if services.activity.context().may_install().is_err() {
-        abandon(layout, services);
+        if Journal::read(layout).is_some_and(|journal| journal.state == State::Staged) {
+            abandon(layout, services);
+        }
         return Ok(Outcome::RefusedLocked);
+    }
+    recover_interrupted(layout, now())?;
+    let Some(mut journal) = Journal::load(layout)? else {
+        return Ok(Outcome::Nothing);
+    };
+    if journal.state != State::Staged {
+        return Ok(Outcome::Nothing);
     }
     let verified = load_manifest(layout, &journal.to)
         .and_then(|m| verify_tree(&staged_app_dir(layout, &journal.to), &m));
@@ -560,7 +636,7 @@ pub fn run_rollback(
     wait_pid: u32,
     now: &dyn Fn() -> u64,
 ) -> Result<Outcome> {
-    let Some(journal) = Journal::read(layout) else {
+    let Some(journal) = Journal::load(layout)? else {
         return Ok(Outcome::Nothing);
     };
     if journal.state != State::Swapped {
@@ -755,6 +831,150 @@ mod tests {
 
     fn read(p: PathBuf) -> String {
         fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn corrupt_and_traversing_journals_block_startup_and_helpers_without_mutation() {
+        let fx = fixture();
+        let l = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+        let external = fx.layout.root().join("outside");
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("keep"), b"untouched").unwrap();
+        for bytes in [
+            b"{broken".to_vec(),
+            serde_json::to_vec(&Journal {
+                state: State::Staged,
+                from: "1.0.0".into(),
+                to: "../outside".into(),
+                starts: 0,
+                updated: 0,
+                reason: None,
+            })
+            .unwrap(),
+        ] {
+            fs::write(fx.layout.journal(), &bytes).unwrap();
+            assert_eq!(
+                startup_check(&fx.layout, "1.0.0", 1000),
+                StartupAction::UpdaterBusy
+            );
+            assert!(run_apply(&fx.layout, &services(&l, &Gone, &Free), 1, &|| 1000).is_err());
+            assert!(run_rollback(&fx.layout, &services(&l, &Gone, &Free), 1, &|| 1000).is_err());
+            assert!(confirm_healthy(&fx.layout, "1.1.0", 1000).is_err());
+            assert!(begin_rollback(&fx.layout, &l, 1).is_err());
+            assert!(begin_apply(&fx.layout, "1.1.0", "1.0.0", &Free, &l, 1, 1000).is_err());
+            assert_eq!(fs::read(fx.layout.journal()).unwrap(), bytes);
+            assert_eq!(read(external.join("keep")), "untouched");
+            assert_eq!(read(fx.layout.main_exe()), "old shell");
+            assert!(l.started.borrow().is_empty());
+            assert!(l.helpers.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn rollback_refuses_a_new_exam_and_retains_the_swap_evidence() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        swap(&fx.layout, "1.1.0", &NoSleep).unwrap();
+        Journal::at(State::Swapped, "1.0.0", "1.1.0", 200)
+            .write(&fx.layout)
+            .unwrap();
+        let l = FakeLauncher::new(&fx.layout, Behavior::Silent);
+        let locked = Busy(UpdateContext {
+            installed: true,
+            locked: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            run_rollback(&fx.layout, &services(&l, &Gone, &locked), 1, &|| 300).unwrap(),
+            Outcome::RefusedLocked
+        );
+        assert_eq!(read(fx.layout.main_exe()), "new shell 1.1.0");
+        assert_eq!(read(fx.layout.previous().join(MAIN_EXE)), "old shell");
+        assert_eq!(Journal::read(&fx.layout).unwrap().state, State::Swapped);
+        assert!(l.started.borrow().is_empty());
+        assert!(!l.killed.get());
+    }
+
+    #[test]
+    fn interrupted_recovery_waits_for_the_parent_and_refuses_lock_markers() {
+        let fx = fixture();
+        Journal::at(State::Swapping, "1.0.0", "1.1.0", 0)
+            .write(&fx.layout)
+            .unwrap();
+        fs::rename(fx.layout.current(), fx.layout.previous()).unwrap();
+        let l = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+        assert_eq!(
+            run_apply(&fx.layout, &services(&l, &Stuck, &Free), 1, &|| 500).unwrap(),
+            Outcome::ParentStillRunning
+        );
+        assert!(!fx.layout.current().exists());
+        fs::create_dir_all(fx.layout.data_dir()).unwrap();
+        fs::write(
+            fx.layout.data_dir().join(crate::paths::LOCK_MARKER),
+            b"locked",
+        )
+        .unwrap();
+        let activity = MarkerActivity {
+            data_dir: fx.layout.data_dir(),
+        };
+        assert_eq!(
+            run_apply(&fx.layout, &services(&l, &Gone, &activity), 1, &|| 500).unwrap(),
+            Outcome::RefusedLocked
+        );
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 500),
+            StartupAction::UpdaterBusy
+        );
+        assert!(!fx.layout.current().exists());
+        assert_eq!(read(fx.layout.previous().join(MAIN_EXE)), "old shell");
+        assert_eq!(Journal::read(&fx.layout).unwrap().state, State::Swapping);
+    }
+
+    #[test]
+    fn exhausted_first_start_counter_cannot_wrap_to_a_healthy_attempt() {
+        let fx = fixture();
+        let mut journal = Journal::at(State::Swapped, "1.0.0", "1.1.0", 0);
+        journal.starts = u32::MAX;
+        journal.write(&fx.layout).unwrap();
+        assert_eq!(
+            startup_check(&fx.layout, "1.1.0", 100),
+            StartupAction::RollbackNow
+        );
+        assert_eq!(Journal::read(&fx.layout).unwrap().starts, u32::MAX);
+    }
+
+    #[test]
+    fn invalid_version_cannot_move_current_or_remove_previous() {
+        let fx = fixture();
+        fs::create_dir_all(fx.layout.previous()).unwrap();
+        fs::write(fx.layout.previous().join("keep"), b"previous").unwrap();
+        assert!(swap(&fx.layout, "1.1.0-../../outside", &NoSleep).is_err());
+        assert!(load_manifest(&fx.layout, "../outside").is_err());
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert_eq!(read(fx.layout.previous().join("keep")), "previous");
+    }
+
+    #[test]
+    fn active_update_evidence_cannot_be_replaced_by_another_apply_or_rollback_start() {
+        let fx = fixture();
+        let l = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+        fs::create_dir_all(fx.layout.helper_dir()).unwrap();
+        fs::write(fx.layout.helper_dir().join("keep"), b"held helper").unwrap();
+        for state in [State::Staged, State::Swapping, State::Swapped] {
+            Journal::at(state, "1.0.0", "1.1.0", 1000)
+                .write(&fx.layout)
+                .unwrap();
+            assert!(begin_apply(&fx.layout, "1.1.0", "1.0.0", &Free, &l, 1, 1001).is_err());
+            if state != State::Swapped {
+                assert!(begin_rollback(&fx.layout, &l, 1).is_err());
+            }
+            assert_eq!(read(fx.layout.helper_dir().join("keep")), "held helper");
+            assert_eq!(Journal::read(&fx.layout).unwrap().state, state);
+        }
+        fs::remove_file(fx.layout.journal()).unwrap();
+        assert!(begin_rollback(&fx.layout, &l, 1).is_err());
+        assert_eq!(read(fx.layout.helper_dir().join("keep")), "held helper");
+        assert!(l.helpers.borrow().is_empty());
     }
 
     #[test]

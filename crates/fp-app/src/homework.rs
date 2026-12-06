@@ -143,9 +143,7 @@ impl App {
                     HomeworkLogin::result_error(state, PAGE_FAILED_MESSAGE)
                 });
             }
-            Event::NavigationCompleted {
-                view, ok, url, ..
-            } if self.homework.mine(*view) => {
+            Event::NavigationCompleted { view, ok, url, .. } if self.homework.mine(*view) => {
                 if self.homework.done || !*ok {
                     return;
                 }
@@ -154,7 +152,13 @@ impl App {
                     .login
                     .as_mut()
                     .is_some_and(|login| login.should_resume(Some(url)));
-                if resume && let Some(start) = self.homework.login.as_ref().map(|l| l.start_url().to_string()) {
+                if resume
+                    && let Some(start) = self
+                        .homework
+                        .login
+                        .as_ref()
+                        .map(|l| l.start_url().to_string())
+                {
                     self.log("homework", "resume start page");
                     self.homework_navigate(start);
                 }
@@ -186,7 +190,9 @@ impl App {
                     HomeworkNavKind::Finish => {
                         let ticket = nav.ticket.unwrap_or_default();
                         self.log("homework", "finish");
-                        self.homework_finish(move |state| HomeworkLogin::result_ticket(state, &ticket));
+                        self.homework_finish(move |state| {
+                            HomeworkLogin::result_ticket(state, &ticket)
+                        });
                         Answer::deny(query)
                     }
                     HomeworkNavKind::IgnoreFinish => {
@@ -203,11 +209,9 @@ impl App {
                 if url.eq_ignore_ascii_case("about:blank") {
                     return Answer::Allow(true);
                 }
-                let allowed = self
-                    .homework
-                    .login
-                    .as_mut()
-                    .is_some_and(|l| l.on_navigation_starting(Some(url), false).kind == HomeworkNavKind::Allow);
+                let allowed = self.homework.login.as_mut().is_some_and(|l| {
+                    l.on_navigation_starting(Some(url), false).kind == HomeworkNavKind::Allow
+                });
                 if !allowed {
                     self.homework_blocked(url);
                 }
@@ -223,11 +227,9 @@ impl App {
                 ),
             },
             Query::NewWindow { url, .. } => {
-                let allowed = self
-                    .homework
-                    .login
-                    .as_mut()
-                    .is_some_and(|l| l.on_navigation_starting(Some(url), false).kind == HomeworkNavKind::Allow);
+                let allowed = self.homework.login.as_mut().is_some_and(|l| {
+                    l.on_navigation_starting(Some(url), false).kind == HomeworkNavKind::Allow
+                });
                 if allowed {
                     self.homework_navigate(url.clone());
                 } else {
@@ -327,12 +329,14 @@ impl App {
         } else {
             None
         };
-        let decision =
-            HomeworkPanel::decide_open(refuse, already_open, policy.is_some(), true);
+        let decision = HomeworkPanel::decide_open(refuse, already_open, policy.is_some(), true);
         match (decision, policy) {
             (HomeworkOpenDecision::Open, Some(policy)) => {
                 let start = policy.start_url().to_string();
-                self.log("homework", format!("open {}", HomeworkLogin::host_of(Some(&start))));
+                self.log(
+                    "homework",
+                    format!("open {}", HomeworkLogin::host_of(Some(&start))),
+                );
                 let view = self.open_view(ViewKind::Homework, ProfileKind::Private);
                 self.homework.view = Some(view);
                 self.homework.login = Some(policy);

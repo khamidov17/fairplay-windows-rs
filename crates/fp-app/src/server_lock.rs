@@ -87,7 +87,10 @@ impl App {
         let commands = match self.begin_lock(LockOwner::PreLock, LockOptions::default()) {
             Ok(()) => self.srv.session.pre_lock_result(true),
             Err(refusal) => {
-                self.log("lock", format!("the pre-exam lock was refused: {refusal:?}"));
+                self.log(
+                    "lock",
+                    format!("the pre-exam lock was refused: {refusal:?}"),
+                );
                 self.srv.pre_lock_exam = None;
                 self.srv.session.pre_lock_result(false)
             }
@@ -184,7 +187,10 @@ impl App {
                     self.server_unlock_exam(lock_reason(permit.reason()), false);
                     return;
                 }
-                self.log("lock", "hand-in confirmed for another lock: nothing released");
+                self.log(
+                    "lock",
+                    "hand-in confirmed for another lock: nothing released",
+                );
             }
             Ok(HandInResult::Unreachable) => reason = "offline",
             Ok(HandInResult::NotYet) | Err(_) => {}
@@ -238,7 +244,10 @@ impl App {
     /// invigilator exit (the page is told it was exited and leaves the exam screen).
     pub(crate) fn server_unlock_exam(&mut self, reason: &'static str, invigilator: bool) {
         if self.lock_owner() != Some(LockOwner::Managed) {
-            self.log("lock", "unlock refused: the managed exam does not hold the lock");
+            self.log(
+                "lock",
+                "unlock refused: the managed exam does not hold the lock",
+            );
             return;
         }
         let attempt = self
@@ -315,12 +324,7 @@ impl App {
     // ---- markers ----
 
     fn server_marker(&self, with_exam: bool) -> Marker {
-        let exam = self
-            .srv
-            .session
-            .binding
-            .current()
-            .filter(|_| with_exam);
+        let exam = self.srv.session.binding.current().filter(|_| with_exam);
         Marker {
             server_url: self.cfg.server_url().to_string(),
             attempt_id: exam.map(|e| e.attempt_id.clone()).unwrap_or_default(),

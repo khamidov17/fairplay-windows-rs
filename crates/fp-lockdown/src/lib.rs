@@ -12,6 +12,7 @@ pub mod exam_desktop;
 pub mod foreground;
 pub mod hider;
 pub mod input_language;
+mod journal;
 pub mod lockdown;
 pub mod machine_policy;
 pub mod ports;

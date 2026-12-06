@@ -100,3 +100,15 @@ fn the_production_exe_opens_the_start_page_and_a_local_site_and_closes_cleanly()
         );
     }
 }
+
+#[test]
+fn an_unconfigured_normal_executable_refuses_before_opening_any_browser_or_device_state() {
+    if cfg!(feature = "development") || fp_app::config::EMBEDDED_RELEASE_JSON.is_some() {
+        return;
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_fairplay"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("valid trusted configuration"));
+}

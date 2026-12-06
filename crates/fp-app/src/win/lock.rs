@@ -5,7 +5,7 @@
 //! only way off is [`LockHost::unlock`], which needs a [`ReleaseAuthority`] only the app can build. If the
 //! process dies, the watchdog and the next launch's `recover_on_start` restore the PC.
 
-use super::glue::{WinChecks, WinProbe, WinProcessHost, WinProcessRules};
+use super::glue::{WinProbe, WinProcessHost, WinProcessRules};
 use crate::api::{Event, ToolbarAction};
 use crate::config::AppConfig;
 use crate::host::Poster;
@@ -23,6 +23,7 @@ use fp_windows::watchdog::JOURNAL_FILE;
 use std::io::Write;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,6 +35,8 @@ const DEV_KEEP_VARIABLE: &str = "FAIRPLAY_DEV_KEEP";
 
 pub struct WinLock {
     inner: ManuallyDrop<Lockdown>,
+    generation: Arc<AtomicU64>,
+    transition: Mutex<()>,
 }
 
 struct FileLog {
@@ -86,15 +89,15 @@ impl WinLock {
                 procs: Arc::new(WinProcessHost),
                 rules: Arc::new(WinProcessRules),
                 probe: Arc::new(WinProbe::new()),
-                checks: Arc::new(WinChecks),
             },
             WindowsSetup {
                 state_dir: state_dir.clone(),
                 policy_journal: state_dir.join(JOURNAL_FILE),
-                lease,
+                lease: lease.identity(),
                 log: log.clone(),
             },
-        );
+        )
+        .map_err(|error| format!("{error:?}"))?;
         let extra_keep = if config.is_dev() {
             std::env::var(DEV_KEEP_VARIABLE)
                 .map(|list| {
@@ -114,11 +117,14 @@ impl WinLock {
             require_separate_desktop: config.require_separate_desktop(),
             extra_keep,
         };
+        let generation = Arc::new(AtomicU64::new(0));
         let callbacks = Callbacks {
             on_event: {
                 let poster = poster.clone();
+                let generation = generation.clone();
                 Arc::new(move |kind: &str, detail: &str| {
-                    poster.send(Event::GuardEvent {
+                    poster.send(Event::NativeGuardEvent {
+                        generation: generation.load(Ordering::SeqCst),
                         kind: kind.to_owned(),
                         detail: detail.to_owned(),
                     })
@@ -136,6 +142,8 @@ impl WinLock {
         };
         Ok(Self {
             inner: ManuallyDrop::new(Lockdown::new(ports, cfg, callbacks)),
+            generation,
+            transition: Mutex::new(()),
         })
     }
 }
@@ -152,10 +160,46 @@ impl LockHost for WinLock {
     }
 
     fn lock(&self, options: LockOptions) -> Result<(), LockError> {
-        self.inner.lock(options)
+        if self.inner.is_locked() {
+            return Ok(());
+        }
+        let generation = self
+            .generation
+            .load(Ordering::SeqCst)
+            .checked_add(1)
+            .ok_or(LockError::InvalidGeneration)?;
+        self.lock_with_generation(options, generation)
+    }
+
+    fn lock_with_generation(&self, options: LockOptions, generation: u64) -> Result<(), LockError> {
+        let _transition = self
+            .transition
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let prior = self.generation.load(Ordering::SeqCst);
+        if self.inner.is_locked() {
+            return if generation == prior && generation != 0 {
+                Ok(())
+            } else {
+                Err(LockError::InvalidGeneration)
+            };
+        }
+        if generation <= prior {
+            return Err(LockError::InvalidGeneration);
+        }
+        self.generation.store(generation, Ordering::SeqCst);
+        let result = self.inner.lock_with_generation(options, generation);
+        if result.is_err() {
+            self.generation.store(prior, Ordering::SeqCst);
+        }
+        result
     }
 
     fn unlock(&self, authority: ReleaseAuthority) {
+        let _transition = self
+            .transition
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let _reason = authority.reason();
         self.inner.unlock();
     }

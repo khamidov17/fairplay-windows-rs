@@ -1,4 +1,6 @@
+pub mod application;
 pub mod brain;
+pub mod browser_events;
 pub mod dialog;
 pub mod link_pipe;
 pub mod loading;
@@ -13,16 +15,7 @@ mod lifecycle;
 #[cfg(windows)]
 pub mod native_dialog;
 
-#[cfg(any(windows, test))]
-mod measurement;
-
 pub mod navigation;
-
-#[cfg(windows)]
-mod host;
-
-#[cfg(windows)]
-mod device_preview;
 
 #[cfg(windows)]
 mod profile;
@@ -39,3 +32,14 @@ mod pipe;
 pub mod prod;
 #[cfg(windows)]
 mod shell;
+
+#[cfg(windows)]
+mod app_dialog;
+#[cfg(windows)]
+mod surface;
+
+#[cfg(windows)]
+mod browser_windows;
+
+#[cfg(windows)]
+mod download_file;
