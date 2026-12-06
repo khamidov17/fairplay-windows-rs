@@ -108,6 +108,10 @@ jobs:
         with:
           name: fairplay-rust-windows-package
           path: out/packaging
+      - uses: actions/checkout@v4
+        with:
+          ref: team/pack-csharp-fixture
+          path: fixture
       - name: Reachability of the public C# installer from this runner
         continue-on-error: true
         shell: pwsh
@@ -117,7 +121,7 @@ jobs:
           curl.exe -sI -m 40 -w "http %{http_code} connect %{time_connect}s\n" https://dku.speakupai.uz/app/windows/FairPlay-Windows-Setup.exe
       - name: Migrate from the public C# install
         shell: pwsh
-        run: ./packaging/test-migration.ps1
+        run: ./packaging/test-migration.ps1 -FixtureSetup fixture/FairPlay-Windows-Setup.exe
       - name: Preserve migration evidence
         if: always()
         uses: actions/upload-artifact@v4

@@ -14,7 +14,8 @@
 param(
     [string]$RustPackage = "out/packaging",
     [string]$CSharpUrl = "https://dku.speakupai.uz/app/windows/FairPlay-Windows-Setup.exe",
-    [string]$RustVersion = ""
+    [string]$FixtureSetup = "",
+    [string]$FixtureSha256 = "edb38949a5b7e690032cbc157ba8641d389e9008e761fd66ee571f846fbf5163"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -101,15 +102,21 @@ try {
     # Fetch the public C# installer (the user-named URL).
     $csharp = Join-Path $work "csharp/FairPlay-Windows-Setup.exe"
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $csharp) | Out-Null
+    # The public host resolves to a private address, so a CI runner cannot reach it: try it briefly, then use the
+    # byte-identical copy kept on the fixture branch (pinned by SHA-256).
     $fetched = $false
-    for ($try = 1; $try -le 4 -and -not $fetched; $try++) {
-        try { Invoke-WebRequest -Uri $CSharpUrl -OutFile $csharp -UseBasicParsing -TimeoutSec 600; $fetched = $true }
-        catch { Write-Host "download try $try failed: $($_.Exception.Message)"; Start-Sleep -Seconds (10 * $try) }
+    try { Invoke-WebRequest -Uri $CSharpUrl -OutFile $csharp -UseBasicParsing -TimeoutSec 20; $fetched = $true }
+    catch { Write-Host "download from $CSharpUrl failed: $($_.Exception.Message)" }
+    $source = $CSharpUrl
+    if (-not $fetched) {
+        if (-not $FixtureSetup -or -not (Test-Path -LiteralPath $FixtureSetup)) { throw "The C# installer could not be downloaded and no fixture copy was given." }
+        Copy-Item -LiteralPath $FixtureSetup -Destination $csharp
+        $source = "fixture copy $FixtureSetup"
+        if ((Hash $csharp) -ne $FixtureSha256.ToUpperInvariant()) { throw "The fixture copy does not match the pinned SHA-256." }
     }
-    if (-not $fetched) { throw "The C# installer could not be downloaded from $CSharpUrl on this runner after 4 tries (see the log)." }
     $csharpSize = (Get-Item -LiteralPath $csharp).Length
     $sig = Get-AuthenticodeSignature -LiteralPath $csharp
-    Check "C# installer downloaded" ($csharpSize -gt 1MB) "$csharpSize bytes, sha256 $(Hash $csharp), signature $($sig.Status)"
+    Check "C# installer downloaded" ($csharpSize -gt 1MB) "$csharpSize bytes from $source, sha256 $(Hash $csharp), signature $($sig.Status)"
 
     $rustSetup = Join-Path $repo "$RustPackage/FairPlay-Windows-Setup.exe"
     $rustNupkg = Get-ChildItem -LiteralPath (Join-Path $repo "$RustPackage/velopack") -Filter "FairPlay.Exam-*-full.nupkg" | Select-Object -First 1
