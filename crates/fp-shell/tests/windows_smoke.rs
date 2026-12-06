@@ -3,6 +3,8 @@
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+static PREVIEW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {
@@ -104,6 +106,34 @@ fn closing_during_async_environment_creation_is_safe() {
 }
 
 #[test]
+fn closing_during_async_controller_creation_is_safe() {
+    let output = run("--close-during-controller", false);
+    if require_success_or_missing_runtime(&output) {
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("Pending controller closed without navigation.")
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed.")
+        );
+    }
+}
+
+#[test]
+fn private_webview_parks_blanks_mutes_and_reuses_the_same_controller() {
+    let output = run("--parking-smoke", false);
+    if require_success_or_missing_runtime(&output) {
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("Private WebView2 parked and reused with a fresh ready message.")
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed.")
+        );
+    }
+}
+
+#[test]
 fn browser_environment_overrides_are_refused_before_window_creation() {
     let output = run("--window-smoke", true);
     assert_eq!(output.status.code(), Some(2));
@@ -116,4 +146,62 @@ fn command_line_urls_and_unknown_options_are_refused() {
     let output = run("http://127.0.0.1:9/exam", false);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("Usage:"));
+}
+
+#[test]
+fn development_device_preview_proves_native_guards_runs_ten_seconds_and_cleans_up() {
+    let _preview = PREVIEW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let started = Instant::now();
+    let output = run("--preview-smoke", false);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.matches("FAIRPLAY_PREVIEW_READY").count(), 1);
+    assert_eq!(stdout.matches("FAIRPLAY_PREVIEW_CLEANUP_OK").count(), 1);
+}
+
+#[test]
+fn invalid_preview_durations_are_refused_before_any_native_effect() {
+    for argument in [
+        "--device-preview=9",
+        "--device-preview=91",
+        "--device-preview=0",
+        "--device-preview=-1",
+        "--device-preview=010",
+        "--device-preview=10s",
+        "--device-preview=",
+    ] {
+        let output = run(argument, false);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).starts_with("Usage:"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("FAIRPLAY_PREVIEW_READY"));
+    }
+}
+
+#[test]
+fn leaving_during_native_preview_startup_confirms_cleanup_without_readiness() {
+    let _preview = PREVIEW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let output = run("--preview-early-leave", false);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("FAIRPLAY_PREVIEW_READY"));
+    assert_eq!(
+        stdout
+            .matches("FAIRPLAY_PREVIEW_CANCELED_BEFORE_READY")
+            .count(),
+        1
+    );
+    assert_eq!(stdout.matches("FAIRPLAY_PREVIEW_CLEANUP_OK").count(), 1);
 }

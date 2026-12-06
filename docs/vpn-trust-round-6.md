@@ -1,0 +1,23 @@
+# Cisco VPN trust component, round 6
+
+Read-only baseline: C# `FairPlay.Core/VpnPolicy.cs` and `FairPlay.Shell/VpnLauncher.cs`. This slice does not install or start a VPN, change network settings, open a connection, or exempt a window in the development shell.
+
+## Portable rules
+
+`fp-core::vpn` preserves the two exact Program Files (x86) GUI paths: Cisco Secure Client `Cisco\Cisco Secure Client\UI\csc_ui.exe` and Cisco AnyConnect `Cisco\Cisco AnyConnect Secure Mobility Client\vpnui.exe`. Path comparison is case-insensitive with normalized separators and refuses traversal; helper/downloader/uninstaller names do not qualify. The required signer is the exact ordinal string `Cisco Systems, Inc.`; spelling, punctuation, whitespace and case variants fail.
+
+The window budget admits one 300-second opening at a time with a 900-second total. A live opening cannot renew its deadline. Committed use includes the entire reservation so a relaunch cannot refund unused reserved time; the native-lock persistence layer must save that value when the future UI opens its exception. Inputs use monotonic milliseconds, with checked deadline arithmetic and a capped persisted amount. The retry policy uses 2/4/8/15/30-second delays, offers once per lock only after two genuine failures, and refuses a prompt when no client is installed, VPN is already connected or the server recently answered. A connectivity edge helper reports only transitions to available. These policies are not connected to an exam controller or timer yet.
+
+## Native proof
+
+`CiscoVerifier::system` obtains Program Files (x86) from the Windows known-folder API; it does not trust an environment override. The verifier reads the image path from a creation-bound held process handle, checks that process is alive before and after verification, and requires the same image path afterward. Only one of the exact approved paths can reach signature verification, and its canonical path must agree with the approved location.
+
+An opaque evidence object retains a read-only regular image handle (64 MiB maximum) without write/delete sharing plus all ancestor directory handles without delete sharing. Reparse points are refused. `WinVerifyTrust` receives that same file handle and path, disables UI, validates generic Authenticode and uses the exact baseline no-revocation policy (`WTD_REVOKE_NONE` and `WTD_REVOCATION_CHECK_NONE`). Signer identity is obtained from the successful WinTrust provider state, not by reopening the pathname. A separate current-time code-signing certificate chain check preserves the baseline's additional chain/time rule. Both checks prohibit URL retrieval; the chain also disables automatic root updates. Signature failure, expired certificates, unavailable or untrusted chains and unknown signer identity refuse the exception. As in the C# baseline, revocation status is not checked or asserted, and missing cached CRL/OCSP data alone is not a refusal. There is no runtime fallback from a stricter failed check.
+
+`VpnTrustVerifier` now returns owned opaque evidence rather than a boolean. `TrustedVpnForeground` stores that evidence with its creation-bound process handle, so dropping the verifier cannot release the held image/ancestor protection while the foreground capability remains. No positive trust verdict is cached by filename/mtime. This is on-disk signature and process-lifetime verification, not an attestation of all loaded code or a completed timed VPN-window integration.
+
+## Evidence and limits
+
+Seven portable tests cover approved paths, exact signer matching, helper classification, nonrenewable budget/relaunch reservations, cap/overflow handling, retry/prompt gates and network edges. Four Windows test functions cover cache-only/no-revocation policy flags, rejection of the current non-Cisco test process, unsigned/malformed image rejection with sharing/rename exclusion, and refusal of existing Windows system programs as Cisco. The system-file test accepts an unavailable trusted chain only as rejection; it never converts a failed signature or chain check into trust.
+
+No Cisco executable was found in the supplied read-only source trees. A valid Cisco positive path, certificate-chain acceptance and real foreground exemption have therefore **not** been executed or established. Windows tests require the next coordinator run. A missing trust root or intermediate can still refuse a genuine client offline; the implementation does not fetch certificates or revocation data. The development app still performs no VPN launch or exception and this component does not complete VPN or lockdown parity.

@@ -22,10 +22,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -50,6 +46,11 @@ def derive(secret, info):
 
 
 def tls_files(folder):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "FairPlay local test")])
     cert = (
@@ -117,7 +118,14 @@ class Driver:
 
 
 class Fixture:
-    def __init__(self, source, harness, folder, scheme):
+    def __init__(self, source, harness, folder, scheme, students=()):
+        if not isinstance(students, (tuple, list)) or len(students) > 16:
+            raise ValueError("invalid fixture student list")
+        seen = {"owner"}
+        for student in students:
+            if not isinstance(student, str) or not 3 <= len(student) <= 32 or not student.isascii() or not all(c.isalnum() or c in "_-" for c in student) or student.lower() in seen:
+                raise ValueError("invalid fixture student list")
+            seen.add(student.lower())
         self.harness, self.folder, self.scheme = harness, folder, scheme
         self.key, self.password = secrets.token_hex(32), secrets.token_hex(16)
         self.last_ts, self.results = 0, []
@@ -146,7 +154,7 @@ class Fixture:
             "REDIS_URL": "",
             "PROCTORA_SECRET": secrets.token_hex(32),
             "FAIRPLAY_APP_KEY": self.key,
-            "FAIRPLAY_INITIAL_USERS": f"owner:{self.password}:Local Owner:teacher",
+            "FAIRPLAY_INITIAL_USERS": ";".join([f"owner:{self.password}:Local Owner:teacher"] + [f"{student}:{self.password}:Local Student:student" for student in students]),
             "FAIRPLAY_DEV_ADMINS": "owner",
             "FAIRPLAY_DEV": "1",
             "FAIRPLAY_SEED_DEMO": "0",

@@ -178,3 +178,80 @@ fn chunk_extensions_and_trailers_reject_invalid_field_syntax_and_controls() {
     assert_eq!(response.body.as_slice(), b"a");
     assert!(response.date.is_none());
 }
+
+#[test]
+fn retry_after_delta_and_date_match_server_client_clamping_without_wall_clock_reads() {
+    let now = httpdate::parse_http_date("Sun, 06 Dec 2026 00:00:00 GMT").unwrap();
+    for (value, expected) in [
+        ("90", Some(90)),
+        ("0", Some(0)),
+        ("777600", Some(86_400)),
+        ("Sun, 06 Dec 2026 00:00:30 GMT", Some(30)),
+        ("Sat, 05 Dec 2026 23:59:59 GMT", Some(0)),
+        ("Mon, 07 Dec 2026 00:00:01 GMT", Some(86_400)),
+        ("-1", None),
+        ("+1", None),
+        ("NaN", None),
+        ("1.5", None),
+        ("18446744073709551616", None),
+        ("", None),
+    ] {
+        let raw = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {value}\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert_eq!(
+            parse(raw.as_bytes()).unwrap().retry_after_seconds(now),
+            expected,
+            "{value}"
+        );
+    }
+    assert_eq!(
+        parse(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .unwrap()
+            .retry_after_seconds(now),
+        None
+    );
+    let response = parse(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: Sun, 06 Dec 2026 00:00:30 GMT\r\nContent-Length: 0\r\n\r\n").unwrap();
+    assert_eq!(
+        response.retry_after_seconds(now + std::time::Duration::from_millis(500)),
+        Some(29)
+    );
+}
+
+#[test]
+fn non_http_unicode_whitespace_cannot_disguise_framing_or_backoff_values() {
+    for field in [
+        "Content-Length: \u{a0}0",
+        "Transfer-Encoding: \u{a0}chunked",
+        "Date: \u{a0}Sun, 06 Dec 2026 00:00:00 GMT",
+    ] {
+        assert!(
+            parse(format!("HTTP/1.1 200 OK\r\n{field}\r\n\r\n").as_bytes()).is_err(),
+            "{field}"
+        );
+    }
+    let raw =
+        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: \u{a0}10\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(
+        parse(raw.as_bytes())
+            .unwrap()
+            .retry_after_seconds(std::time::SystemTime::UNIX_EPOCH),
+        None
+    );
+}
+
+#[test]
+fn connect_interim_responses_are_bounded_and_never_consume_tunnel_bytes() {
+    let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Connection Established\r\nContent-Length: 999\r\n\r\nTLS bytes";
+    let mut reader = Cursor::new(raw);
+    assert_eq!(read_connect_response(&mut reader).unwrap(), 201);
+    assert_eq!(&raw[reader.position() as usize..], b"TLS bytes");
+    assert!(
+        read_connect_response(&mut Cursor::new(
+            b"HTTP/1.1 101 Switching Protocols\r\n\r\n"
+        ))
+        .is_err()
+    );
+    let raw = "HTTP/1.1 100 Continue\r\n\r\n".repeat(1500);
+    assert!(read_connect_response(&mut Cursor::new(raw)).is_err());
+}

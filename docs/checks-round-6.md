@@ -1,0 +1,18 @@
+# Round 6 check evaluation and native observations
+
+The portable `checks` module ports the current C# `CheckEvaluator.cs` and `BlockingScreen.cs` contract. Signed summary order remains exactly `vm,disp,mir,console,tap,inp,proc,desk,sep,elev,blk`. Pending apps count in `proc` without raising the overlay; IME observations remain report-only; optional separate-desktop fallback is visible in reports and beats but only blocks when required. Problem ordering, event names, first-six process display, two-second overlay grace, ten-second relaunch grace and native ten-second settling text follow the source. A blank settling overlay still must cover every browser surface; this component does not render it.
+
+`CheckMonitor` serializes requests within a lock generation, coalesces requested reruns, rejects stale cycle completions, deduplicates events per lock and resets on a strictly newer lock generation. Until facts arrive it exposes the source's `pending=1,blk=1`. A failed cycle also returns to pending instead of preserving an old all-clear. This is a deterministic reducer for a future serialized host, not a worker scheduler or evidence that native effects are installed. Callers must cancel/join old generation workers and recheck tokens when applying UI effects; the monitor never authorizes a lock or release.
+
+The Windows `system_checks` module performs actual read-only observations:
+
+- Display count and remote-session metric, plus bounded/retried `QueryDisplayConfig` clone detection by adapter/source identity.
+- Current process versus active console session; remote sessions are excluded.
+- Input-desktop name compared with a name captured on the intended UI thread. The borrowed current-thread desktop is never closed; the separately opened input desktop is RAII-owned. This preserves the baseline name comparison, not a claim of kernel desktop-object identity.
+- SMBIOS/BIOS/disk registry strings, virtual PCI identifiers and active NIC MAC prefixes from `GetIfTable2`. Host-only/VMnet adapters and known Hyper-V host prefix remain excluded. No CPUID hypervisor-bit heuristic is introduced.
+
+Registry reads, strings, table sizes and topology retries are bounded. Errors carry fixed categories/numeric status only; no username, network-interface description, full MAC, desktop name or raw registry content is formatted. Successful VM reports retain only the same fixed vendor/PCI/OUI marker as C#. Observed absence and API unavailability are distinct results. Unlike the baseline's optimistic OS-error fallbacks, this adapter never silently manufactures clean evidence; a future coordinator must explicitly apply the documented transient desktop policy, or complete the cycle as pending, rather than converting errors into successful checks.
+
+The probe methods neither modify policies, switch desktops, terminate processes, install hooks nor contact a network endpoint. No production shell invokes them yet. Native hook health, process compliance, machine-policy elevation, separate-desktop readiness and complete fact assembly remain separate integration requirements. Cisco path/signature verification and a bounded native development preview are separate round6 slices; full VPN interaction and production device-preview UI integration remain open.
+
+Nine portable tests cover exact source summaries, event/text rules, clone sources, all vendor/OUI lists and exceptions, process-grace boundaries, settling, stale completions, pending failure behavior and reporting generations. Windows adapter tests cover native calls and bounded decoders with no system-setting mutation. Exact executed test totals are recorded in the round validation report; macOS cross-compilation cannot establish live Windows hardware acceptance.

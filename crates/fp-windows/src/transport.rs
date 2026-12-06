@@ -4,7 +4,7 @@ use fp_core::config::{DevelopmentConfig, ReleaseConfig, ServerAddress};
 use fp_core::http::{ApiRequest, ApiResponse, Method, read_connect_response, read_response};
 use fp_core::transport_policy::{MAX_CERTIFICATE_BYTES, MAX_CHAIN_CERTIFICATES, REQUEST_TIMEOUT};
 use schannel::schannel_cred::{Direction, Protocol, SchannelCred};
-use schannel::tls_stream::{Builder, CertValidationResult};
+use schannel::tls_stream::{Builder, CertValidationResult, HandshakeError};
 use std::fmt;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
@@ -61,6 +61,7 @@ impl std::error::Error for TransportError {}
 pub struct TransportResponse {
     response: ApiResponse,
     observation: Option<(SystemTime, SystemTime, Instant)>,
+    authenticated: bool,
 }
 
 impl TransportResponse {
@@ -75,6 +76,12 @@ impl TransportResponse {
     pub fn observe_server_clock(&self, clock: &mut fp_core::clock::ServerClock) {
         if let Some((date, local, tick)) = self.observation {
             clock.observe(date, local, tick);
+        }
+    }
+
+    pub fn observe_server_reach(&self, reach: &mut fp_core::network::ServerReach) {
+        if self.authenticated {
+            reach.note(self.response.received_tick);
         }
     }
 }
@@ -190,6 +197,19 @@ impl Operation {
     fn classify(&self, fallback: TransportError) -> TransportError {
         self.check().err().unwrap_or(fallback)
     }
+
+    fn classify_io(&self, error: io::Error, fallback: TransportError) -> TransportError {
+        self.classify(
+            if matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                TransportError::Timeout
+            } else {
+                fallback
+            },
+        )
+    }
 }
 
 struct BusyGuard(Arc<AtomicBool>);
@@ -267,17 +287,17 @@ fn execute(
                     };
                     let tunnel =
                         format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
-                    stream
-                        .write_all(tunnel.as_bytes())
-                        .map_err(|_| task_operation.classify(TransportError::Proxy))?;
-                    stream
-                        .flush()
-                        .map_err(|_| task_operation.classify(TransportError::Proxy))?;
+                    stream.write_all(tunnel.as_bytes()).map_err(|error| {
+                        task_operation.classify_io(error, TransportError::Proxy)
+                    })?;
+                    stream.flush().map_err(|error| {
+                        task_operation.classify_io(error, TransportError::Proxy)
+                    })?;
                     let mut reader = BufReader::with_capacity(1, &mut stream);
                     match read_connect_response(&mut reader)
-                        .map_err(|_| task_operation.classify(TransportError::Proxy))?
+                        .map_err(|error| task_operation.classify_io(error, TransportError::Proxy))?
                     {
-                        200 => {}
+                        200..300 => {}
                         407 => return Err(TransportError::ProxyAuthenticationRequired),
                         _ => return Err(TransportError::Proxy),
                     }
@@ -301,19 +321,31 @@ fn execute(
                         .enabled_protocols(&[Protocol::Tls12, Protocol::Tls13])
                         .acquire(Direction::Outbound)
                         .map_err(|_| TransportError::Tls)?;
-                    let mut tls = builder
-                        .connect(credentials, stream)
-                        .map_err(|_| task_operation.classify(TransportError::Tls))?;
+                    let mut tls =
+                        builder
+                            .connect(credentials, stream)
+                            .map_err(|error| match error {
+                                HandshakeError::Failure(error) => {
+                                    task_operation.classify_io(error, TransportError::Tls)
+                                }
+                                HandshakeError::Interrupted(_) => {
+                                    task_operation.classify(TransportError::Timeout)
+                                }
+                            })?;
                     if !verified.load(Ordering::Acquire) {
                         return Err(TransportError::Tls);
                     }
                     task_operation.check()?;
-                    tls.write_all(&wire)
-                        .map_err(|_| task_operation.classify(TransportError::Network))?;
-                    tls.flush()
-                        .map_err(|_| task_operation.classify(TransportError::Network))?;
-                    let response = read_response(&mut BufReader::new(tls), head)
-                        .map_err(|_| task_operation.classify(TransportError::Response))?;
+                    tls.write_all(&wire).map_err(|error| {
+                        task_operation.classify_io(error, TransportError::Network)
+                    })?;
+                    tls.flush().map_err(|error| {
+                        task_operation.classify_io(error, TransportError::Network)
+                    })?;
+                    let response =
+                        read_response(&mut BufReader::new(tls), head).map_err(|error| {
+                            task_operation.classify_io(error, TransportError::Response)
+                        })?;
                     task_operation.check()?;
                     let observation = response
                         .date
@@ -321,22 +353,26 @@ fn execute(
                     Ok(TransportResponse {
                         response,
                         observation,
+                        authenticated: true,
                     })
                 } else {
                     task_operation.check()?;
-                    stream
-                        .write_all(&wire)
-                        .map_err(|_| task_operation.classify(TransportError::Network))?;
-                    stream
-                        .flush()
-                        .map_err(|_| task_operation.classify(TransportError::Network))?;
-                    let mut response = read_response(&mut BufReader::new(stream), head)
-                        .map_err(|_| task_operation.classify(TransportError::Response))?;
+                    stream.write_all(&wire).map_err(|error| {
+                        task_operation.classify_io(error, TransportError::Network)
+                    })?;
+                    stream.flush().map_err(|error| {
+                        task_operation.classify_io(error, TransportError::Network)
+                    })?;
+                    let mut response =
+                        read_response(&mut BufReader::new(stream), head).map_err(|error| {
+                            task_operation.classify_io(error, TransportError::Response)
+                        })?;
                     response.date = None;
                     task_operation.check()?;
                     Ok(TransportResponse {
                         response,
                         observation: None,
+                        authenticated: false,
                     })
                 }
             })();
@@ -428,27 +464,32 @@ fn connect(
     operation.check()?;
     let addresses = (host, port)
         .to_socket_addrs()
-        .map_err(|_| operation.classify(TransportError::Network))?;
+        .map_err(|error| operation.classify_io(error, TransportError::Network))?;
+    let mut last_error = TransportError::Network;
     for address in addresses.take(32) {
         let left = operation.check()?;
-        if let Ok(socket) = TcpStream::connect_timeout(&address, left) {
-            let shared = socket.try_clone().map_err(|_| TransportError::Network)?;
-            *operation
-                .socket
-                .lock()
-                .map_err(|_| TransportError::Worker)? = Some(shared);
-            operation.check()?;
-            return Ok(DeadlineStream { socket, operation });
+        match TcpStream::connect_timeout(&address, left) {
+            Ok(socket) => {
+                let shared = socket.try_clone().map_err(|_| TransportError::Network)?;
+                *operation
+                    .socket
+                    .lock()
+                    .map_err(|_| TransportError::Worker)? = Some(shared);
+                operation.check()?;
+                return Ok(DeadlineStream { socket, operation });
+            }
+            Err(error) => last_error = operation.classify_io(error, TransportError::Network),
         }
     }
-    Err(operation.classify(TransportError::Network))
+    Err(operation.classify(last_error))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use fp_core::config::CertificatePins;
-    use schannel::cert_store::PfxImportOptions;
+    use schannel::cert_context::CertContext;
+    use schannel::cert_store::{CertStore, PfxImportOptions};
     use std::net::TcpListener;
 
     const ROOT: &[u8] = include_bytes!("../tests/fixtures/transport/root.der");
@@ -473,20 +514,33 @@ mod tests {
         .clone()
     }
 
-    fn credentials(pfx: &[u8]) -> SchannelCred {
+    struct ServerIdentity {
+        credentials: SchannelCred,
+        _certificate: CertContext,
+        _store: CertStore,
+    }
+
+    fn credentials(pfx: &[u8]) -> ServerIdentity {
         let store = PfxImportOptions::new()
             .no_persist_key(true)
+            .password("fairplay-public-test")
             .import(pfx)
-            .unwrap();
+            .expect("public test PKCS12 import must succeed without key persistence");
+        assert_eq!(store.certs().count(), 2);
         let leaf = store
             .certs()
-            .find(|cert| cert.private_key().silent(true).acquire().is_ok())
-            .unwrap();
-        SchannelCred::builder()
+            .find(|cert| cert.to_der() != ROOT)
+            .expect("fixture must contain a leaf distinct from its public test root");
+        let credentials = SchannelCred::builder()
             .enabled_protocols(&[Protocol::Tls12])
-            .cert(leaf)
+            .cert(leaf.clone())
             .acquire(Direction::Inbound)
-            .unwrap()
+            .expect("Schannel must acquire the fixture's ephemeral server key");
+        ServerIdentity {
+            credentials,
+            _certificate: leaf,
+            _store: store,
+        }
     }
 
     fn request() -> ApiRequest {
@@ -495,6 +549,35 @@ mod tests {
         request.session.push_str("private-session-sentinel");
         request.body.extend_from_slice(b"{}");
         request
+    }
+
+    #[test]
+    fn socket_timeouts_keep_their_classification_before_deadline_rounding_and_cancellation_wins() {
+        let operation = Operation {
+            external: Cancellation::default(),
+            cancelled: AtomicBool::new(false),
+            deadline: Instant::now() + Duration::from_secs(10),
+            socket: Mutex::new(None),
+        };
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            assert_eq!(
+                operation.classify_io(kind.into(), TransportError::Response),
+                TransportError::Timeout
+            );
+        }
+        assert_eq!(
+            operation.classify_io(io::ErrorKind::InvalidData.into(), TransportError::Response),
+            TransportError::Response
+        );
+        assert_eq!(
+            operation.classify_io(io::ErrorKind::PermissionDenied.into(), TransportError::Tls),
+            TransportError::Tls
+        );
+        operation.external.cancel();
+        assert_eq!(
+            operation.classify_io(io::ErrorKind::TimedOut.into(), TransportError::Tls),
+            TransportError::Cancelled
+        );
     }
 
     fn read_request(stream: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -543,6 +626,7 @@ mod tests {
         loop {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(3)))
                         .unwrap();
@@ -567,10 +651,11 @@ mod tests {
         response: &'static [u8],
         proxy: bool,
     ) -> (Result<TransportResponse, TransportError>, Vec<u8>) {
-        let credentials = credentials(pfx);
+        let identity = credentials(pfx);
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
+            let server_identity = identity;
             let mut tcp = accept(listener);
             if proxy {
                 let tunnel = read_request(&mut tcp).unwrap();
@@ -581,7 +666,7 @@ mod tests {
                 tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .unwrap();
             }
-            match Builder::new().accept(credentials, tcp) {
+            match Builder::new().accept(server_identity.credentials.clone(), tcp) {
                 Ok(mut stream) => {
                     let received = capture_request(&mut stream);
                     if !received.is_empty() {
@@ -631,6 +716,9 @@ mod tests {
         );
         let mut clock = fp_core::clock::ServerClock::default();
         response.observe_server_clock(&mut clock);
+        let mut reach = fp_core::network::ServerReach::default();
+        response.observe_server_reach(&mut reach);
+        assert!(reach.recently(Instant::now()));
         assert!(
             clock
                 .estimate(SystemTime::now(), Instant::now())
@@ -657,7 +745,19 @@ mod tests {
             b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/leak\r\nContent-Length: 0\r\n\r\n",
             true,
         );
-        assert_eq!(result.unwrap().response().status, 302);
+        let response = result.unwrap();
+        assert_eq!(response.response().status, 302);
+        let mut reach = fp_core::network::ServerReach::default();
+        response.observe_server_reach(&mut reach);
+        assert!(reach.recently(Instant::now()));
+        let mut clock = fp_core::clock::ServerClock::default();
+        response.observe_server_clock(&mut clock);
+        assert!(
+            !clock
+                .estimate(SystemTime::now(), Instant::now())
+                .unwrap()
+                .from_server
+        );
         assert!(received.starts_with(b"POST /api/test?value=%2F HTTP/1.1"));
     }
 
@@ -734,6 +834,9 @@ mod tests {
         assert!(response.response().date.is_none());
         let mut clock = fp_core::clock::ServerClock::default();
         response.observe_server_clock(&mut clock);
+        let mut reach = fp_core::network::ServerReach::default();
+        response.observe_server_reach(&mut reach);
+        assert!(!reach.recently(Instant::now()));
         assert!(
             !clock
                 .estimate(SystemTime::now(), Instant::now())

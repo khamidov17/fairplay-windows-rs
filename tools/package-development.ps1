@@ -5,7 +5,9 @@ $metadataText = cargo metadata --locked --no-deps --format-version 1
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $metadata = $metadataText | ConvertFrom-Json
 $binary = Join-Path $metadata.target_directory "x86_64-pc-windows-msvc/release/fp-harness.exe"
+$managed = Join-Path $metadata.target_directory "x86_64-pc-windows-msvc/release/managed-driver.exe"
 $driver = Join-Path $metadata.target_directory "x86_64-pc-windows-msvc/release/connect-driver.exe"
+$watchdog = Join-Path $metadata.target_directory "x86_64-pc-windows-msvc/release/fairplay-watchdog-development.exe"
 $shell = Join-Path $metadata.target_directory "x86_64-pc-windows-msvc/release/fairplay-shell-development.exe"
 if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
     throw "Build the Windows release fp-harness before packaging."
@@ -16,7 +18,13 @@ if (-not (Test-Path -LiteralPath $driver -PathType Leaf)) {
 if (-not (Test-Path -LiteralPath $shell -PathType Leaf)) {
     throw "Build the Windows release fairplay-shell-development before packaging."
 }
-foreach ($executable in @($binary, $driver, $shell)) {
+if (-not (Test-Path -LiteralPath $watchdog -PathType Leaf)) {
+    throw "Build the Windows release fairplay-watchdog-development before packaging."
+}
+if (-not (Test-Path -LiteralPath $managed -PathType Leaf)) {
+    throw "Build the Windows release managed-driver before packaging."
+}
+foreach ($executable in @($binary, $driver, $managed, $shell, $watchdog)) {
     $stream = [System.IO.File]::OpenRead($executable)
     $reader = [System.IO.BinaryReader]::new($stream)
     try {
@@ -38,11 +46,13 @@ if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination
 New-Item -ItemType Directory -Path $stage | Out-Null
 Copy-Item -LiteralPath $binary -Destination $stage
 Copy-Item -LiteralPath $driver -Destination $stage
+Copy-Item -LiteralPath $managed -Destination $stage
 Copy-Item -LiteralPath $shell -Destination $stage
+Copy-Item -LiteralPath $watchdog -Destination $stage
 Copy-Item -LiteralPath "README.md", "PROGRESS.md", "Cargo.lock" -Destination $stage
 Copy-Item -LiteralPath "docs" -Destination $stage -Recurse
 Copy-Item -LiteralPath "crates/fp-core/tests/fixtures" -Destination (Join-Path $stage "fixtures") -Recurse
-Copy-Item -Path "fixtures/*" -Destination (Join-Path $stage "fixtures")
+Copy-Item -Path "fixtures/*" -Destination (Join-Path $stage "fixtures") -Recurse
 [ordered]@{
     artifact_kind = "development-shell-and-core-harness"
     production_exam_application = $false
@@ -50,8 +60,10 @@ Copy-Item -Path "fixtures/*" -Destination (Join-Path $stage "fixtures")
     version = ($metadata.packages | Where-Object { $_.name -eq "fp-harness" }).version
     executable_bytes = (Get-Item -LiteralPath $binary).Length
     lifecycle_driver_bytes = (Get-Item -LiteralPath $driver).Length
+    managed_driver_bytes = (Get-Item -LiteralPath $managed).Length
     shell_bytes = (Get-Item -LiteralPath $shell).Length
-    limitations = @("No exam desktop lockdown", "WebView2 shell is offline and development-only", "Microsoft Edge WebView2 Evergreen Runtime required", "Lifecycle driver uses simulated memory persistence", "No installer or updater feed", "Not approved for exams")
+    watchdog_bytes = (Get-Item -LiteralPath $watchdog).Length
+    limitations = @("No exam desktop lockdown", "WebView2 shell is offline and development-only", "Microsoft Edge WebView2 Evergreen Runtime required", "Lifecycle driver uses simulated memory persistence", "Development watchdog restores journaled policies but does not relaunch or claim trusted production launch", "No installer or updater feed", "Not approved for exams")
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage "artifact.json") -Encoding utf8
 $manifest = Get-ChildItem -LiteralPath $stage -File -Recurse | Sort-Object FullName | ForEach-Object {
     $relative = [System.IO.Path]::GetRelativePath($stage, $_.FullName).Replace('\', '/')
@@ -88,7 +100,9 @@ try {
     artifact_kind = "development-shell-and-core-harness"
     executable_bytes = (Get-Item -LiteralPath $binary).Length
     lifecycle_driver_bytes = (Get-Item -LiteralPath $driver).Length
+    managed_driver_bytes = (Get-Item -LiteralPath $managed).Length
     shell_bytes = (Get-Item -LiteralPath $shell).Length
+    watchdog_bytes = (Get-Item -LiteralPath $watchdog).Length
     zip_bytes = (Get-Item -LiteralPath $archive).Length
     full_application_size_verified = $false
     host_memory_measured = $false

@@ -8,6 +8,10 @@ publish.workspace = true
 [dependencies]
 httparse = "1.10"
 httpdate = "1"
+idna = "1"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+quick-xml = "0.38"
+zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 base64.workspace = true
 chacha20poly1305.workspace = true
 ed25519-dalek.workspace = true

@@ -1,5 +1,6 @@
 use serde::Serialize;
 use time::{OffsetDateTime, UtcOffset};
+use zeroize::Zeroize;
 
 use super::{CryptoError, is_safe_token, sha256_hex, sign, verify_hmac};
 
@@ -30,6 +31,16 @@ pub struct SealedAnswers {
     answers_json: String,
     payload: String,
     proof: String,
+}
+
+impl Drop for SealedAnswers {
+    fn drop(&mut self) {
+        self.token.zeroize();
+        self.session.zeroize();
+        self.answers_json.zeroize();
+        self.payload.zeroize();
+        self.proof.zeroize();
+    }
 }
 
 #[derive(Serialize)]

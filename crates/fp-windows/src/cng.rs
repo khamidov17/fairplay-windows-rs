@@ -111,6 +111,18 @@ pub struct CngDeviceKey {
 }
 
 impl CngDeviceKey {
+    #[cfg(test)]
+    pub(crate) fn software_for_test(folder: &Path) -> Result<Self, KeyError> {
+        Self::load_or_create_with_providers(folder, &[Provider::Software])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete_for_test(folder: &Path) {
+        if let Ok(mut key) = Self::load(folder) {
+            key.handle.delete_on_drop = true;
+        }
+    }
+
     pub fn load_or_create(folder: &Path) -> Result<Self, KeyError> {
         Self::load_or_create_with_providers(folder, &[Provider::Platform, Provider::Software])
     }

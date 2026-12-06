@@ -34,6 +34,11 @@ pub struct WindowsPolicyJournal<'a> {
 }
 
 impl<'a> WindowsPolicyJournal<'a> {
+    #[cfg(test)]
+    pub(crate) fn set_test_root(&mut self, root: String) {
+        self.test_root = Some(root);
+    }
+
     pub fn open(path: PathBuf, lease: &'a ApplicationLease) -> Result<Self, RecoveryError> {
         let coordination =
             protected_file::prepare(&path).map_err(|_| RecoveryError::Unavailable)?;

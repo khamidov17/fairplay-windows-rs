@@ -1,0 +1,43 @@
+# Round 6 transport and network recovery
+
+The read-only C# contracts are `src/FairPlay.Core/ServerClient.cs`, `NetworkResilience.cs`, `NativeLockSetup.cs`, and `Connect/GenericExam.cs`; corresponding baseline assertions are in `NativeLockTests.cs` and `GenericExamFlowConnectTests.cs`. This is still a component library. The development shell does not invoke the native API client or lock an exam.
+
+## Windows CI failures and corrections
+
+During round 6 the coordinator supplied `ci/LAST-RUN.md` for checkpoint `976724a740a106e6db8d9157dfaec4fc75826510`, run `47618929314`. It reports five transport failures: repeated requests and timeout/cancellation fail on accepted socket behavior, while all three TLS scenarios fail before their handshake because the fixture private-key scan finds no key. The plaintext development and proxy-authentication refusal tests pass. All five shell subprocess tests, including the earlier async-close failure, now pass; a separate profile hard-link test fails and belongs to the shell workstream.
+
+The loopback listener is nonblocking so test acceptance has a deadline. On Windows its accepted sockets inherit nonblocking mode. The old helper set read/write timeouts but did not change this mode. The new helper explicitly makes each accepted stream blocking before applying its bounded timeouts. This addresses the observed `WSAEWOULDBLOCK` code 10035 and prevents the stalled-server fixture from closing immediately while the client expects a deadline or cancellation.
+
+The old PKCS12 files used `NoEncryption`, whose OpenSSL metadata showed an unshrouded `Key bag`. They imported without a Windows API error but the fixture's subsequent private-key scan found no usable key. The corrected fixture serializes a shrouded private-key bag with the literal public-test password `fairplay-public-test`, using the legacy-compatible PKCS12 PBES/SHA1 container format. These remain publicly derivable test keys; this password and container encryption do not protect secrets. Certificate signatures, EC keys and root pins remain unchanged. Only the container encoding and hashes change. Fixture validation verifies every original deterministic certificate, private key and chain, and OpenSSL confirms the shrouded key bag.
+
+The Schannel crate already requests `CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG`; a missing CNG flag was ruled out by inspecting the local dependency. Its private-key helper also assumes an independently owned acquired key, which is unsuitable as a general check for certificate-owned ephemeral handles. The test now identifies the known leaf separately from its root, requires successful inbound Schannel credential acquisition, and retains both the certificate and in-memory store throughout the handshake. `no_persist_key(true)` remains mandatory. No key container or system certificate store is created. Actual Windows runtime confirmation of the fixture correction remains pending a new coordinator run.
+
+## HTTP behavior
+
+The response codec strips only HTTP optional whitespace (space and horizontal tab). Previously Unicode `trim()` could turn a non-HTTP nonbreaking space before a framing value into an accepted content length. Regression tests refuse disguised lengths, transfer encoding, dates and backoff values.
+
+CONNECT response handling now skips informational responses within the same aggregate header-byte bound, refuses protocol switching, accepts any successful 2xx tunnel response, and leaves all bytes after the final header untouched for TLS. A cursor test checks the tunnel byte boundary directly. Failed authentication still returns a fixed error without application credentials; integrated/default Windows proxy authentication remains unimplemented.
+
+`ApiResponse::retry_after_seconds(now)` implements the baseline delta/date interpretation and 0–86,400-second clamp. It accepts an explicit caller-provided current time rather than reading the wall clock. Invalid, negative, fractional and overflowing delta values are absent; dates in the past clamp to zero, and fractional remaining seconds truncate as in the C# response's integer cast. Callers should pass the configured server's monotonic clock estimate. Tests cover the C# examples, limits and malformed input.
+
+## Network change and reachability policy
+
+`fp_core::network` adds bounded snapshots of active adapters with addresses, order-insensitive comparison, two-second change debounce, and the baseline recovery action: retry a failed page, reload a still-loading page, and preserve an already ready or unavailable page. Snapshots compare structured names/address lists rather than delimiter-joined strings, so adapter names containing separators cannot conceal changes. Inputs are bounded to 256 adapters, 64 addresses per adapter, 512-byte names and 128-byte address strings. An oversized observation is an error; it is never silently truncated into a false stable snapshot.
+
+Repeated identical pending reports do not extend the quiet interval. A return to the stable snapshot cancels the pending change. Older asynchronously delivered observations are ignored, and a clock value before the pending observation cannot fire a reload.
+
+`ServerReach` tracks the newest response-receipt monotonic instant. The 30-second boundary matches C#; stale delivery cannot replace newer evidence, a future observation does not count as current reachability, and reset removes the evidence. `TransportResponse::observe_server_reach` supplies this evidence only for successfully pinned TLS responses, including non-2xx responses with no Date header. Plain development HTTP cannot update either release reachability or the authenticated clock. The timestamp is captured when the response headers arrive, so delayed body handling or later delivery cannot restart the 30-second window. This does not itself grant lock/release authority; the bound exam policy still decides whether reachability is enough.
+
+`fp_windows::network::read_adapters` now collects actual unicast IPv4/IPv6 adapter observations with `GetAdaptersAddresses`, preserving IPv6 scope identifiers. It begins with a 15-KiB aligned buffer, permits at most four hotplug resize attempts and caps allocation at 1 MiB. Linked lists are bounded, checked for cycles, and validated against the owned buffer before copying native structs or decoding strings. Native errors and malformed/oversized results remain errors instead of becoming an empty or truncated inventory. `NetworkMonitor` feeds successful snapshots into the portable debounce and returns the appropriate recovery action; it never infers server reachability from interface state. It is a synchronous read-only collector, intended for a bounded background sampling owner, and does not create a polling thread or mutate adapters.
+
+Four new Windows tests exercise real read-only collection plus fixtures for IPv4/scoped IPv6, malformed pointer/length/list/string rejection, native errors and bounded hotplug resize. They cross-compile locally; Windows execution is pending.
+
+Browser reload scheduling, VPN prompts, signed-request orchestration, retry loops, response callbacks/UI, and active exam integration remain separate unfinished work. Per-server state ownership is required: callers must not share clock/reachability state across different configured servers or attempts.
+
+## Review and validation
+
+Review covered immutable request origin construction, header allowlisting, request/response bounds, deadline and cancellation checks, one-worker ownership, proxy tunnel credential separation, same-connection Schannel verification, RAII socket lifetime, typed response authority, and fixture private-key lifetime. No certificate bypass, redirect following or application credential fallback was introduced.
+
+Independent shell review identified that the inherited five-second shutdown budget combined pending environment/controller creation with browser process exit, despite normal initialization allowing thirty seconds. The shell owner is implementing separate bounded startup and exit allowances while retaining the observed-exit-only cleanup gate.
+
+`tools/cargo.sh test --locked -p fp-core --test http --test network` passed all 11 HTTP and 7 network tests. The native fixture check verifies all three PKCS12 identities and the root. `tools/cargo.sh check --locked -p fp-windows --all-targets --target x86_64-pc-windows-msvc` passed after the collector and fixture changes. The root validation report records final workspace/native/Windows compiler results. New Windows behavior remains unconfirmed until fresh CI. Full W07/W47 transport/browser parity is not complete.

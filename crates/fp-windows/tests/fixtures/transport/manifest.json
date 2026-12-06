@@ -1,6 +1,6 @@
 {
-  "expired.pfx": "85589b747fd6efb2ed6e3cb15a1bad234d4aeeb6d9b6896f65537484b286e68c",
+  "expired.pfx": "8fc30935a1a38550cabdabfaea5549a491e0b2d6b8ba8e30eb79442d116caf14",
   "root_pin": "trxaPxnjzq534iMbkZ94jMJl4310k0BxCErCmN1ZI+k=",
-  "valid.pfx": "957f3fa7f56a8d081aca9940a05edb3ce69aa18776ea8f604886e2b091e89dee",
-  "wrong-host.pfx": "fa25999aa7d3d94498342bc6b992b644cf876766e347a921164fa7ca9f240595"
+  "valid.pfx": "a68beb3a832eadf1456797785a69dbe2050cf4cb0919d2ad75024d543489a051",
+  "wrong-host.pfx": "e3a5a7f76cabb6c1ab991a0b7d9453e8089f4e1d35bca4e19bfaeb8de82de75d"
 }

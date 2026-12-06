@@ -28,7 +28,14 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Test local fixture isolation rules
-        run: python -B tools/test-local-server.py
+        shell: pwsh
+        run: |
+          python -B tools/test-local-server.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/test-server-e2e.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/test-managed-server-e2e.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Type-check all Windows targets
         run: cargo check --locked --workspace --all-targets --target x86_64-pc-windows-msvc
       - name: Lint all Windows targets
@@ -50,9 +57,24 @@ jobs:
       - name: Build all Windows crates
         run: cargo build --locked --release --workspace --target x86_64-pc-windows-msvc
       - name: Package development artifact
+        id: development_package
         shell: pwsh
         run: ./tools/package-development.ps1
+      - name: Measure development host idle memory
+        shell: pwsh
+        run: ./tools/measure-development.ps1
+      - name: Preserve development memory evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fairplay-development-memory
+          path: |
+            out/validation/development-memory.json
+            out/validation/idle-shell.*.log
+          if-no-files-found: ignore
+          retention-days: 14
       - uses: actions/upload-artifact@v4
+        if: always() && steps.development_package.outcome == 'success'
         with:
           name: fairplay-rust-development-windows-x64
           path: out/development/

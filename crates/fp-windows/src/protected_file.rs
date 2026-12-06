@@ -16,7 +16,8 @@ use windows_sys::Win32::{
     Security::{
         Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
         Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN,
+            CryptProtectData, CryptUnprotectData,
         },
         DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetKernelObjectSecurity,
     },
@@ -29,7 +30,7 @@ use windows_sys::Win32::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const MAX_CIPHER: usize = MAX_JSON + 16_384;
+const MAX_BOUNDED_PLAIN: usize = 4 * 1024 * 1024;
 
 struct LocalBuffer(*mut std::ffi::c_void);
 
@@ -46,7 +47,43 @@ pub(crate) fn dpapi(
     entropy: &[u8],
     protect: bool,
 ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
-    if input.is_empty() || input.len() > MAX_CIPHER || entropy.is_empty() || entropy.len() > 1024 {
+    dpapi_bounded(input, entropy, protect, MAX_JSON)
+}
+
+fn dpapi_bounded(
+    input: &[u8],
+    entropy: &[u8],
+    protect: bool,
+    max_plain: usize,
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    dpapi_scoped(input, entropy, protect, max_plain, false)
+}
+
+pub(crate) fn dpapi_machine(
+    input: &[u8],
+    entropy: &[u8],
+    protect: bool,
+    max_plain: usize,
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    dpapi_scoped(input, entropy, protect, max_plain, true)
+}
+
+fn dpapi_scoped(
+    input: &[u8],
+    entropy: &[u8],
+    protect: bool,
+    max_plain: usize,
+    machine_scope: bool,
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    if max_plain == 0 || max_plain > MAX_BOUNDED_PLAIN {
+        return Err(StoreError);
+    }
+    let max_cipher = max_plain + 16_384;
+    if input.is_empty()
+        || input.len() > if protect { max_plain } else { max_cipher }
+        || entropy.is_empty()
+        || entropy.len() > 1024
+    {
         return Err(StoreError);
     }
     let input = CRYPT_INTEGER_BLOB {
@@ -66,7 +103,12 @@ pub(crate) fn dpapi(
                 &entropy,
                 null(),
                 null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
+                CRYPTPROTECT_UI_FORBIDDEN
+                    | if machine_scope {
+                        CRYPTPROTECT_LOCAL_MACHINE
+                    } else {
+                        0
+                    },
                 &mut output,
             )
         } else {
@@ -82,10 +124,14 @@ pub(crate) fn dpapi(
         }
     };
     let allocation = LocalBuffer(output.pbData.cast());
-    if ok == 0 || output.pbData.is_null() || output.cbData as usize > MAX_CIPHER {
+    if ok == 0 || output.pbData.is_null() {
         return Err(StoreError);
     }
     let output = unsafe { std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize) };
+    if output.len() > if protect { max_cipher } else { max_plain } {
+        output.zeroize();
+        return Err(StoreError);
+    }
     let result = Zeroizing::new(output.to_vec());
     output.zeroize();
     drop(allocation);
@@ -101,7 +147,7 @@ pub(crate) fn wide(value: &OsStr) -> Result<Vec<u16>, StoreError> {
     Ok(value)
 }
 
-fn private_acl(file: &File) -> Result<(), StoreError> {
+pub(crate) fn private_acl(file: &File) -> Result<(), StoreError> {
     let sddl = wide(OsStr::new("D:P(A;;FA;;;OW)(A;;FA;;;SY)"))?;
     let mut descriptor = null_mut();
     if unsafe {
@@ -141,6 +187,18 @@ pub(crate) fn reject_reparse(path: &Path) -> Result<(), StoreError> {
 }
 
 pub(crate) fn read(path: &Path, entropy: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+    read_bounded(path, entropy, MAX_JSON)
+}
+
+pub(crate) fn read_bounded(
+    path: &Path,
+    entropy: &[u8],
+    max_plain: usize,
+) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+    if max_plain == 0 || max_plain > MAX_BOUNDED_PLAIN {
+        return Err(StoreError);
+    }
+    let max_cipher = max_plain + 16_384;
     let file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
@@ -152,30 +210,44 @@ pub(crate) fn read(path: &Path, entropy: &[u8]) -> Result<Option<Zeroizing<Vec<u
         Err(_) => return Err(StoreError),
     };
     reject_reparse(path)?;
-    if file.metadata().map_err(|_| StoreError)?.len() > MAX_CIPHER as u64 {
+    if file.metadata().map_err(|_| StoreError)?.len() > max_cipher as u64 {
         return Err(StoreError);
     }
     let mut cipher = Vec::new();
-    file.take(MAX_CIPHER as u64 + 1)
+    file.take(max_cipher as u64 + 1)
         .read_to_end(&mut cipher)
         .map_err(|_| StoreError)?;
-    if cipher.len() > MAX_CIPHER {
+    if cipher.len() > max_cipher {
         return Err(StoreError);
     }
-    let plain = dpapi(&cipher, entropy, false)?;
-    if plain.len() > MAX_JSON {
-        return Err(StoreError);
-    }
+    let plain = if max_plain == MAX_JSON {
+        dpapi(&cipher, entropy, false)?
+    } else {
+        dpapi_bounded(&cipher, entropy, false, max_plain)?
+    };
     Ok(Some(plain))
 }
 
 pub(crate) fn write(path: &Path, entropy: &[u8], plain: &[u8]) -> Result<(), StoreError> {
-    if plain.len() > MAX_JSON {
+    write_bounded(path, entropy, plain, MAX_JSON)
+}
+
+pub(crate) fn write_bounded(
+    path: &Path,
+    entropy: &[u8],
+    plain: &[u8],
+    max_plain: usize,
+) -> Result<(), StoreError> {
+    if max_plain == 0 || max_plain > MAX_BOUNDED_PLAIN || plain.len() > max_plain {
         return Err(StoreError);
     }
     let parent = path.parent().ok_or(StoreError)?;
     reject_reparse(parent)?;
-    let bytes = dpapi(plain, entropy, true)?;
+    let bytes = if max_plain == MAX_JSON {
+        dpapi(plain, entropy, true)?
+    } else {
+        dpapi_bounded(plain, entropy, true, max_plain)?
+    };
     let mut nonce = [0; 16];
     OsRng.try_fill_bytes(&mut nonce).map_err(|_| StoreError)?;
     let name = nonce.iter().map(|v| format!("{v:02x}")).collect::<String>();
@@ -204,7 +276,11 @@ pub(crate) fn write(path: &Path, entropy: &[u8], plain: &[u8]) -> Result<(), Sto
         {
             return Err(StoreError);
         }
-        if read(path, entropy)?.as_deref().map(Vec::as_slice) != Some(plain) {
+        if read_bounded(path, entropy, max_plain)?
+            .as_deref()
+            .map(Vec::as_slice)
+            != Some(plain)
+        {
             return Err(StoreError);
         }
         Ok(())

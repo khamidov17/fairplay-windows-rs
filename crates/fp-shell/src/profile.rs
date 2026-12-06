@@ -291,7 +291,11 @@ mod tests {
         let mut sibling = Profile::new().unwrap();
         let target = sibling.path().join("keep");
         std::fs::write(&target, b"untouched").unwrap();
+        profile.directory.take();
+        sibling.directory.take();
         std::fs::hard_link(&target, profile.path().join("linked")).unwrap();
+        profile.directory = Some(open_owned_path(profile.path(), true, true, true).unwrap());
+        sibling.directory = Some(open_owned_path(sibling.path(), true, true, true).unwrap());
         profile.cleanup(true).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
         sibling.cleanup(true).unwrap();

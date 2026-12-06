@@ -145,6 +145,23 @@ impl ApiResponse {
     pub fn json(&self) -> Option<serde_json::Value> {
         serde_json::from_slice(&self.body).ok()
     }
+
+    pub fn retry_after_seconds(&self, now: SystemTime) -> Option<u32> {
+        let value = self.retry_after.as_deref()?;
+        if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return value
+                .parse::<u64>()
+                .ok()
+                .map(|seconds| seconds.min(86_400) as u32);
+        }
+        let at = httpdate::parse_http_date(value).ok()?;
+        Some(
+            at.duration_since(now)
+                .unwrap_or_default()
+                .as_secs()
+                .min(86_400) as u32,
+        )
+    }
 }
 
 pub fn read_response(reader: &mut impl BufRead, head: bool) -> io::Result<ApiResponse> {
@@ -232,9 +249,16 @@ pub fn read_response(reader: &mut impl BufRead, head: bool) -> io::Result<ApiRes
 
 pub fn read_connect_response(reader: &mut impl BufRead) -> io::Result<u16> {
     let mut total = 0;
-    let raw = read_header_block(reader, &mut total)?;
-    let (status, _) = parse_headers(&raw)?;
-    Ok(status)
+    loop {
+        let raw = read_header_block(reader, &mut total)?;
+        let (status, _) = parse_headers(&raw)?;
+        if status == 101 {
+            return Err(invalid());
+        }
+        if !(100..200).contains(&status) {
+            return Ok(status);
+        }
+    }
 }
 
 fn set_once(slot: &mut Option<String>, value: &str) -> io::Result<()> {
@@ -261,7 +285,10 @@ fn parse_headers(raw: &[u8]) -> io::Result<(u16, Vec<(String, String)>)> {
         if value.bytes().any(|b| b < 0x20 && b != b'\t' || b == 0x7f) {
             return Err(invalid());
         }
-        headers.push((header.name.to_ascii_lowercase(), value.trim().to_owned()));
+        headers.push((
+            header.name.to_ascii_lowercase(),
+            value.trim_matches([' ', '\t']).to_owned(),
+        ));
     }
     Ok((status, headers))
 }

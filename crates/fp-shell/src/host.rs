@@ -1,7 +1,10 @@
-use crate::lifecycle::BrowserLifecycle;
+use crate::lifecycle::{BrowserLifecycle, ShutdownBudget};
+use crate::measurement::IdleMeasurement;
 use crate::navigation::OfflineNavigation;
 use crate::profile::Profile;
+use fp_shell::parking::{BrowserParking, Generation, Resume, native as native_parking};
 use std::cell::{Cell, RefCell};
+use std::io::Write;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -19,8 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Error, HSTRING, Interface, PCWSTR, PWSTR, Result, w};
 
 const TIMER: usize = 1;
+const IDLE_TIMER: usize = 2;
 const QUIT: usize = 100;
 const READY: &str = "fairplay-shell-ready-v1";
+const READY_REUSED: &str = "fairplay-shell-reused-ready-v1";
 const HOME: &str = include_str!("home.html");
 const SMOKE_HOME: &str = include_str!("smoke.html");
 const CLASS: PCWSTR = w!("FairPlayRustDevelopmentWindow");
@@ -36,6 +41,18 @@ enum Mode {
     Smoke,
     WindowSmoke,
     CloseDuringInit,
+    CloseDuringController,
+    MeasureIdle,
+    ParkingSmoke,
+    Preview { seconds: u32, smoke: bool },
+    PreviewEarlyLeave,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParkingPhase {
+    Initial,
+    BlankPending,
+    Reopened,
 }
 
 struct Apartment;
@@ -66,6 +83,11 @@ struct Host {
     stopped: Cell<bool>,
     window_alive: Cell<bool>,
     lifecycle: RefCell<BrowserLifecycle>,
+    idle_measurement: RefCell<IdleMeasurement>,
+    created_at: Instant,
+    parking: RefCell<BrowserParking>,
+    parking_generation: Cell<Option<Generation>>,
+    parking_phase: Cell<ParkingPhase>,
     result: Cell<i32>,
     loaded: Cell<bool>,
     message: Cell<bool>,
@@ -84,8 +106,13 @@ impl Host {
         self.result.set(result);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER);
+            let _ = KillTimer(Some(self.hwnd), IDLE_TIMER);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            if PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
+                self.result.set(1);
+                self.close_browser();
+                PostQuitMessage(1);
+            }
         }
     }
 
@@ -103,12 +130,120 @@ impl Host {
         if !self.loaded.get() || !self.message.get() {
             return;
         }
-        if self.mode == Mode::Smoke {
+        if self.mode == Mode::ParkingSmoke {
+            match self.parking_phase.get() {
+                ParkingPhase::Initial => {
+                    if let Err(error) = self.begin_parking() {
+                        self.fail(error);
+                    }
+                }
+                ParkingPhase::BlankPending => {}
+                ParkingPhase::Reopened => {
+                    println!("Private WebView2 parked and reused with a fresh ready message.");
+                    self.finish(0);
+                }
+            }
+        } else if self.mode == Mode::Smoke {
             println!(
                 "WebView2 smoke passed: native window, private controller, offline navigation and bound ready message."
             );
             self.finish(0);
+        } else if self.mode == Mode::MeasureIdle
+            && self.idle_measurement.borrow_mut().observe_ready(
+                self.loaded.get(),
+                self.message.get(),
+                self.created_at.elapsed(),
+            )
+        {
+            unsafe {
+                if KillTimer(Some(self.hwnd), TIMER).is_err()
+                    || SetTimer(Some(self.hwnd), IDLE_TIMER, 100, None) == 0
+                {
+                    self.fail(Error::from(E_FAIL));
+                    return;
+                }
+            }
+            println!("FAIRPLAY_IDLE_READY");
+            if std::io::stdout().flush().is_err() {
+                self.fail(Error::from(E_FAIL));
+            }
         }
+    }
+
+    fn begin_parking(&self) -> Result<()> {
+        self.stage.set("parking smoke");
+        let generation = self
+            .parking
+            .borrow_mut()
+            .begin_park(self.created_at.elapsed())
+            .ok_or_else(|| Error::from(E_FAIL))?;
+        self.parking_generation.set(Some(generation));
+        self.parking_phase.set(ParkingPhase::BlankPending);
+        self.loaded.set(false);
+        self.message.set(false);
+        self.navigation.borrow_mut().arm();
+        let controller = self
+            .controller
+            .borrow()
+            .clone()
+            .ok_or_else(|| Error::from(E_POINTER))?;
+        let webview = self
+            .webview
+            .borrow()
+            .clone()
+            .ok_or_else(|| Error::from(E_POINTER))?;
+        native_parking::park(&controller, &webview)
+    }
+
+    fn parked_and_resume(&self, navigation: u64) -> Result<()> {
+        let generation = self
+            .parking_generation
+            .take()
+            .ok_or_else(|| Error::from(E_FAIL))?;
+        if !self
+            .parking
+            .borrow_mut()
+            .complete_blank(generation, navigation, true)
+        {
+            return Err(Error::from(E_FAIL));
+        }
+        let controller = self
+            .controller
+            .borrow()
+            .clone()
+            .ok_or_else(|| Error::from(E_POINTER))?;
+        let webview = self
+            .webview
+            .borrow()
+            .clone()
+            .ok_or_else(|| Error::from(E_POINTER))?;
+        unsafe {
+            let mut visible = BOOL(1);
+            let mut muted = BOOL(0);
+            controller.IsVisible(&mut visible)?;
+            webview.cast::<ICoreWebView2_8>()?.IsMuted(&mut muted)?;
+            if visible.as_bool() || !muted.as_bool() {
+                return Err(Error::from(E_FAIL));
+            }
+            if !matches!(
+                self.parking.borrow_mut().resume(self.created_at.elapsed()),
+                Resume::Reuse(_)
+            ) {
+                return Err(Error::from(E_FAIL));
+            }
+            self.parking_phase.set(ParkingPhase::Reopened);
+            self.loaded.set(false);
+            self.message.set(false);
+            native_parking::resume(&controller, &webview)?;
+            controller.IsVisible(&mut visible)?;
+            webview.cast::<ICoreWebView2_8>()?.IsMuted(&mut muted)?;
+            if !visible.as_bool() || muted.as_bool() {
+                return Err(Error::from(E_FAIL));
+            }
+            self.navigation.borrow_mut().arm();
+            webview.NavigateToString(&HSTRING::from(SMOKE_HOME.replace(READY, READY_REUSED)))?;
+        }
+        Ok(())
     }
 
     fn layout(&self) -> Result<()> {
@@ -172,7 +307,16 @@ unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
             WM_COMMAND if wparam.0 & 0xffff == QUIT => {
-                host.finish(if host.mode == Mode::Smoke { 1 } else { 0 });
+                host.finish(
+                    if matches!(
+                        host.mode,
+                        Mode::Smoke | Mode::MeasureIdle | Mode::ParkingSmoke
+                    ) {
+                        1
+                    } else {
+                        0
+                    },
+                );
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == TIMER => {
@@ -182,14 +326,34 @@ unsafe extern "system" fn window_proc(
                 host.finish(1);
                 return LRESULT(0);
             }
+            WM_TIMER if wparam.0 == IDLE_TIMER => {
+                if host.mode == Mode::MeasureIdle
+                    && host
+                        .idle_measurement
+                        .borrow()
+                        .complete(host.created_at.elapsed())
+                {
+                    host.finish(0);
+                }
+                return LRESULT(0);
+            }
             WM_CLOSE => {
                 if !host.stopped.replace(true) {
-                    host.result
-                        .set(if host.mode == Mode::Smoke { 1 } else { 0 });
+                    host.result.set(
+                        if matches!(
+                            host.mode,
+                            Mode::Smoke | Mode::MeasureIdle | Mode::ParkingSmoke
+                        ) {
+                            1
+                        } else {
+                            0
+                        },
+                    );
                 }
                 host.close_browser();
                 unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER);
+                    let _ = KillTimer(Some(hwnd), IDLE_TIMER);
                     let _ = ShowWindow(hwnd, SW_HIDE);
                     PostQuitMessage(host.result.get());
                 }
@@ -294,7 +458,10 @@ fn start_controller(host: &Rc<Host>, environment: ICoreWebView2Environment) -> R
                                 if let Err(error) = closed {
                                     host.stage.set("pending controller close");
                                     host.fail(error);
-                                } else if host.mode == Mode::CloseDuringInit {
+                                } else if matches!(
+                                    host.mode,
+                                    Mode::CloseDuringInit | Mode::CloseDuringController
+                                ) {
                                     println!("Pending controller closed without navigation.");
                                 }
                             }
@@ -314,6 +481,8 @@ fn start_controller(host: &Rc<Host>, environment: ICoreWebView2Environment) -> R
         );
         if result.is_err() {
             host.lifecycle.borrow_mut().controller_completed();
+        } else if host.mode == Mode::CloseDuringController {
+            host.finish(0);
         }
         result
     }
@@ -335,8 +504,12 @@ fn configure_browser(host: &Rc<Host>, controller: ICoreWebView2Controller) -> Re
         settings.SetIsStatusBarEnabled(false)?;
         settings.SetIsZoomControlEnabled(false)?;
         settings.SetAreDefaultScriptDialogsEnabled(false)?;
-        settings.SetIsScriptEnabled(host.mode == Mode::Smoke)?;
-        settings.SetIsWebMessageEnabled(host.mode == Mode::Smoke)?;
+        let scripted_smoke = matches!(
+            host.mode,
+            Mode::Smoke | Mode::MeasureIdle | Mode::ParkingSmoke
+        );
+        settings.SetIsScriptEnabled(scripted_smoke)?;
+        settings.SetIsWebMessageEnabled(scripted_smoke)?;
         settings
             .cast::<ICoreWebView2Settings3>()?
             .SetAreBrowserAcceleratorKeysEnabled(false)?;
@@ -348,7 +521,7 @@ fn configure_browser(host: &Rc<Host>, controller: ICoreWebView2Controller) -> Re
         controller.SetIsVisible(true)?;
         host.stage.set("offline navigation");
         host.navigation.borrow_mut().arm();
-        webview.NavigateToString(&HSTRING::from(if host.mode == Mode::Smoke {
+        webview.NavigateToString(&HSTRING::from(if scripted_smoke {
             SMOKE_HOME
         } else {
             HOME
@@ -372,7 +545,22 @@ fn register_events(host: &Rc<Host>, webview: &ICoreWebView2) -> Result<()> {
                     let mut redirected = BOOL(0);
                     args.IsRedirected(&mut redirected)?;
                     let allowed = weak.upgrade().is_some_and(|host| {
+                        let parked_blank = if host.mode == Mode::ParkingSmoke
+                            && host.parking_phase.get() == ParkingPhase::BlankPending
+                        {
+                            host.parking_generation.get().is_some_and(|generation| {
+                                host.parking.borrow_mut().admit_blank(
+                                    generation,
+                                    &uri,
+                                    id,
+                                    redirected.as_bool(),
+                                )
+                            })
+                        } else {
+                            true
+                        };
                         !host.stopped.get()
+                            && parked_blank
                             && host
                                 .navigation
                                 .borrow_mut()
@@ -476,6 +664,9 @@ fn register_events(host: &Rc<Host>, webview: &ICoreWebView2) -> Result<()> {
                             eprintln!("Offline navigation failed: web_error={}, expected_source={source_matches}.", status.0);
                             return Err(Error::from(E_FAIL));
                         }
+                        if host.mode == Mode::ParkingSmoke && host.parking_phase.get() == ParkingPhase::BlankPending {
+                            return host.parked_and_resume(id);
+                        }
                         host.loaded.set(true);
                         if host.mode == Mode::Development {
                             KillTimer(Some(host.hwnd), TIMER)?;
@@ -494,10 +685,15 @@ fn register_events(host: &Rc<Host>, webview: &ICoreWebView2) -> Result<()> {
         let weak = Rc::downgrade(host);
         webview.add_WebMessageReceived(
             &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
-                if let Some(host) = weak
-                    .upgrade()
-                    .filter(|host| !host.stopped.get() && host.mode == Mode::Smoke)
-                {
+                if let Some(host) = weak.upgrade().filter(|host| {
+                    !host.stopped.get()
+                        && matches!(
+                            host.mode,
+                            Mode::Smoke | Mode::MeasureIdle | Mode::ParkingSmoke
+                        )
+                        && !(host.mode == Mode::ParkingSmoke
+                            && host.parking_phase.get() == ParkingPhase::BlankPending)
+                }) {
                     let result = (|| {
                         let args = args.ok_or_else(|| Error::from(E_POINTER))?;
                         let mut source = PWSTR::null();
@@ -507,7 +703,14 @@ fn register_events(host: &Rc<Host>, webview: &ICoreWebView2) -> Result<()> {
                         }
                         let mut message = PWSTR::null();
                         args.TryGetWebMessageAsString(&mut message)?;
-                        if take_pwstr(message) != READY {
+                        let expected = if host.mode == Mode::ParkingSmoke
+                            && host.parking_phase.get() == ParkingPhase::Reopened
+                        {
+                            READY_REUSED
+                        } else {
+                            READY
+                        };
+                        if take_pwstr(message) != expected {
                             return Err(Error::from(E_FAIL));
                         }
                         host.message.set(true);
@@ -608,6 +811,11 @@ fn create_window(mode: Mode) -> Result<Rc<Host>> {
             stopped: Cell::new(false),
             window_alive: Cell::new(true),
             lifecycle: RefCell::new(BrowserLifecycle::default()),
+            idle_measurement: RefCell::new(IdleMeasurement::default()),
+            created_at: Instant::now(),
+            parking: RefCell::new(BrowserParking::default()),
+            parking_generation: Cell::new(None),
+            parking_phase: Cell::new(ParkingPhase::Initial),
             result: Cell::new(1),
             loaded: Cell::new(false),
             message: Cell::new(false),
@@ -677,11 +885,11 @@ fn execute(mode: Mode) -> Result<i32> {
     }
     let mut result = host.result.get();
     host.close_browser();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut shutdown_budget = ShutdownBudget::new(Duration::ZERO);
     while !host.lifecycle.borrow().settled() {
-        if Instant::now() >= deadline {
+        if shutdown_budget.expired(&host.lifecycle.borrow(), host.created_at.elapsed()) {
             eprintln!(
-                "WebView2 shutdown did not acknowledge {} within five seconds.",
+                "WebView2 shutdown exceeded the bounded wait for {}.",
                 host.lifecycle.borrow().pending_stage()
             );
             result = 1;
@@ -725,9 +933,39 @@ pub fn run() -> i32 {
         [arg] if arg == "--smoke" => Mode::Smoke,
         [arg] if arg == "--window-smoke" => Mode::WindowSmoke,
         [arg] if arg == "--close-during-init" => Mode::CloseDuringInit,
+        [arg] if arg == "--close-during-controller" => Mode::CloseDuringController,
+        [arg] if arg == "--measure-idle" => Mode::MeasureIdle,
+        [arg] if arg == "--parking-smoke" => Mode::ParkingSmoke,
+        [arg] if arg == "--preview-early-leave" => Mode::PreviewEarlyLeave,
+        [arg] if arg == "--preview-smoke" => Mode::Preview {
+            seconds: 10,
+            smoke: true,
+        },
+        [arg]
+            if arg
+                .to_str()
+                .is_some_and(|arg| arg.starts_with("--device-preview=")) =>
+        {
+            let seconds = arg
+                .to_str()
+                .and_then(|arg| arg.strip_prefix("--device-preview="))
+                .filter(|raw| {
+                    !raw.is_empty() && raw.len() <= 2 && raw.bytes().all(|b| b.is_ascii_digit())
+                })
+                .and_then(|raw| raw.parse::<u32>().ok())
+                .filter(|seconds| (10..=90).contains(seconds));
+            let Some(seconds) = seconds else {
+                eprintln!("Usage: --device-preview=<seconds>, where seconds is 10 through 90.");
+                return 2;
+            };
+            Mode::Preview {
+                seconds,
+                smoke: false,
+            }
+        }
         _ => {
             eprintln!(
-                "Usage: fairplay-shell-development [--development|--smoke|--window-smoke|--close-during-init]"
+                "Usage: fairplay-shell-development [--development|--smoke|--window-smoke|--close-during-init|--close-during-controller|--measure-idle|--parking-smoke|--device-preview=<10..90>|--preview-smoke|--preview-early-leave]"
             );
             return 2;
         }
@@ -739,6 +977,12 @@ pub fn run() -> i32 {
     }) {
         eprintln!("Remove WEBVIEW2_* environment overrides before starting the development shell.");
         return 2;
+    }
+    if mode == Mode::PreviewEarlyLeave {
+        return crate::device_preview::run_early_leave();
+    }
+    if let Mode::Preview { seconds, smoke } = mode {
+        return crate::device_preview::run(seconds, smoke);
     }
     if mode != Mode::WindowSmoke {
         let mut version = PWSTR::null();

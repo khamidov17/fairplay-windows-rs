@@ -3,7 +3,7 @@ use std::{
     io,
     mem::{size_of, size_of_val},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::Path,
+    path::{Path, PathBuf},
     ptr::null_mut,
     time::Duration,
 };
@@ -21,7 +21,8 @@ use windows_sys::{
             SystemInformation::GetTickCount64,
             Threading::{
                 GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+                WaitForSingleObject,
             },
             WindowsProgramming::QueryInterruptTime,
         },
@@ -153,6 +154,10 @@ impl ProcessWatch {
     }
 
     pub fn open(pid: u32) -> io::Result<Self> {
+        Self::open_with_access(pid, 0)
+    }
+
+    fn open_with_access(pid: u32, extra: u32) -> io::Result<Self> {
         if pid == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -161,7 +166,7 @@ impl ProcessWatch {
         }
         let handle = unsafe {
             OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | extra,
                 0,
                 pid,
             )
@@ -215,8 +220,23 @@ impl ProcessWatch {
         Ok(watch)
     }
 
+    pub(crate) fn open_for_termination(expected: ProcessIdentity) -> io::Result<Self> {
+        let watch = Self::open_with_access(expected.pid, PROCESS_TERMINATE)?;
+        if watch.identity != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "process identity changed",
+            ));
+        }
+        Ok(watch)
+    }
+
     pub fn identity(&self) -> ProcessIdentity {
         self.identity
+    }
+
+    pub(crate) fn raw_handle(&self) -> *mut c_void {
+        self.handle.as_raw_handle()
     }
 
     pub fn has_exited(&self) -> io::Result<bool> {
@@ -253,6 +273,7 @@ impl ProcessWatch {
 pub struct ApplicationLease {
     _gate: FileGate,
     owner: ProcessWatch,
+    directory: PathBuf,
 }
 
 impl ApplicationLease {
@@ -260,14 +281,30 @@ impl ApplicationLease {
         let path = application_directory.join("application-owner.lock");
         let gate_path = protected_file::prepare(&path)
             .map_err(|_| io::Error::other("application ownership path unavailable"))?;
+        let directory = std::fs::canonicalize(application_directory)?;
+        protected_file::reject_reparse(&directory)
+            .map_err(|_| io::Error::other("application ownership directory unavailable"))?;
+        let gate_path = directory.join(
+            gate_path
+                .file_name()
+                .ok_or_else(|| io::Error::other("application ownership filename unavailable"))?,
+        );
         let gate = FileGate::acquire(&gate_path)
             .map_err(|_| io::Error::other("application ownership unavailable"))?;
         let owner = ProcessWatch::current()?;
-        Ok(Self { _gate: gate, owner })
+        Ok(Self {
+            _gate: gate,
+            owner,
+            directory,
+        })
     }
 
     pub fn owner(&self) -> ProcessIdentity {
         self.owner.identity()
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
     }
 }
 

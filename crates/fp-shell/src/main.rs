@@ -2,10 +2,16 @@
 mod lifecycle;
 
 #[cfg(any(windows, test))]
+mod measurement;
+
+#[cfg(any(windows, test))]
 mod navigation;
 
 #[cfg(windows)]
 mod host;
+
+#[cfg(windows)]
+mod device_preview;
 
 #[cfg(windows)]
 mod profile;

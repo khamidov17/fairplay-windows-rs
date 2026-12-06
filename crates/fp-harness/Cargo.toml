@@ -11,3 +11,4 @@ fp-core = { path = "../fp-core" }
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
+time.workspace = true

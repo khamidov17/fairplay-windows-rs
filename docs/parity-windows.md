@@ -1,5 +1,8 @@
 # Windows parity inventory
 
+Round6 adds managed sessions/outbox, native identity/checks/network/process effects, watchdog launch and two-journal recovery, dialogs/parking, mouse/clipboard/window protection, physical screen geometry, Cisco verification and package validation. A separate bounded native development preview exercises selected adapters. These additions leave whole-feature parity unchecked: real Windows acceptance and production exam integration are still required. Latest supplied CI confirms the prior five browser tests pass but reports six adapter/fixture failures; current corrections await a fresh run. See [validation-round-6.md](validation-round-6.md) and [review-round-6.md](review-round-6.md). Earlier paragraphs are historical checkpoints.
+
+
 Round 5 adds live Schannel pinning before API credentials, bounded HTTP framing/clock capture, system proxy/PAC discovery, and a real keyboard-hook adapter. W07 remains open for default proxy credentials and application integration; W25/W26 remain open for active-desktop behavior, guard/health orchestration and actual input tests. Round-4 Windows CI now confirms its 48 adapter tests and browser-load smoke, but the early-close smoke failed; round 5 corrects pending controller shutdown and awaits fresh CI. See [transport-round-5.md](transport-round-5.md), [keyboard-round-5.md](keyboard-round-5.md) and [shell-round-5.md](shell-round-5.md).
 
 

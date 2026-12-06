@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 ROOT = Path(__file__).resolve().parent.parent / "crates/fp-windows/tests/fixtures/transport"
+PASSWORD = b"fairplay-public-test"
 
 
 def key(name):
@@ -55,7 +56,7 @@ def main():
         for name, wrong, expired in [("valid", False, False), ("wrong-host", True, False), ("expired", False, True)]:
             expected = certificate("FairPlay Transport " + name, leaf_key, root, root_key, wrong=wrong, expired=expired)
             data = (ROOT / (name + ".pfx")).read_bytes()
-            private, cert, cas = pkcs12.load_key_and_certificates(data, None)
+            private, cert, cas = pkcs12.load_key_and_certificates(data, PASSWORD)
             assert private.private_numbers() == leaf_key.private_numbers()
             assert cert.public_bytes(serialization.Encoding.DER) == expected.public_bytes(serialization.Encoding.DER)
             assert len(cas) == 1 and cas[0].public_bytes(serialization.Encoding.DER) == roots
@@ -67,7 +68,14 @@ def main():
     manifest = {"root_pin": base64.b64encode(hashlib.sha256(roots).digest()).decode()}
     for name, wrong, expired in [("valid", False, False), ("wrong-host", True, False), ("expired", False, True)]:
         cert = certificate("FairPlay Transport " + name, leaf_key, root, root_key, wrong=wrong, expired=expired)
-        data = pkcs12.serialize_key_and_certificates(name.encode(), leaf_key, cert, [root], serialization.NoEncryption())
+        encryption = (
+            serialization.PrivateFormat.PKCS12.encryption_builder()
+            .kdf_rounds(2048)
+            .key_cert_algorithm(pkcs12.PBES.PBESv1SHA1And3KeyTripleDESCBC)
+            .hmac_hash(hashes.SHA1())
+            .build(PASSWORD)
+        )
+        data = pkcs12.serialize_key_and_certificates(name.encode(), leaf_key, cert, [root], encryption)
         (ROOT / (name + ".pfx")).write_bytes(data)
         manifest[name + ".pfx"] = hashlib.sha256(data).hexdigest()
     (ROOT / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
