@@ -32,6 +32,8 @@ param(
     # Skip `vpk pack` (no Velopack feed; migration of C# installs and in-app updates need it).
     [switch]$SkipVelopack,
     [string]$VpkVersion = "1.2.161",
+    # Cargo profile: "dist" (opt-level z, fat LTO, 1 codegen unit, strip; see the root Cargo.toml) or "release".
+    [string]$BuildProfile = "dist",
     [int64]$BudgetBytes = 20971520
 )
 
@@ -48,11 +50,14 @@ function Invoke-Checked([string]$what, [scriptblock]$command) {
 }
 
 # 1. Release build. --locked: the committed Cargo.lock is what ships.
-$packages = @("-p", "fp-update", "-p", $ShellPackage)
-if ($WatchdogPackage) { $packages += @("-p", $WatchdogPackage) }
-Invoke-Checked "cargo build" { cargo build --release --locked @packages }
+$packages = @("-p", "fp-update")
+foreach ($p in @($ShellPackage, $WatchdogPackage)) {
+    if ($p -and ($packages -notcontains $p)) { $packages += @("-p", $p) }
+}
+$profileArgs = if ($BuildProfile -eq "release") { @("--release") } else { @("--profile", $BuildProfile) }
+Invoke-Checked "cargo build" { cargo build @profileArgs --locked @packages }
 $metadata = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json)
-$release = Join-Path $metadata.target_directory "release"
+$release = Join-Path $metadata.target_directory $(if ($BuildProfile -eq "release") { "release" } else { $BuildProfile })
 
 function Resolve-Exe([string]$name) {
     $path = Join-Path $release "$name.exe"
