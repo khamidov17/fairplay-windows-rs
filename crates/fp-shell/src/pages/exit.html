@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Exit</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:#1B2533;font:14px "Segoe UI",system-ui,sans-serif;padding:24px}
+h1{font-size:20px;font-weight:600;margin:0 0 8px}
+#body{color:#5B6675;font-size:13px;white-space:pre-wrap;margin:0 0 18px}
+#code{width:100%;font:30px Consolas,monospace;text-align:center;padding:10px 8px;border:1px solid #D3D9E2;border-radius:8px;letter-spacing:6px}
+#code:focus{outline:2px solid #2F4BD8}
+#err{color:#C62828;font-size:12.5px;margin-top:8px;min-height:34px}
+.row{display:flex;justify-content:flex-end;gap:10px;margin-top:12px;align-items:center}
+.link{border:0;background:none;color:#2F4BD8;text-decoration:underline;font:13px "Segoe UI",system-ui,sans-serif;cursor:pointer;margin-right:auto}
+button.b{border-radius:8px;border:1px solid #D3D9E2;background:#fff;font:14px "Segoe UI",system-ui,sans-serif;padding:8px 18px;cursor:pointer}
+button.p{background:#2F4BD8;border-color:#2F4BD8;color:#fff}
+button:disabled{opacity:.5;cursor:default}
+[hidden]{display:none!important}
+</style></head><body>
+<h1 id="h"></h1><div id="body"></div>
+<input id="code" inputmode="numeric" autocomplete="off" aria-label="Exit code">
+<div id="err" role="alert"></div>
+<div class="row"><button class="link" id="offline" type="button" hidden>Use the offline code</button>
+<button class="b" id="cancel" type="button">Cancel</button><button class="b p" id="ok" type="button" disabled>Exit exam</button></div>
+<script>
+(function(){
+var post=function(o){window.chrome.webview.postMessage(JSON.stringify(o))};
+var code=document.getElementById('code'),ok=document.getElementById('ok'),len=6,dev=false,busy=false,wait=0,timer=null,label='Exit exam';
+function refresh(){var full=code.value.length===len||(dev&&code.value==='0000');ok.disabled=!(full&&!busy&&wait<=0);ok.textContent=wait>0?('Wait '+Math.floor(wait/60)+':'+('0'+(wait%60)).slice(-2)):label;code.disabled=busy;document.getElementById('cancel').disabled=busy;document.getElementById('offline').disabled=busy}
+code.addEventListener('input',function(){var d=code.value.replace(/[^0-9]/g,'').slice(0,len);if(d!==code.value)code.value=d;if(!busy&&wait<=0)document.getElementById('err').textContent='';refresh()});
+code.addEventListener('keydown',function(e){if(e.key==='Enter'&&!ok.disabled)ok.click();if(e.key==='Escape'&&!busy)post({t:'cancel'})});
+ok.addEventListener('click',function(){if(busy||wait>0)return;busy=true;refresh();post({t:'submit',code:code.value})});
+document.getElementById('cancel').addEventListener('click',function(){if(!busy)post({t:'cancel'})});
+document.getElementById('offline').addEventListener('click',function(){if(!busy)post({t:'offline'})});
+window.fpInit=function(m){document.getElementById('h').textContent=m.heading;document.getElementById('body').textContent=m.body;len=m.length;dev=!!m.dev;code.maxLength=len;label=m.ok_label;
+ document.getElementById('err').textContent=m.status||'';document.title=m.heading;refresh();code.focus()};
+window.fpResult=function(r){busy=false;code.value='';var e=document.getElementById('err');e.textContent=r.message||'';
+ document.getElementById('offline').hidden=!r.go_offline;
+ if(r.wait_seconds>0){wait=r.wait_seconds;if(timer)clearInterval(timer);timer=setInterval(function(){wait--;if(wait<=0){wait=0;clearInterval(timer);code.focus()}refresh()},1000)}
+ refresh();if(wait<=0)code.focus()};
+window.addEventListener('load',function(){post({t:'ready'})});
+})();
+</script></body></html>

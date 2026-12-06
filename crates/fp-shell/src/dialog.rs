@@ -12,7 +12,7 @@ pub enum Choice {
     EnterExitCode,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Button {
     text: &'static str,
     choice: Choice,
@@ -28,7 +28,7 @@ impl Button {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sheet {
     title: &'static str,
     text: String,

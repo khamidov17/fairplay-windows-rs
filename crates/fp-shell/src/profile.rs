@@ -141,6 +141,10 @@ pub struct Profile {
 
 impl Profile {
     pub fn new() -> io::Result<Self> {
+        Self::in_folder("FairPlayRustDevelopment")
+    }
+
+    pub fn in_folder(app_folder: &str) -> io::Result<Self> {
         let local = unsafe {
             take_pwstr(
                 SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)
@@ -156,7 +160,7 @@ impl Profile {
             parents.push(open_owned_path(ancestor, true, false, false)?);
         }
         let mut root = local;
-        for segment in ["FairPlayRustDevelopment", "Profiles"] {
+        for segment in [app_folder, "Profiles"] {
             root.push(segment);
             match std::fs::create_dir(&root) {
                 Ok(()) => {}

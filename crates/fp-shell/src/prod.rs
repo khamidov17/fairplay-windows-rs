@@ -1,0 +1,226 @@
+//! The production entry: arguments, the single-instance rule, the link hand-over, the WebView2 runtime check, the
+//! private profile, the message loop and the bounded shutdown.
+
+use crate::brain::{Brain, StandaloneBrain};
+use crate::lifecycle::ShutdownBudget;
+use crate::link_pipe;
+use crate::pipe::{self, LinkServer};
+use crate::profile::Profile;
+use crate::shell::{RunMode, Shell};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use webview2_com::CoTaskMemPWSTR;
+use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result};
+
+pub const SMOKE_FLAG: &str = "--smoke-headless=";
+const MUTEX: &str = "Local\\FairPlay.Shell.SingleInstance";
+const MUTEX_SMOKE: &str = "Local\\FairPlay.Shell.SingleInstance.Smoke";
+
+struct Apartment;
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+struct Mutex_(HANDLE);
+
+impl Drop for Mutex_ {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn smoke_site(args: &[String]) -> Option<String> {
+    args.iter()
+        .find_map(|a| a.strip_prefix(SMOKE_FLAG))
+        .filter(|url| url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:"))
+        .map(str::to_owned)
+}
+
+pub fn run() -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let smoke = smoke_site(&args);
+    if args.iter().any(|a| a.starts_with(SMOKE_FLAG)) && smoke.is_none() {
+        eprintln!("Usage: --smoke-headless=http://127.0.0.1:<port>/<page>");
+        return 2;
+    }
+    let link = link_pipe::link_argument(&args).cloned();
+    // One instance per user; a second launch hands its link over and leaves.
+    let name = if smoke.is_some() { MUTEX_SMOKE } else { MUTEX };
+    let mutex = unsafe { CreateMutexW(None, true, &HSTRING::from(name)) };
+    let Ok(mutex) = mutex else {
+        eprintln!("FairPlay could not check for another running copy.");
+        return 1;
+    };
+    let _mutex = Mutex_(mutex);
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if let Some(raw) = link {
+            if !pipe::send(&raw) {
+                eprintln!("FairPlay is already running but did not accept the link.");
+                return 1;
+            }
+        } else {
+            activate_running();
+        }
+        return 0;
+    }
+    if std::env::vars_os().any(|(k, _)| {
+        k.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("WEBVIEW2_")
+    }) {
+        eprintln!("Remove WEBVIEW2_* environment overrides before starting FairPlay.");
+        return 2;
+    }
+    let mut version = PWSTR::null();
+    let available =
+        unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version) };
+    let _version = CoTaskMemPWSTR::from(version);
+    if available.is_err() {
+        eprintln!("Install the Microsoft Edge WebView2 Runtime to open FairPlay.");
+        return 3;
+    }
+    match execute(smoke, link) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!(
+                "FairPlay could not start (HRESULT 0x{:08x}).",
+                error.code().0 as u32
+            );
+            1
+        }
+    }
+}
+
+fn activate_running() {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(windows::core::w!("FairPlayWindow"), PCWSTR::null()) {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+fn make_brain() -> Box<dyn Brain> {
+    let folder = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("FairPlay");
+    let _ = std::fs::create_dir_all(&folder);
+    let started = std::time::Instant::now();
+    let base = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Box::new(StandaloneBrain::with_folder(
+        folder,
+        Box::new(move || base + started.elapsed().as_millis() as i64),
+    ))
+}
+
+fn execute(smoke: Option<String>, link: Option<String>) -> Result<i32> {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let _apartment = Apartment;
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let mut profile = Profile::in_folder("FairPlay").map_err(|_| Error::from(E_FAIL))?;
+    let links: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let mode = match &smoke {
+        Some(site) => RunMode::Smoke { site: site.clone() },
+        None => RunMode::Normal,
+    };
+    let mut server = if smoke.is_none() {
+        LinkServer::start(links.clone())
+    } else {
+        None
+    };
+    if let Some(raw) = link {
+        links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(raw);
+    }
+    let shell = Shell::create(make_brain(), mode, links, smoke.is_none())?;
+    profile.browser_requested();
+    let started = shell
+        .start_engine(&profile)
+        .and_then(|()| shell.open_start());
+    if let Err(error) = started {
+        shell.fail(error);
+    }
+    let mut message = MSG::default();
+    loop {
+        let result = unsafe { GetMessageW(&mut message, None, 0, 0).0 };
+        if result == -1 {
+            return Err(Error::from_thread());
+        }
+        if result == 0 {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    let mut result = shell.result();
+    shell.close_everything();
+    let mut budget = ShutdownBudget::new(Duration::ZERO);
+    while !shell.lifecycle_settled() {
+        if shell.budget_expired(&mut budget) {
+            eprintln!(
+                "WebView2 shutdown exceeded the bounded wait for {}.",
+                shell.lifecycle_stage()
+            );
+            result = 1;
+            break;
+        }
+        unsafe {
+            for _ in 0..64 {
+                if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    break;
+                }
+                if message.message != WM_QUIT {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stopped = shell.lifecycle_settled();
+    if shell.result() != 0 {
+        result = shell.result();
+    }
+    if let Some(server) = server.as_mut() {
+        server.stop();
+    }
+    drop(shell);
+    match profile.cleanup(stopped) {
+        Ok(()) => {
+            if smoke.is_some() {
+                println!("Private profile cleanup passed.");
+            }
+        }
+        Err(_) => {
+            eprintln!("The private browser profile could not be safely removed.");
+            result = 1;
+        }
+    }
+    Ok(result)
+}
