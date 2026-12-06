@@ -23,3 +23,11 @@ impl App {
         Answer::deny(query)
     }
 }
+
+impl App {
+    /// `Command::Forward` of `open_box` / `close_box`.
+    pub(crate) fn box_forward(&mut self, _message: &fp_session::bridge::InMessage) {}
+
+    /// `Command::CloseBox`.
+    pub(crate) fn box_close(&mut self) {}
+}

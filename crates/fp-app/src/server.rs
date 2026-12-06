@@ -23,3 +23,17 @@ impl App {
         Answer::deny(query)
     }
 }
+
+impl App {
+    /// Startup: a lock marker of the managed exam is on disk (the app died while locked): lock again.
+    /// True when a lock was resumed.
+    pub(crate) fn server_resume_marker(&mut self) -> bool {
+        false
+    }
+
+    /// "Test my device" on the start page.
+    pub(crate) fn server_device_test_from_start(&mut self) {}
+
+    /// "Open my FairPlay exams" on the start page.
+    pub(crate) fn server_open_my_exams(&mut self) {}
+}

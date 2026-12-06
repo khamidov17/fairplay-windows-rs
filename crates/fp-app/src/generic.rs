@@ -23,3 +23,16 @@ impl App {
         Answer::deny(query)
     }
 }
+
+impl App {
+    /// `Command::OpenExternal`: a generic website exam or a Canvas exam asked for by the exam page.
+    pub(crate) fn open_external(&mut self, _message: fp_session::bridge::InMessage) {}
+
+    /// Startup: a leave that was covering when the app died is finished now (never relocks).
+    pub(crate) fn generic_recover(&mut self) {}
+
+    /// True while a website exam (generic or Canvas) is on screen.
+    pub(crate) fn external_active(&self) -> bool {
+        false
+    }
+}

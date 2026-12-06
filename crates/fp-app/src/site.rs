@@ -23,3 +23,17 @@ impl App {
         Answer::deny(query)
     }
 }
+
+impl App {
+    /// A parked unlocked browser never stays through a lock: wipe it (`Command::WipeSite`, exam start).
+    pub(crate) fn site_wipe(&mut self) {}
+
+    /// Startup: an exam page kept for 60 s when the app ended is swept; only its marker remains.
+    pub(crate) fn site_recover(&mut self) {}
+
+    /// Show the native start page (search bar, top sites, links), optionally with a notice.
+    pub(crate) fn site_show_start(&mut self, _notice: Option<String>) {}
+
+    /// A `fairplay://` link: open it in the site browser (never while locked or an exam is busy).
+    pub(crate) fn open_fairplay_link(&mut self, _url: &str) {}
+}

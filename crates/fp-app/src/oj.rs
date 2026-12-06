@@ -23,3 +23,19 @@ impl App {
         Answer::deny(query)
     }
 }
+
+impl App {
+    /// "Continue to DKU OJ" on the start page: the whole native start (checks, question, lock, browser).
+    pub(crate) fn oj_start(&mut self) {}
+
+    /// Startup: a saved native lock exists: lock again before anything else is shown and reopen the OJ.
+    /// True when a native lock was resumed.
+    pub(crate) fn oj_resume_saved_lock(&mut self) -> bool {
+        false
+    }
+
+    /// True while the native lock is in force or being set up.
+    pub(crate) fn oj_active(&self) -> bool {
+        false
+    }
+}

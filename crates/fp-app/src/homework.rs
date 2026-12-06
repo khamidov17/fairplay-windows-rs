@@ -23,3 +23,11 @@ impl App {
         Answer::deny(query)
     }
 }
+
+impl App {
+    /// `Command::Forward` of the homework login and remember actions.
+    pub(crate) fn homework_forward(&mut self, _message: &fp_session::bridge::InMessage) {}
+
+    /// `Command::AbortHomeworkLogin`.
+    pub(crate) fn homework_abort(&mut self) {}
+}
