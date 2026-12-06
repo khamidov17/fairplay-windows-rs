@@ -14,7 +14,7 @@ use crate::ui::{self, Slot, Tool, ViewKind, toolbar_spec};
 use fp_modes::TabKind;
 use fp_session::site_browser::SiteEffect;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,7 +22,8 @@ use url::Url;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::Win32::Foundation::{
-    E_FAIL, E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    E_FAIL, E_POINTER, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
+    RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{FillRect, HDC, SetBkMode, SetTextColor, TRANSPARENT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -86,9 +87,13 @@ pub struct Shell {
     pub brain: RefCell<Box<dyn Brain>>,
     mode: RunMode,
     smoke: Cell<Smoke>,
+    start_health: RefCell<crate::browser_events::StartPageReadiness>,
     env: RefCell<Option<ICoreWebView2Environment>>,
     lifecycle: RefCell<BrowserLifecycle>,
     pending_controllers: Cell<u32>,
+    profile_ledger: RefCell<Option<Rc<crate::private_profiles::Ledger>>>,
+    profile_deletions: RefCell<Vec<Rc<crate::private_profiles::Deletion>>>,
+    profile_sweep: RefCell<VecDeque<String>>,
     pending_panes: RefCell<Vec<PendingPane>>,
     views: RefCell<Vec<Rc<View>>>,
     next_key: Cell<u32>,
@@ -105,7 +110,11 @@ pub struct Shell {
     me: RefCell<Weak<Shell>>,
     stage: Cell<&'static str>,
     application_surface: RefCell<Option<Arc<crate::surface::NativeSurface>>>,
+    private_nonce: String,
     application_buttons: RefCell<Vec<(HWND, fp_app::api::ToolbarButton)>>,
+    pending_popups: RefCell<HashMap<u32, crate::popup::PendingPopup>>,
+    popup_parents: RefCell<HashMap<u32, u32>>,
+    cancelled_popups: RefCell<BTreeSet<u32>>,
 }
 
 fn is_http(url: &str) -> bool {
@@ -142,6 +151,7 @@ impl Shell {
         show: bool,
     ) -> Result<Rc<Shell>> {
         unsafe {
+            let private_nonce = format!("{:?}", windows::Win32::System::Com::CoCreateGuid()?);
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             let class = WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
@@ -150,7 +160,7 @@ impl Shell {
                 lpszClassName: CLASS,
                 ..Default::default()
             };
-            if RegisterClassW(&class) == 0 {
+            if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return Err(Error::from_thread());
             }
             let hwnd = CreateWindowExW(
@@ -185,9 +195,13 @@ impl Shell {
                 brain: RefCell::new(brain),
                 mode,
                 smoke: Cell::new(Smoke::Start),
+                start_health: RefCell::new(crate::browser_events::StartPageReadiness::default()),
                 env: RefCell::new(None),
                 lifecycle: RefCell::new(BrowserLifecycle::default()),
                 pending_controllers: Cell::new(0),
+                profile_ledger: RefCell::new(None),
+                profile_deletions: RefCell::new(Vec::new()),
+                profile_sweep: RefCell::new(VecDeque::new()),
                 pending_panes: RefCell::new(Vec::new()),
                 views: RefCell::new(Vec::new()),
                 next_key: Cell::new(1),
@@ -204,7 +218,11 @@ impl Shell {
                 me: RefCell::new(Weak::new()),
                 stage: Cell::new("native window"),
                 application_surface: RefCell::new(None),
+                private_nonce,
                 application_buttons: RefCell::new(Vec::new()),
+                pending_popups: RefCell::new(HashMap::new()),
+                popup_parents: RefCell::new(HashMap::new()),
+                cancelled_popups: RefCell::new(BTreeSet::new()),
             });
             *shell.me.borrow_mut() = Rc::downgrade(&shell);
             SHELL.with(|slot| *slot.borrow_mut() = Rc::downgrade(&shell));
@@ -226,11 +244,16 @@ impl Shell {
     }
 
     pub fn lifecycle_settled(&self) -> bool {
+        self.poll_profile_deletions();
         self.lifecycle.borrow().settled() && self.pending_controllers.get() == 0
     }
 
     pub fn budget_expired(&self, budget: &mut crate::lifecycle::ShutdownBudget) -> bool {
         budget.expired(&self.lifecycle.borrow(), self.created.elapsed())
+    }
+
+    pub fn shutdown_budget(&self) -> crate::lifecycle::ShutdownBudget {
+        crate::lifecycle::ShutdownBudget::new(self.created.elapsed())
     }
 
     pub fn lifecycle_stage(&self) -> &'static str {
@@ -258,6 +281,13 @@ impl Shell {
     // ---------------------------------------------------------------- engine
 
     pub fn start_engine(self: &Rc<Self>, profile: &Profile) -> Result<()> {
+        let ledger = profile.ledger();
+        *self.profile_sweep.borrow_mut() = ledger
+            .names()
+            .into_iter()
+            .take(crate::private_profiles::SWEEP_BATCH)
+            .collect();
+        *self.profile_ledger.borrow_mut() = Some(ledger);
         self.stage.set("environment creation");
         let weak = Rc::downgrade(self);
         let options: ICoreWebView2EnvironmentOptions =
@@ -321,6 +351,7 @@ impl Shell {
         for p in pending {
             self.make_pane(p.parent, p.spec, p.done);
         }
+        self.sweep_next_profile();
         Ok(())
     }
 
@@ -343,11 +374,30 @@ impl Shell {
         };
         let id = self.next_pane.get();
         self.next_pane.set(id + 1);
-        let profile = if spec.params.private {
-            format!("{}{id}", spec.profile)
+        let popup_profile = self.view_by_key(spec.params.view).and_then(|view| {
+            self.pending_popups
+                .borrow()
+                .get(&view.brain_id)
+                .map(|popup| popup.profile.clone())
+        });
+        let private_owner = spec.params.private && popup_profile.is_none();
+        let profile = if let Some(profile) = popup_profile {
+            profile
+        } else if spec.params.private {
+            format!("fpv{}-{}-{id}", spec.params.view, self.private_nonce)
         } else {
             spec.profile.clone()
         };
+        if private_owner
+            && self
+                .profile_ledger
+                .borrow()
+                .as_ref()
+                .is_none_or(|ledger| ledger.add(&profile).is_err())
+        {
+            done(self, Err(Error::from(E_FAIL)));
+            return;
+        }
         let private = spec.params.private;
         let slot = Rc::new(RefCell::new(Some((spec, done))));
         let weak = Rc::downgrade(self);
@@ -411,10 +461,11 @@ impl Shell {
                 result
             }
         })();
-        if let Err(error) = started
-            && let Some((_, done)) = slot.borrow_mut().take()
-        {
-            done(self, Err(error));
+        if let Err(error) = started {
+            let callback = slot.borrow_mut().take();
+            if let Some((_, done)) = callback {
+                done(self, Err(error));
+            }
         }
     }
 
@@ -622,7 +673,7 @@ impl Shell {
             },
             policy,
             profile: if view.state.borrow().shared_profile {
-                "fairplay_shared".to_owned()
+                "Default".to_owned()
             } else {
                 format!("fpv{}", view.key)
             },
@@ -647,7 +698,20 @@ impl Shell {
                             view.active.set(0);
                         }
                         let url = url.or_else(|| view.state.borrow_mut().pending_url.take());
-                        if first && view.brain_id != 0 {
+                        let awaiting_popup =
+                            shell.pending_popups.borrow().contains_key(&view.brain_id);
+                        if first && awaiting_popup {
+                            let weak_shell = Rc::downgrade(shell);
+                            let weak_pane = Rc::downgrade(&pane);
+                            let child = view.brain_id;
+                            pane.when_scripts_ready(Box::new(move |ready| {
+                                if let (Some(shell), Some(pane)) =
+                                    (weak_shell.upgrade(), weak_pane.upgrade())
+                                {
+                                    shell.complete_popup(child, &pane, ready);
+                                }
+                            }));
+                        } else if first && view.brain_id != 0 {
                             shell.application_event(fp_app::api::Event::ViewReady {
                                 view: view.brain_id,
                             });
@@ -681,6 +745,107 @@ impl Shell {
         );
     }
 
+    fn poll_profile_deletions(&self) {
+        let pending = self.profile_deletions.borrow().clone();
+        for deletion in pending {
+            deletion.poll();
+        }
+        self.profile_deletions
+            .borrow_mut()
+            .retain(|deletion| !deletion.finished());
+    }
+
+    fn delete_profile(&self, profile: ICoreWebView2Profile, done: Box<dyn FnOnce(bool)>) {
+        let ledger = self.profile_ledger.borrow().clone();
+        let Some(ledger) = ledger else {
+            done(false);
+            return;
+        };
+        self.lifecycle.borrow_mut().cleanup_requested();
+        let weak = self.me.borrow().clone();
+        let deletion = crate::private_profiles::Deletion::start(
+            profile,
+            ledger,
+            Box::new(move |ok| {
+                if let Some(shell) = weak.upgrade() {
+                    shell.lifecycle.borrow_mut().cleanup_completed();
+                }
+                done(ok);
+            }),
+        );
+        self.profile_deletions.borrow_mut().push(deletion);
+    }
+
+    pub(crate) fn wipe_pane(&self, pane: &Rc<Pane>) {
+        if pane.close().is_err() {
+            return;
+        }
+        let weak = Rc::downgrade(pane);
+        self.delete_profile(
+            pane.profile(),
+            Box::new(move |ok| {
+                if let Some(pane) = weak.upgrade() {
+                    pane.mark_data_cleared(ok);
+                }
+                if !ok {
+                    eprintln!("Private browser profile cleanup will be retried on the next start.");
+                }
+            }),
+        );
+    }
+
+    fn sweep_next_profile(self: &Rc<Self>) {
+        if self.stopping.get() {
+            return;
+        }
+        let next = self.profile_sweep.borrow_mut().pop_front();
+        let Some(name) = next else {
+            return;
+        };
+        let Some(environment) = self.env.borrow().clone() else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        let result = (|| -> Result<()> {
+            let environment = environment.cast::<ICoreWebView2Environment10>()?;
+            unsafe {
+                let options = environment.CreateCoreWebView2ControllerOptions()?;
+                options.SetIsInPrivateModeEnabled(true)?;
+                options.SetProfileName(&HSTRING::from(name))?;
+                self.lifecycle.borrow_mut().controller_requested();
+                self.pending_controllers
+                    .set(self.pending_controllers.get() + 1);
+                let created = environment.CreateCoreWebView2ControllerWithOptions(self.hwnd, &options, &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |status, controller| {
+                    let Some(shell) = weak.upgrade() else { if let Some(controller) = controller { let _ = controller.Close(); } return Ok(()); };
+                    shell.controller_completed();
+                    let profile = status.and_then(|()| controller.as_ref().ok_or_else(|| Error::from(E_POINTER)).and_then(|controller| {
+                        controller.SetIsVisible(false)?;
+                        controller.CoreWebView2()?.cast::<ICoreWebView2_13>()?.Profile()
+                    }));
+                    if let Some(controller) = controller { let _ = controller.Close(); }
+                    match profile {
+                        Ok(profile) => {
+                            let weak = Rc::downgrade(&shell);
+                            shell.delete_profile(profile, Box::new(move |ok| {
+                                if !ok { eprintln!("An old private browser profile remains queued for cleanup."); }
+                                if let Some(shell) = weak.upgrade() { shell.sweep_next_profile(); }
+                            }));
+                        }
+                        Err(_) => shell.sweep_next_profile(),
+                    }
+                    Ok(())
+                })));
+                if created.is_err() {
+                    self.controller_completed();
+                }
+                created
+            }
+        })();
+        if result.is_err() {
+            self.sweep_next_profile();
+        }
+    }
+
     fn show_view(&self, view: &Rc<View>) {
         {
             let mut views = self.views.borrow_mut();
@@ -703,11 +868,33 @@ impl Shell {
 
     fn remove_view(self: &Rc<Self>, view: &Rc<View>, wipe: bool) {
         view.state.borrow_mut().closing = true;
+        let children: Vec<_> = self
+            .popup_parents
+            .borrow()
+            .iter()
+            .filter_map(|(child, parent)| (*parent == view.key).then_some(*child))
+            .collect();
+        for child in children {
+            if let Some(child_view) = self.view_by_brain(child) {
+                self.remove_view(&child_view, false);
+            } else {
+                self.cancelled_popups.borrow_mut().insert(child);
+                let request = self.pending_popups.borrow_mut().remove(&child);
+                drop(request);
+                self.popup_parents.borrow_mut().remove(&child);
+            }
+        }
+        let request = self.pending_popups.borrow_mut().remove(&view.brain_id);
+        drop(request);
+        self.popup_parents.borrow_mut().remove(&view.brain_id);
         let panes: Vec<_> = view.panes.borrow_mut().drain(..).collect();
         for pane in panes {
-            let _ = pane.close();
+            if wipe {
+                self.wipe_pane(&pane);
+            } else {
+                let _ = pane.close();
+            }
         }
-        let _ = wipe;
         view.destroy_controls();
         self.views.borrow_mut().retain(|v| v.key != view.key);
         self.layout();
@@ -1076,6 +1263,7 @@ impl Shell {
     pub fn install_application(
         self: &Rc<Self>,
         config: Arc<fp_app::config::AppConfig>,
+        native_relock: bool,
     ) -> std::result::Result<(), String> {
         let surface = Arc::new(crate::surface::NativeSurface::new(self.hwnd));
         let poster = fp_app::host::Poster::new();
@@ -1083,11 +1271,12 @@ impl Shell {
             .map_err(|error| error.to_string())?;
         let queue = crate::application::CommandQueue::default();
         let server_origin = fp_modes::file_access::origin(config.server_url());
-        let host = Arc::new(fp_app::host::Host::start_with(
+        let host = Arc::new(fp_app::host::Host::start_with_relock(
             ports,
             config,
             crate::application::command_sink(queue.clone()),
             &poster,
+            native_relock,
         ));
         *self.brain.borrow_mut() = Box::new(crate::application::ApplicationBrain::new(
             host,
@@ -1099,6 +1288,9 @@ impl Shell {
     }
 
     pub fn application_event(self: &Rc<Self>, event: fp_app::api::Event) {
+        if matches!(event, fp_app::api::Event::StartPageReady) && self.mode == RunMode::Normal {
+            crate::desktop::rendered();
+        }
         let host = self.brain.borrow().application();
         if let Some(host) = host {
             host.send(event);
@@ -1177,6 +1369,13 @@ impl Shell {
                 kind,
                 profile,
             } => {
+                if self.cancelled_popups.borrow_mut().remove(&view) {
+                    self.application_event(Event::ViewFailed {
+                        view,
+                        reason: "the popup owner closed".into(),
+                    });
+                    return;
+                }
                 let Some(rules) = self
                     .brain
                     .borrow()
@@ -1207,12 +1406,24 @@ impl Shell {
             UiCommand::CloseView { view, wipe } => {
                 if let Some(view) = self.view_by_brain(view) {
                     self.remove_view(&view, wipe);
+                } else {
+                    let request = self.pending_popups.borrow_mut().remove(&view);
+                    if request.is_some() {
+                        self.popup_parents.borrow_mut().remove(&view);
+                        self.cancelled_popups.borrow_mut().insert(view);
+                    }
+                    drop(request);
                 }
             }
             UiCommand::ShowView { view } => {
                 if let Some(view) = self.view_by_brain(view) {
-                    if let Some(pane) = view.main_pane() {
-                        let _ = pane.unpark();
+                    let failed = view.main_pane().is_some_and(|pane| pane.unpark().is_err());
+                    if failed {
+                        self.application_event(Event::ViewFailed {
+                            view: view.brain_id,
+                            reason: "browser could not resume".into(),
+                        });
+                        return;
                     }
                     view.state.borrow_mut().parked = false;
                     self.show_view(&view);
@@ -1225,10 +1436,20 @@ impl Shell {
             }
             UiCommand::ParkView { view } => {
                 if let Some(view) = self.view_by_brain(view) {
-                    for pane in view.panes.borrow().iter() {
-                        let _ = pane.park();
+                    let failed = view.panes.borrow().iter().any(|pane| pane.park().is_err());
+                    if failed {
+                        self.application_event(Event::ViewFailed {
+                            view: view.brain_id,
+                            reason: "browser could not be parked".into(),
+                        });
+                        return;
                     }
-                    view.state.borrow_mut().parked = true;
+                    {
+                        let mut state = view.state.borrow_mut();
+                        state.parked = true;
+                        state.bar.reset();
+                        state.bar_hide = None;
+                    }
                     self.hide_view_logically(&view);
                 }
             }
@@ -1263,10 +1484,50 @@ impl Shell {
                 }
             }
             UiCommand::ClearSiteData { view, keep_hosts } => {
-                if let Some(view) = self.view_by_brain(view) {
-                    for pane in view.panes.borrow().iter() {
-                        pane.clear_site_data(&keep_hosts);
+                if let Some(owner) = self.view_by_brain(view) {
+                    let panes: Vec<_> = owner.panes.borrow().iter().cloned().collect();
+                    if keep_hosts.is_empty() {
+                        let children: Vec<_> = self
+                            .popup_parents
+                            .borrow()
+                            .iter()
+                            .filter_map(|(child, parent)| (*parent == owner.key).then_some(*child))
+                            .collect();
+                        for child in children {
+                            if let Some(child) = self.view_by_brain(child) {
+                                self.remove_view(&child, false);
+                            }
+                        }
+                        if panes.is_empty() {
+                            self.application_event(Event::SiteDataCleared { view, ok: false });
+                        } else {
+                            let remaining = Rc::new(Cell::new(panes.len()));
+                            let successful = Rc::new(Cell::new(true));
+                            for pane in panes {
+                                let remaining = remaining.clone();
+                                let successful = successful.clone();
+                                let shell = Rc::downgrade(self);
+                                pane.clear_all(Box::new(move |ok| {
+                                    successful.set(successful.get() && ok);
+                                    remaining.set(remaining.get().saturating_sub(1));
+                                    if remaining.get() == 0
+                                        && let Some(shell) = shell.upgrade()
+                                    {
+                                        shell.application_event(Event::SiteDataCleared {
+                                            view,
+                                            ok: successful.get(),
+                                        });
+                                    }
+                                }));
+                            }
+                        }
+                    } else {
+                        for pane in panes {
+                            pane.clear_site_data(&keep_hosts);
+                        }
                     }
+                } else {
+                    self.application_event(Event::SiteDataCleared { view, ok: false });
                 }
             }
             UiCommand::ShowDialog { id, spec } => {
@@ -1326,18 +1587,17 @@ impl Shell {
                     .borrow()
                     .as_ref()
                     .is_some_and(|surface| !surface.locked())
+                    && Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "https" | "http"))
                 {
-                    if Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "https" | "http")) {
-                        unsafe {
-                            windows::Win32::UI::Shell::ShellExecuteW(
-                                Some(self.hwnd),
-                                w!("open"),
-                                &HSTRING::from(url),
-                                None,
-                                None,
-                                SW_SHOWNORMAL,
-                            );
-                        }
+                    unsafe {
+                        windows::Win32::UI::Shell::ShellExecuteW(
+                            Some(self.hwnd),
+                            w!("open"),
+                            &HSTRING::from(url),
+                            None,
+                            None,
+                            SW_SHOWNORMAL,
+                        );
                     }
                 }
             }
@@ -1349,6 +1609,32 @@ impl Shell {
             UiCommand::Quit { code } => self.finish(code),
             UiCommand::Log { channel, text } => eprintln!("[{channel}] {text}"),
         }
+    }
+
+    fn complete_popup(self: &Rc<Self>, child: u32, pane: &Rc<Pane>, ready: Result<()>) {
+        let request = self.pending_popups.borrow_mut().remove(&child);
+        let Some(mut request) = request else {
+            let _ = pane.close();
+            return;
+        };
+        let valid_parent = self
+            .view_by_key(request.parent_view)
+            .is_some_and(|parent| !parent.state.borrow().closing);
+        let result = if valid_parent {
+            ready.and_then(|()| request.bind(pane))
+        } else {
+            Err(Error::from(E_FAIL))
+        };
+        if result.is_ok() {
+            self.application_event(fp_app::api::Event::ViewReady { view: child });
+        } else {
+            let _ = pane.close();
+            self.application_event(fp_app::api::Event::ViewFailed {
+                view: child,
+                reason: "the popup could not attach to its owner".into(),
+            });
+        }
+        drop(request);
     }
 
     pub fn ask(self: &Rc<Self>, f: impl FnOnce(&mut dyn Brain) -> Vec<ShellCommand>) {
@@ -1599,6 +1885,13 @@ impl Shell {
     fn view_command(self: &Rc<Self>, view: &Rc<View>, command: ViewCommand) {
         match command {
             ViewCommand::Navigate(url) => {
+                if view.spec.loading_bar {
+                    let mut state = view.state.borrow_mut();
+                    state.bar.start();
+                    state.bar_hide = None;
+                    drop(state);
+                    self.layout();
+                }
                 if let Some(pane) = view.active_pane() {
                     let _ = pane.navigate(&url);
                 } else {
@@ -1901,6 +2194,27 @@ impl Shell {
             .active_pane()
             .is_some_and(|active| Rc::ptr_eq(&active, pane));
         match event {
+            PaneEvent::ApplicationPopup {
+                view: child,
+                request,
+            } => {
+                self.popup_parents.borrow_mut().insert(child, view.key);
+                let previous = self.pending_popups.borrow_mut().insert(child, request);
+                drop(previous);
+                self.ask(|_| Vec::new());
+            }
+            PaneEvent::ApplicationPopupFailed { view: child } => {
+                self.cancelled_popups.borrow_mut().insert(child);
+                self.application_event(fp_app::api::Event::ViewFailed {
+                    view: child,
+                    reason: "the popup request could not be deferred".into(),
+                });
+            }
+            PaneEvent::CloseRequested => {
+                self.application_event(fp_app::api::Event::ViewCloseRequested {
+                    view: view.brain_id,
+                });
+            }
             PaneEvent::NavigationStarted { url } => {
                 if view.kind == ViewKind::Site && is_active {
                     view.state.borrow_mut().full_address = url;
@@ -1917,6 +2231,7 @@ impl Shell {
             }
             PaneEvent::Verdict(verdict) => self.pane_verdict(&view, verdict),
             PaneEvent::Popup(verdict) => match verdict {
+                PopupVerdict::ApplicationChild { .. } => {}
                 PopupVerdict::SameView(url) => {
                     let _ = pane.navigate(&url);
                 }
@@ -2015,6 +2330,14 @@ impl Shell {
                 }
             }
             PaneEvent::Message { source, json } => self.pane_message(&view, source, json),
+            PaneEvent::Failed
+                if self.brain.borrow().application().is_some() && view.kind != ViewKind::Start =>
+            {
+                self.application_event(fp_app::api::Event::ProcessFailed {
+                    view: view.brain_id,
+                    kind: fp_app::api::ProcessFailure::Crashed,
+                });
+            }
             PaneEvent::Failed => match view.kind {
                 ViewKind::Start => self.fail(Error::from(E_FAIL)),
                 ViewKind::Site => self.set_message(&view, ui::SITE_FAILED, true),
@@ -2091,6 +2414,13 @@ impl Shell {
         self.update_history_buttons(view);
         match view.kind {
             ViewKind::Start => {
+                let healthy = self
+                    .start_health
+                    .borrow_mut()
+                    .navigation_completed(success, &url, &title);
+                if healthy {
+                    self.application_event(fp_app::api::Event::StartPageReady);
+                }
                 if self.mode != RunMode::Normal && self.smoke.get() == Smoke::Start {
                     // waits for the page's own ready message
                 }
@@ -2133,6 +2463,10 @@ impl Shell {
                 };
                 match message {
                     pages::StartMsg::Ready => {
+                        let healthy = self.start_health.borrow_mut().script_ready(&source);
+                        if healthy {
+                            self.application_event(fp_app::api::Event::StartPageReady);
+                        }
                         self.refresh_start();
                         self.smoke_start_ready(view);
                     }
@@ -2220,6 +2554,12 @@ impl Shell {
                     self.finish(1);
                     return;
                 }
+                #[cfg(test)]
+                if !pane.security_settings_match().unwrap_or(false) {
+                    eprintln!("Smoke: browser settings do not match the required policy.");
+                    self.finish(1);
+                    return;
+                }
                 println!("FAIRPLAY_SMOKE site browser opened the local page");
                 self.smoke.set(Smoke::Reuse);
                 SMOKE_PANE.with(|c| c.set(pane.id));
@@ -2273,21 +2613,34 @@ impl Shell {
     }
 
     pub fn close_everything(&self) {
+        self.profile_sweep.borrow_mut().clear();
+        let pending = std::mem::take(&mut *self.pending_popups.borrow_mut());
+        drop(pending);
+        let children = std::mem::take(&mut *self.popup_parents.borrow_mut());
         crate::app_dialog::close_all();
-        for dialog in self.dialogs.borrow_mut().drain(..) {
+        let dialogs = std::mem::take(&mut *self.dialogs.borrow_mut());
+        for dialog in dialogs {
             dialog.destroy();
         }
+        let mut private = Vec::new();
         for view in self.views() {
             let panes: Vec<_> = view.panes.borrow_mut().drain(..).collect();
             for pane in panes {
                 let _ = pane.close();
+                if !view.state.borrow().shared_profile && !children.contains_key(&view.brain_id) {
+                    private.push(pane);
+                }
             }
             view.destroy_controls();
         }
         self.views.borrow_mut().clear();
+        for pane in private {
+            self.wipe_pane(&pane);
+        }
     }
 
     fn on_tick(self: &Rc<Self>) {
+        self.poll_profile_deletions();
         if self.stopping.get() {
             return;
         }
@@ -2301,20 +2654,34 @@ impl Shell {
             }
         }
         self.ask(|b| b.tick());
+        let expired: Vec<_> = self
+            .pending_popups
+            .borrow()
+            .iter()
+            .filter_map(|(child, request)| request.expired().then_some(*child))
+            .collect();
+        for child in expired {
+            let request = self.pending_popups.borrow_mut().remove(&child);
+            drop(request);
+            self.application_event(fp_app::api::Event::ViewFailed {
+                view: child,
+                reason: "popup creation timed out".into(),
+            });
+        }
         if self.brain.borrow().application().is_some() {
             let mut processes = std::collections::BTreeSet::new();
-            if let Some(environment) = self.env.borrow().as_ref() {
-                if let Ok(environment) = environment.cast::<ICoreWebView2Environment8>() {
-                    unsafe {
-                        if let Ok(infos) = environment.GetProcessInfos() {
-                            let mut count = 0;
-                            if infos.Count(&mut count).is_ok() {
-                                for index in 0..count.min(256) {
-                                    if let Ok(info) = infos.GetValueAtIndex(index) {
-                                        let mut pid = 0;
-                                        if info.ProcessId(&mut pid).is_ok() && pid > 0 {
-                                            processes.insert(pid as u32);
-                                        }
+            if let Some(environment) = self.env.borrow().as_ref()
+                && let Ok(environment) = environment.cast::<ICoreWebView2Environment8>()
+            {
+                unsafe {
+                    if let Ok(infos) = environment.GetProcessInfos() {
+                        let mut count = 0;
+                        if infos.Count(&mut count).is_ok() {
+                            for index in 0..count.min(256) {
+                                if let Ok(info) = infos.GetValueAtIndex(index) {
+                                    let mut pid = 0;
+                                    if info.ProcessId(&mut pid).is_ok() && pid > 0 {
+                                        processes.insert(pid as u32);
                                     }
                                 }
                             }
@@ -2331,17 +2698,17 @@ impl Shell {
                 });
             }
         }
-        if let Some(surface) = self.application_surface.borrow().clone() {
-            if let Some(view) = self.top_view() {
-                let blocking = surface.blocking();
-                let next = blocking.map(|body| Overlay {
-                    title: "Check this PC".into(),
-                    body,
-                    buttons: Vec::new(),
-                });
-                if view.state.borrow().overlay != next {
-                    self.set_overlay(&view, next);
-                }
+        if let Some(surface) = self.application_surface.borrow().clone()
+            && let Some(view) = self.top_view()
+        {
+            let blocking = surface.blocking();
+            let next = blocking.map(|body| Overlay {
+                title: "Check this PC".into(),
+                body,
+                buttons: Vec::new(),
+            });
+            if view.state.borrow().overlay != next {
+                self.set_overlay(&view, next);
             }
         }
         let now = Instant::now();
@@ -2574,3 +2941,7 @@ unsafe extern "system" fn edit_proc(
 pub fn current() -> Option<Rc<Shell>> {
     SHELL.with(|slot| slot.borrow().upgrade())
 }
+
+#[cfg(test)]
+#[path = "shell_popup_tests.rs"]
+mod popup_tests;

@@ -105,3 +105,14 @@ pub fn windows_ports(external: External, setup: WindowsSetup) -> Result<Ports, S
         exam_desktop: Arc::new(WindowsExamDesktopLink),
     })
 }
+
+pub fn restore_shell_and_machine(lease: &fp_windows::runtime::ApplicationLease) -> bool {
+    let log = crate::events::null_log();
+    let desktop = WindowsDesktopHost::detect();
+    let machine = MachinePolicy::new(
+        lease.directory().to_path_buf(),
+        Arc::new(WindowsMachineBackend),
+        log.clone(),
+    );
+    crate::restore::restore_shell_and_machine(lease.directory(), &desktop, &machine, &*log)
+}

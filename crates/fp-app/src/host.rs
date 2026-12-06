@@ -99,6 +99,16 @@ impl Host {
 
     /// As `start`, with a `Poster` the ports' callbacks already hold.
     pub fn start_with(ports: Ports, config: Arc<AppConfig>, sink: Sink, poster: &Poster) -> Host {
+        Self::start_with_relock(ports, config, sink, poster, false)
+    }
+
+    pub fn start_with_relock(
+        ports: Ports,
+        config: Arc<AppConfig>,
+        sink: Sink,
+        poster: &Poster,
+        relock: bool,
+    ) -> Host {
         let (events, pending_events) = mpsc::channel();
         let shared = Arc::new(Shared {
             app: Mutex::new(App::new(config, ports)),
@@ -133,7 +143,12 @@ impl Host {
             stop_ticker,
             threads: Mutex::new(threads),
         };
-        host.shared.run(|app| app.start());
+        host.shared.run(|app| {
+            if relock {
+                app.request_native_relock();
+            }
+            app.start();
+        });
         *host
             .shared
             .recording
@@ -351,6 +366,7 @@ fn ticker(shared: Arc<Shared>, stop: mpsc::Receiver<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::LockHost;
     use crate::testkit::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
@@ -364,6 +380,10 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_relock(false)
+    }
+
+    fn fixture_with_relock(relock: bool) -> Fixture {
         let net = FakeTransport::default();
         let lock = FakeLock::default();
         let helper = FakeHelper::default();
@@ -385,7 +405,7 @@ mod tests {
         let sink_got = got.clone();
         let sink: Sink = Arc::new(move |commands| sink_got.lock().unwrap().extend(commands));
         Fixture {
-            host: Host::start(ports, config(), sink),
+            host: Host::start_with_relock(ports, config(), sink, &Poster::new(), relock),
             got,
             lock,
             helper,
@@ -399,6 +419,20 @@ mod tests {
             assert!(Instant::now() < end, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn host_applies_native_relock_intent_before_startup() {
+        let f = fixture_with_relock(true);
+        assert!(f.lock.is_locked());
+        assert_eq!(f.helper.0.lock().unwrap().native_armed, 1);
+        assert!(
+            !f.got
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, UiCommand::ShowStart { .. }))
+        );
     }
 
     #[test]
@@ -453,6 +487,7 @@ mod tests {
         assert!(!f.host.external_scheme(77, "mailto:x@y.z"));
         assert!(matches!(
             f.host.navigation_starting(&NavInfo {
+                kind: fp_core::connect::scope::NavigationKind::Link,
                 view: 77,
                 nav_id: 1,
                 url: "https://a.b/".into(),

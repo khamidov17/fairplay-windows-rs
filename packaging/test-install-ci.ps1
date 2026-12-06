@@ -15,8 +15,11 @@ $data = Join-Path $local "FairPlay"
 $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FairPlay.Exam"
 $protocol = "HKCU:\Software\Classes\fairplay"
 $shortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "FairPlay.lnk"
-foreach ($path in @($root, $key, $protocol, $shortcut)) {
+foreach ($path in @($root, $key, $protocol, $shortcut, "HKCU:\Software\FairPlay\NativeLock", "HKCU:\Software\FairPlay-Dev\NativeLock")) {
     if (Test-Path -LiteralPath $path) { throw "Refusing to overwrite an existing installation: $path" }
+}
+foreach ($name in @("locked.marker", "prelock.marker", "exam-active.marker", "native-lock.dat", "native-lock.dev.dat")) {
+    if (Test-Path -LiteralPath (Join-Path $data $name)) { throw "Refusing to test with existing exam state: $name" }
 }
 $evidence = Join-Path $repo "out/validation/install-ci.json"
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $evidence), $data | Out-Null

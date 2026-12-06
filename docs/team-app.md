@@ -8,6 +8,12 @@ here. The shell has no policy of its own.
 Status of this document: the API section is the contract (written first so the shell can code against it). The
 rest is filled in as the implementation lands; see "What is done" at the end.
 
+## Round 8 verified status
+
+This document's lifecycle descriptions are architecture contracts, not evidence that every path is complete. The normal shell now creates the real `Host`; app flows have portable fake-port tests, and Windows Host/WebView2, recovery, installer and updater tests are wired into CI. Current execution evidence and remaining blockers are in `PROGRESS.md` and `docs/round-8-{app,shell,review,updater}.md`.
+
+The watchdog restores protected policy/accessibility plus shell/machine state after owner death and can relaunch the pinned parent image with a generation-bound restart latch. Separate-desktop supervision is connected to production entry. Both await current Windows runtime acceptance. Source recovery differs by mode: native OJ resumes durable locks, managed mode reports its interrupted attempt, and Connect/generic replay pending leave and clean retained state; the source apps do not persist a live Connect attempt for automatic relock. Source-backed component tests do not establish full application, Windows hardware or SSO acceptance. The validation installer has no production embedded configuration.
+
 ## 1. How the shell uses it
 
 ```rust

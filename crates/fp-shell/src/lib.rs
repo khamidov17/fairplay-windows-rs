@@ -10,15 +10,14 @@ pub mod policy;
 pub mod preview;
 pub mod ui;
 
-#[cfg(any(windows, test))]
-mod lifecycle;
+pub mod lifecycle;
 #[cfg(windows)]
 pub mod native_dialog;
 
 pub mod navigation;
 
 #[cfg(windows)]
-mod profile;
+pub mod profile;
 
 #[cfg(windows)]
 mod dialogs;
@@ -43,3 +42,12 @@ mod browser_windows;
 
 #[cfg(windows)]
 mod download_file;
+
+#[cfg(windows)]
+mod popup;
+
+#[cfg(windows)]
+mod desktop;
+
+#[cfg(windows)]
+mod private_profiles;

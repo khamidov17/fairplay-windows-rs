@@ -1,20 +1,13 @@
-"""Run every real-server exam flow of the Rust app, over plain HTTP and certificate-verified HTTPS.
+"""Run portable Rust exam flows against copied FairPlay servers over loopback HTTP(S).
 
-    python tools/e2e-all.py --source <fairplay checkout> [--target-dir target] [--no-build]
-
-Builds the three drivers (`fp-harness` bins) unless --no-build, then for each scheme starts an unmodified copy of the
-FairPlay server (`<source>/server/app`, a fake DKU OJ on a loopback port, generated test CA for HTTPS) and runs:
-
-  connect + native OJ + generic external + update + pinned-TLS flows   (tools/server-e2e.py, tools/e2e_flows.py)
-  managed exam flows                                                   (tools/managed-server-e2e.py)
-
-Exit status 0 only when every assertion passed. The report (counts per scheme) is out/e2e-all-*/report.json.
-Needs Python 3.11+ with tools/server-e2e-requirements.txt (the subset of server/requirements.txt the server needs).
+The DKU OJ endpoint is a local stand-in; Windows effects remain simulated.
+Evidence is written under out/e2e-all-* without modifying the source checkout.
 """
 import argparse
-import base64
 import importlib.util
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +27,47 @@ def load(name, filename):
     return module
 
 
+def schemes(value):
+    values = value.split(",")
+    if not values or len(values) > 2 or len(set(values)) != len(values) or any(v not in {"http", "https"} for v in values):
+        raise argparse.ArgumentTypeError("schemes must be http, https, or http,https without duplicates")
+    return values
+
+
+def profile(value):
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", value):
+        raise argparse.ArgumentTypeError("invalid Cargo profile")
+    return "dev" if value == "debug" else value
+
+
+def workspace_path(value, label):
+    path = Path(value).resolve()
+    if not path.is_relative_to(ROOT.resolve()) or path == ROOT.resolve():
+        raise ValueError(f"{label} must remain inside the workspace")
+    return path
+
+
+def source_guard(source):
+    source = source.resolve()
+
+    def guard(event, args):
+        paths = ()
+        if event == "open":
+            mode, flags = args[1], args[2]
+            if (isinstance(mode, str) and any(c in mode for c in "wax+")) or (isinstance(flags, int) and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)):
+                paths = args[:1]
+        elif event in {"os.rename", "os.link"}:
+            paths = args[:2]
+        elif event == "os.symlink":
+            paths = args[1:2]
+        elif event in {"os.remove", "os.rmdir", "os.mkdir", "os.chmod", "os.utime", "os.truncate"}:
+            paths = args[:1]
+        for value in paths:
+            if isinstance(value, (str, bytes, os.PathLike)) and Path(os.fsdecode(value)).resolve().is_relative_to(source):
+                raise PermissionError("fixture source checkout is read-only")
+    return guard
+
+
 def server_keys():
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -44,61 +78,85 @@ def server_keys():
             "signing_public": seed.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)}
 
 
-def main():
+def build_command(target, build_profile):
+    configured = os.environ.get("CARGO")
+    if configured:
+        cargo = configured
+    elif os.environ.get("CARGO_HOME"):
+        cargo = str(Path(os.environ["CARGO_HOME"]) / "bin" / ("cargo.exe" if sys.platform == "win32" else "cargo"))
+    else:
+        cargo = "cargo"
+    return [cargo, "build", "--locked", "-p", "fp-harness", "--bins", "--profile", build_profile, "--target-dir", str(target)]
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path, required=True)
-    parser.add_argument("--target-dir", type=Path, default=None, help="cargo target directory (default: target, or CARGO_TARGET_DIR)")
-    parser.add_argument("--profile", default="debug")
+    parser.add_argument("--target-dir", type=Path, default=None)
+    parser.add_argument("--profile", type=profile, default="dev")
     parser.add_argument("--no-build", action="store_true")
-    parser.add_argument("--schemes", default="http,https")
-    args = parser.parse_args()
+    parser.add_argument("--schemes", type=schemes, default=schemes("http,https"))
+    args = parser.parse_args(argv)
+    source = args.source.resolve()
+    if not all((source / "server" / name).is_dir() for name in ("app", "tools")):
+        parser.error("source must contain server/app and server/tools")
+    try:
+        target = workspace_path(args.target_dir or os.environ.get("CARGO_TARGET_DIR") or ROOT / "target", "target directory")
+        out = workspace_path(ROOT / "out", "evidence directory")
+        if target.is_relative_to(source) or out.is_relative_to(source):
+            raise ValueError("build output and evidence must not be inside the read-only source checkout")
+    except ValueError as error:
+        parser.error(str(error))
     if shutil.disk_usage(ROOT).free < 2 * 1024 ** 3:
         raise SystemExit("fewer than 2 GiB free; e2e stopped")
-    import os
-    target = args.target_dir or Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
-    suffix = ".exe" if sys.platform == "win32" else ""
     if not args.no_build:
-        cargo = os.environ.get("CARGO", "cargo")
-        subprocess.run([cargo, "build", "--locked", "-p", "fp-harness", "--bins"] + (["--release"] if args.profile == "release" else []), cwd=ROOT, check=True)
-    harness = target / args.profile / ("fp-harness" + suffix)
-    for name in ("fp-harness", "connect-driver", "managed-driver", "flow-driver"):
-        if not (target / args.profile / (name + suffix)).is_file():
-            raise SystemExit(f"missing driver {name}; build with: cargo build -p fp-harness --bins")
-    flows, managed, fake = load("e2e_flows_main", "e2e_flows.py"), load("managed_server_e2e", "managed-server-e2e.py"), None
-    import e2e_fake_oj as fake
-    out = ROOT / "out"
+        subprocess.run(build_command(target, args.profile), cwd=ROOT, check=True)
+    binary_profile = "debug" if args.profile == "dev" else args.profile
+    suffix = ".exe" if sys.platform == "win32" else ""
+    drivers = {name: target / binary_profile / (name + suffix) for name in ("fp-harness", "connect-driver", "managed-driver", "flow-driver")}
+    for name, binary in drivers.items():
+        if not binary.is_file():
+            raise SystemExit(f"missing driver {name}; build fp-harness --bins for profile {args.profile}")
+    audit = load("fairplay_e2e_audit", "local-server.py")
+    sys.addaudithook(audit.loopback_only)
+    sys.addaudithook(source_guard(source))
+    flows = load("e2e_flows_main", "e2e_flows.py")
+    managed = load("managed_server_e2e", "managed-server-e2e.py")
+    fake = flows.fake
     out.mkdir(exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="e2e-all-", dir=out))
     report = {"scope": "real unmodified FairPlay server (copied), Rust logic crates, Win32 effects faked; Python HTTP(S) transport; DKU OJ is a harness stand-in", "results": {}}
     failed = False
     try:
-        for scheme in args.schemes.split(","):
-            counts = {}
+        for scheme in args.schemes:
+            counts = report["results"][scheme] = {}
             for kind in ("flows", "managed"):
-                started = time.time()
-                oj = None
-                fixture = None
+                started = time.monotonic()
+                oj = fixture = None
                 try:
                     if kind == "flows":
                         oj = fake.FakeOj()
                         oj.start_serving()
                         app_files = folder / f"{scheme}-appfiles"
                         sha, _ = flows.build_app_files(app_files)
-                        fixture = flows.FlowFixture(args.source.resolve(), harness, folder / f"{scheme}-flows", scheme, oj, server_keys(), app_files, sha)
+                        fixture = flows.FlowFixture(source, drivers["fp-harness"], folder / f"{scheme}-flows", scheme, oj, server_keys(), app_files, sha)
                     else:
-                        fixture = managed.ManagedFixture(args.source.resolve(), target / args.profile / ("managed-driver" + suffix), folder / f"{scheme}-managed", scheme)
+                        fixture = managed.ManagedFixture(source, drivers["managed-driver"], folder / f"{scheme}-managed", scheme)
                     counts[kind] = len(fixture.run())
-                except BaseException as error:
+                except Exception as error:
                     failed = True
                     counts[kind] = f"FAILED: {type(error).__name__}: {error}"
                     print(f"FAIL {scheme} {kind}: {error}\n{traceback.format_exc()}", flush=True)
                 finally:
-                    if fixture is not None:
-                        fixture.stop()
-                    if oj is not None:
-                        oj.stop()
-                print(f"== {scheme} {kind}: {counts[kind]} assertions in {time.time() - started:.0f}s", flush=True)
-            report["results"][scheme] = counts
+                    for resource in (fixture, oj):
+                        if resource is not None:
+                            try:
+                                resource.stop()
+                            except Exception as error:
+                                failed = True
+                                previous = counts.get(kind, "interrupted")
+                                counts[kind] = f"FAILED: cleanup {type(error).__name__}: {error}; prior result: {previous}"
+                print(f"== {scheme} {kind}: {counts[kind]} assertions in {time.monotonic() - started:.0f}s", flush=True)
     finally:
         (folder / "report.json").write_text(json.dumps(report, indent=2))
         print(f"Evidence: {folder}", flush=True)

@@ -15,9 +15,14 @@
 param(
     [string]$RealPackage = "out/packaging",
     [string]$BuildProfile = "dist",
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$SkipBinaryBuild
 )
 $ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+if ($env:GITHUB_ACTIONS -ne "true" -or $env:RUNNER_OS -ne "Windows") {
+    throw "This updater test is restricted to disposable GitHub Windows runners."
+}
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 $validation = Join-Path $repo "out/validation"
@@ -53,10 +58,11 @@ function Reset-Machine {
     Stop-App
     if (Test-Path -LiteralPath (Join-Path $root "Uninstall.exe")) {
         $p = Start-Process -FilePath (Join-Path $root "Uninstall.exe") -ArgumentList "--uninstall", "--quiet" -PassThru
-        $p.WaitForExit(60000) | Out-Null
-        Wait-Until { -not (Test-Path -LiteralPath $root) } 30 | Out-Null
+        if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "Uninstaller exceeded its deadline." }
+        if ($p.ExitCode -ne 0) { throw "Uninstaller returned $($p.ExitCode)." }
+        if (-not (Wait-Until { -not (Test-Path -LiteralPath $root) } 30)) { throw "Uninstaller left the application folder behind." }
     }
-    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $root) { throw "Test installation remains without a usable uninstaller." }
 }
 function Start-FeedServer([string]$dir, [int]$port, [string[]]$extra = @()) {
     Stop-FeedServer
@@ -86,6 +92,13 @@ function Tree-Hash([string]$dir) {
 }
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FairPlay.Exam"
 $startMenu = Join-Path ([Environment]::GetFolderPath("Programs")) "FairPlay.lnk"
+$desktopShortcut = Join-Path ([Environment]::GetFolderPath("Desktop")) "FairPlay.lnk"
+foreach ($path in @($root, $uninstallKey, $startMenu, $desktopShortcut, "HKCU:\Software\Classes\fairplay", "HKCU:\Software\FairPlay\NativeLock", "HKCU:\Software\FairPlay-Dev\NativeLock")) {
+    if (Test-Path -LiteralPath $path) { throw "Refusing to overwrite an existing installation: $path" }
+}
+foreach ($name in @("locked.marker", "prelock.marker", "exam-active.marker", "native-lock.dat", "native-lock.dev.dat", "update-state.json", "update-answer.json", "probe.log", "sentinel")) {
+    if (Test-Path -LiteralPath (Join-Path $data $name)) { throw "Refusing to overwrite existing data: $name" }
+}
 
 try {
     Reset-Machine
@@ -128,10 +141,13 @@ try {
             Set-Content -LiteralPath (Join-Path $extra "probe.json") -Value (@{ version = $version; behavior = $spec[1] } | ConvertTo-Json -Compress) -Encoding ascii
             $buildArgs = @{ Version = $version; ShellPackage = "fp-update"; ShellBin = "fp-update-probe"
                             WatchdogPackage = "fp-watchdog"; WatchdogBin = "fairplay-watchdog-development"
-                            ExtraFiles = @((Join-Path $extra "probe.json")); Out = "out/probe/$version"; BuildProfile = $BuildProfile }
+                            ExtraFiles = @((Join-Path $extra "probe.json")); Out = "out/probe/$version"; BuildProfile = $BuildProfile
+                            SkipBuild = $SkipBinaryBuild; SkipVelopack = $true }
             if (Test-Path -LiteralPath $bootstrapper) { $buildArgs.BootstrapperPath = $bootstrapper }
             & (Join-Path $PSScriptRoot "build.ps1") @buildArgs | Out-Null
             if (-not $?) { throw "build.ps1 failed for probe $version" }
+            python -B (Join-Path $PSScriptRoot "test/make-probe-feed.py") --app (Join-Path $probeRoot "$version/app") --out (Join-Path $probeRoot "$version/velopack") --version $version
+            if ($LASTEXITCODE -ne 0) { throw "Fixture feed creation failed for $version" }
             if (-not (Test-Path -LiteralPath $bootstrapper)) { $bootstrapper = Join-Path $repo "out/probe/$version/cache/MicrosoftEdgeWebview2Setup.exe" }
         }
     }
@@ -143,7 +159,7 @@ try {
     Start-FeedServer (Feed "0.9.2") 18092
     $code = Run-Probe @("--update-once")
     Check "update: the old app handed over (exit 0)" ($code -eq 0) "exit $code"
-    $applied = Wait-Until { (Installed-Version) -eq "0.9.2" -and (Journal) -and (Journal).state -eq "confirmed" } 90
+    $applied = Wait-Until { (Installed-Version) -eq "0.9.2" -and (Journal) -and (Journal).state -eq "confirmed" -and -not (Test-Path -LiteralPath (Join-Path $root "previous")) -and -not (Test-Path -LiteralPath (Join-Path $root "staging")) } 90
     Check "update: 0.9.2 is current and confirmed healthy" $applied "version '$(Installed-Version)', journal '$((Journal) | ConvertTo-Json -Compress)'"
     $log = Probe-Log
     Check "update: probe log shows check, stage, apply, first start, health" ($log -match "found 0\.9\.2" -and $log -match "staged 0\.9\.2" -and $log -match "helper started" -and $log -match "first start of 0\.9\.2" -and $log -match "health confirmed") ($log -replace "`r?`n", " | ")
@@ -197,7 +213,7 @@ try {
 
     # 8. After the lock is gone the same update works (0.9.2 -> 0.9.4).
     $code = Run-Probe @("--update-once")
-    $applied = Wait-Until { (Installed-Version) -eq "0.9.4" -and (Journal) -and (Journal).state -eq "confirmed" } 90
+    $applied = Wait-Until { (Installed-Version) -eq "0.9.4" -and (Journal) -and (Journal).state -eq "confirmed" -and -not (Test-Path -LiteralPath (Join-Path $root "previous")) -and -not (Test-Path -LiteralPath (Join-Path $root "staging")) } 90
     Check "update 2: 0.9.4 applied after the lock ended" $applied "exit $code, version '$(Installed-Version)'"
     Stop-FeedServer
     Stop-App

@@ -160,6 +160,7 @@ fn install_flow(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
     };
     let now = unix_now();
     let installed = {
+        let _gate = fp_windows::lock_marker::OperationGuard::acquire(&env.layout.data_dir())?;
         let mut services = InstallServices {
             registry: &mut env.registry,
             shortcuts: env.shortcuts.as_ref(),
@@ -313,6 +314,7 @@ fn finish_uninstall(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
 }
 
 fn do_uninstall(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
+    let _gate = fp_windows::lock_marker::OperationGuard::acquire(&env.layout.data_dir())?;
     let activity = MarkerActivity {
         data_dir: env.layout.data_dir(),
     };
@@ -441,15 +443,41 @@ mod tests {
         let mut env = env_in(&base, setup, Box::new(HasWebView), messages.clone());
         // data of the "old" app that must survive
         fs::create_dir_all(env.layout.data_dir()).unwrap();
-        fs::write(env.layout.data_dir().join("native-lock.dat"), b"sealed").unwrap();
+        fs::write(env.layout.data_dir().join("offline-answer.dat"), b"sealed").unwrap();
         env.registry
             .set(
-                r"Software\FairPlay\NativeLock",
+                r"Software\FairPlay\Preferences",
                 Some("state"),
                 &Value::Str("counters".into()),
             )
             .unwrap();
 
+        let native = env.layout.data_dir().join("native-lock.dat");
+        fs::write(&native, b"protected saved lock").unwrap();
+        assert_eq!(run_with(&mut env, &[]), 1);
+        assert!(!env.layout.main_exe().exists());
+        assert_eq!(fs::read(&native).unwrap(), b"protected saved lock");
+        fs::remove_file(native).unwrap();
+        let key = r"Software\FairPlay\NativeLock";
+        env.registry
+            .set(key, Some("state"), &Value::Str("saved native lock".into()))
+            .unwrap();
+        assert_eq!(run_with(&mut env, &[]), 1);
+        assert!(!env.layout.main_exe().exists());
+        assert_eq!(
+            env.registry
+                .get_string(key, Some("state"))
+                .unwrap()
+                .as_deref(),
+            Some("saved native lock")
+        );
+        env.registry
+            .set(key, Some("state"), &Value::Dword(0))
+            .unwrap();
+        assert_eq!(run_with(&mut env, &[]), 1);
+        assert!(!env.layout.main_exe().exists());
+        env.registry.delete_tree(key).unwrap();
+        messages.0.borrow_mut().clear();
         assert_eq!(run_with(&mut env, &[]), 0, "{:?}", messages.0.borrow());
         let l = env.layout.clone();
         assert_eq!(fs::read_to_string(l.main_exe()).unwrap(), "shell 0.9.0");
@@ -475,12 +503,12 @@ mod tests {
         assert!(!l.start_menu_shortcut().exists() && !l.desktop_shortcut().exists());
         assert!(!registry_plan::protocol_is_ours(&env.registry, &l.main_exe()).unwrap());
         assert_eq!(
-            fs::read(l.data_dir().join("native-lock.dat")).unwrap(),
+            fs::read(l.data_dir().join("offline-answer.dat")).unwrap(),
             b"sealed"
         );
         assert_eq!(
             env.registry
-                .get_string(r"Software\FairPlay\NativeLock", Some("state"))
+                .get_string(r"Software\FairPlay\Preferences", Some("state"))
                 .unwrap()
                 .as_deref(),
             Some("counters")
@@ -539,6 +567,30 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("locked for an exam"))
         );
+        env.registry.delete_prefix().unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installer_and_uninstaller_respect_live_exam_operation_guard() {
+        let base = scratch("operation-gate");
+        let setup = build_setup(&base, "0.9.0", false);
+        let messages = Recorder::default();
+        let mut env = env_in(&base, setup, Box::new(HasWebView), messages);
+        let guard =
+            fp_windows::lock_marker::OperationGuard::acquire(&env.layout.data_dir()).unwrap();
+        assert_eq!(run_with(&mut env, &[]), 1);
+        assert!(!env.layout.main_exe().exists());
+        drop(guard);
+        assert_eq!(run_with(&mut env, &[]), 0);
+        let guard =
+            fp_windows::lock_marker::OperationGuard::acquire(&env.layout.data_dir()).unwrap();
+        let uninstall = ["--uninstall".into(), "--quiet".into()];
+        assert_eq!(run_with(&mut env, &uninstall), 1);
+        assert!(env.layout.main_exe().is_file());
+        drop(guard);
+        assert_eq!(run_with(&mut env, &uninstall), 0);
+        assert!(!env.layout.main_exe().exists());
         env.registry.delete_prefix().unwrap();
         let _ = fs::remove_dir_all(&base);
     }

@@ -72,9 +72,18 @@ impl KeyboardPort for WindowsKeyboard {
     }
 
     fn stop(&mut self) {
-        if let Some(mut hook) = self.hook.take() {
-            let _ = hook.stop();
+        self.stop_confirmed();
+    }
+
+    fn stop_confirmed(&mut self) -> bool {
+        let Some(mut hook) = self.hook.take() else {
+            return true;
+        };
+        if hook.stop().is_err() {
+            self.hook = Some(hook);
+            return false;
         }
+        true
     }
 }
 

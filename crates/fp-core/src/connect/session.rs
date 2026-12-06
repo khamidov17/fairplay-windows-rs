@@ -393,7 +393,9 @@ impl<S: PendingLeaveStore> ConnectSession<S> {
         self.active.as_ref().and_then(|active| active.run.status())
     }
     pub fn status_received_at(&self) -> Option<Duration> {
-        self.active.as_ref().and_then(|active| active.run.status_received_at())
+        self.active
+            .as_ref()
+            .and_then(|active| active.run.status_received_at())
     }
     pub fn allowed(&self) -> &[String] {
         self.active

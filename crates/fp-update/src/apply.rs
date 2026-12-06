@@ -116,14 +116,28 @@ pub struct MarkerActivity {
 
 impl ExamActivity for MarkerActivity {
     fn context(&self) -> UpdateContext {
-        let locked = [crate::paths::LOCK_MARKER, crate::paths::PRELOCK_MARKER]
+        let locked = [
+            crate::paths::LOCK_MARKER,
+            crate::paths::PRELOCK_MARKER,
+            crate::paths::ACTIVE_EXAM_MARKER,
+            "native-lock.dat",
+            "native-lock.dev.dat",
+        ]
+        .into_iter()
+        .any(|name| {
+            !matches!(
+                fs::symlink_metadata(self.data_dir.join(name)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+            )
+        });
+        #[cfg(windows)]
+        let locked = locked
+            || [
+                r"Software\FairPlay\NativeLock",
+                r"Software\FairPlay-Dev\NativeLock",
+            ]
             .into_iter()
-            .any(
-                |name| match fs::symlink_metadata(self.data_dir.join(name)) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    _ => true,
-                },
-            );
+            .any(|key| fp_windows::native_store::saved_registry_state(key).unwrap_or(true));
         UpdateContext {
             installed: true,
             locked,
@@ -231,6 +245,10 @@ pub fn begin_apply(
     let helper_dir = layout.helper_dir();
     remove_dir_all_if_exists(&helper_dir)?;
     copy_flat(&layout.current(), &helper_dir)?;
+    activity
+        .context()
+        .may_install()
+        .map_err(UpdateError::Refused)?;
     Journal::at(State::Staged, current_version, staged_version, now).write(layout)?;
     launcher.spawn_helper(
         &helper_dir.join(MAIN_EXE),
@@ -269,14 +287,53 @@ pub fn begin_rollback(layout: &Layout, launcher: &dyn Launcher, own_pid: u32) ->
     Ok(())
 }
 
+pub fn begin_recovery(layout: &Layout, launcher: &dyn Launcher, own_pid: u32) -> Result<()> {
+    if !Journal::load(layout)?.is_some_and(|journal| journal.state == State::Swapping) {
+        return Err(UpdateError::Journal("no interrupted update to recover"));
+    }
+    MarkerActivity {
+        data_dir: layout.data_dir(),
+    }
+    .context()
+    .may_install()
+    .map_err(UpdateError::Refused)?;
+    let source = if layout.main_exe().is_file() {
+        layout.current()
+    } else {
+        layout.previous()
+    };
+    let helper_dir = layout.helper_dir();
+    remove_dir_all_if_exists(&helper_dir)?;
+    copy_flat(&source, &helper_dir)?;
+    MarkerActivity {
+        data_dir: layout.data_dir(),
+    }
+    .context()
+    .may_install()
+    .map_err(UpdateError::Refused)?;
+    launcher.spawn_helper(
+        &helper_dir.join(MAIN_EXE),
+        &[
+            "--recover-update".to_owned(),
+            "--wait-pid".to_owned(),
+            own_pid.to_string(),
+        ],
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartupAction {
     /// Normal start.
     Proceed,
     /// First start of a new version: run the health checks and call [`confirm_healthy`] when they pass.
-    ProceedFirstStart { version: String, attempt: u32 },
+    ProceedFirstStart {
+        version: String,
+        attempt: u32,
+    },
     /// The new version failed to confirm in too many starts: call [`begin_rollback`] and exit.
     RollbackNow,
+    RecoveryRequired,
     /// The updater is working right now: do not start; try again in a few seconds.
     UpdaterBusy,
 }
@@ -294,19 +351,12 @@ pub fn startup_check(layout: &Layout, running_version: &str, now: u64) -> Startu
         State::Staged | State::Swapping if fresh => StartupAction::UpdaterBusy,
         State::Staged => StartupAction::Proceed,
         State::Swapping => {
-            // The helper died in the middle of the swap long ago: put the folders back in a consistent state.
-            if (MarkerActivity {
-                data_dir: layout.data_dir(),
-            })
-            .context()
-            .may_install()
-            .is_err()
-                || recover_interrupted(layout, now).is_err()
-            {
-                StartupAction::UpdaterBusy
-            } else {
-                StartupAction::Proceed
-            }
+            #[cfg(windows)]
+            let Ok(_gate) = fp_windows::lock_marker::OperationGuard::acquire(&layout.data_dir())
+            else {
+                return StartupAction::UpdaterBusy;
+            };
+            StartupAction::RecoveryRequired
         }
         State::Swapped => {
             if running_version != journal.to {
@@ -390,7 +440,7 @@ pub fn recover_interrupted(layout: &Layout, now: u64) -> Result<()> {
     let staged_app = staged_app_dir(layout, &journal.to);
     if !current.exists() && previous.exists() {
         // between the two renames: the old version is in `previous`
-        fs::rename(&previous, &current)?;
+        rename_retry(&previous, &current, &crate::download::ThreadSleeper)?;
         Journal {
             state: State::Staged,
             updated: now,
@@ -555,6 +605,10 @@ pub fn run_apply(
         abandon(layout, services);
         return Err(error);
     }
+    if services.activity.context().may_install().is_err() {
+        abandon(layout, services);
+        return Ok(Outcome::RefusedLocked);
+    }
     journal.state = State::Swapping;
     journal.updated = now();
     journal.write(layout)?;
@@ -653,6 +707,42 @@ pub fn run_rollback(
         None,
         now(),
     )
+}
+
+pub fn run_recovery(
+    layout: &Layout,
+    services: &Services<'_>,
+    wait_pid: u32,
+    now: &dyn Fn() -> u64,
+) -> Result<Outcome> {
+    let Some(journal) = Journal::load(layout)? else {
+        return Ok(Outcome::Nothing);
+    };
+    if journal.state != State::Swapping {
+        return Ok(Outcome::Nothing);
+    }
+    if wait_pid != 0 && !services.waiter.wait_exit(wait_pid, PARENT_EXIT_TIMEOUT) {
+        return Ok(Outcome::ParentStillRunning);
+    }
+    if services.activity.context().may_install().is_err() {
+        return Ok(Outcome::RefusedLocked);
+    }
+    recover_interrupted(layout, now())?;
+    let recovered =
+        Journal::load(layout)?.ok_or(UpdateError::Journal("recovery journal disappeared"))?;
+    if recovered.state == State::Swapped {
+        services
+            .launcher
+            .start_app(&layout.main_exe(), &["--first-start", &recovered.to])?;
+    } else if recovered.state == State::Staged {
+        remove_file_if_exists(&layout.journal())?;
+        services
+            .launcher
+            .start_app(&layout.main_exe(), &["--after-recovery"])?;
+    } else {
+        return Err(UpdateError::Journal("unexpected recovered update state"));
+    }
+    Ok(Outcome::Nothing)
 }
 
 pub fn current_unix() -> u64 {
@@ -833,6 +923,144 @@ mod tests {
         fs::read_to_string(p).unwrap()
     }
 
+    struct BecomesLocked(Cell<bool>);
+
+    impl ExamActivity for BecomesLocked {
+        fn context(&self) -> UpdateContext {
+            UpdateContext {
+                installed: true,
+                locked: self.0.replace(true),
+                ..Default::default()
+            }
+        }
+    }
+
+    #[test]
+    fn begin_rechecks_lock_after_preparing_helper() {
+        let fx = fixture();
+        let (result, launcher) = begin(&fx, &BecomesLocked(Cell::new(false)));
+        assert!(matches!(result, Err(UpdateError::Refused(_))));
+        assert!(launcher.helpers.borrow().is_empty());
+        assert!(Journal::load(&fx.layout).unwrap().is_none());
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+    }
+
+    #[test]
+    fn helper_rechecks_lock_after_verifying_files_before_swap() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        let launcher = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+        let activity = BecomesLocked(Cell::new(false));
+        let outcome = run_apply(
+            &fx.layout,
+            &services(&launcher, &Gone, &activity),
+            4242,
+            &|| 200,
+        )
+        .unwrap();
+        assert_eq!(outcome, Outcome::RefusedLocked);
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert!(!fx.layout.previous().exists());
+        assert!(Journal::load(&fx.layout).unwrap().is_none());
+        assert!(
+            launcher
+                .started
+                .borrow()
+                .iter()
+                .all(|(_, args)| args.is_empty())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_cannot_recover_a_swap_while_an_operation_still_owns_the_gate() {
+        let fx = fixture();
+        Journal::at(State::Swapping, "1.0.0", "1.1.0", 1)
+            .write(&fx.layout)
+            .unwrap();
+        fs::rename(fx.layout.current(), fx.layout.previous()).unwrap();
+        let gate = fp_windows::lock_marker::OperationGuard::acquire(&fx.layout.data_dir()).unwrap();
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 1000),
+            StartupAction::UpdaterBusy
+        );
+        assert!(!fx.layout.current().exists());
+        assert_eq!(Journal::read(&fx.layout).unwrap().state, State::Swapping);
+        drop(gate);
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 1000),
+            StartupAction::RecoveryRequired
+        );
+        assert!(!fx.layout.current().exists());
+    }
+
+    #[test]
+    fn interrupted_recovery_waits_for_exit_and_lock_release_then_relaunches_consistently() {
+        let fx = fixture();
+        Journal::at(State::Swapping, "1.0.0", "1.1.0", 1)
+            .write(&fx.layout)
+            .unwrap();
+        fs::rename(fx.layout.current(), fx.layout.previous()).unwrap();
+        let launcher = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+        assert_eq!(
+            run_recovery(&fx.layout, &services(&launcher, &Stuck, &Free), 42, &|| {
+                1000
+            })
+            .unwrap(),
+            Outcome::ParentStillRunning
+        );
+        assert!(!fx.layout.current().exists());
+        let busy = Busy(UpdateContext {
+            installed: true,
+            locked: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            run_recovery(&fx.layout, &services(&launcher, &Gone, &busy), 42, &|| 1000).unwrap(),
+            Outcome::RefusedLocked
+        );
+        assert!(!fx.layout.current().exists());
+        begin_recovery(&fx.layout, &launcher, 42).unwrap();
+        assert_eq!(
+            launcher.helpers.borrow()[0],
+            ["--recover-update", "--wait-pid", "42"]
+        );
+        assert_eq!(
+            run_recovery(&fx.layout, &services(&launcher, &Gone, &Free), 42, &|| 1000).unwrap(),
+            Outcome::Nothing
+        );
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert!(Journal::load(&fx.layout).unwrap().is_none());
+        assert_eq!(launcher.started.borrow()[0].1, ["--after-recovery"]);
+    }
+
+    #[test]
+    fn interrupted_recovery_refuses_live_marker_and_retains_unconfirmed_new_version() {
+        let fx = fixture();
+        Journal::at(State::Swapping, "1.0.0", "1.1.0", 1)
+            .write(&fx.layout)
+            .unwrap();
+        let launcher = FakeLauncher::new(&fx.layout, Behavior::Silent);
+        fs::create_dir_all(fx.layout.data_dir()).unwrap();
+        fs::write(
+            fx.layout.data_dir().join(crate::paths::ACTIVE_EXAM_MARKER),
+            b"protected marker",
+        )
+        .unwrap();
+        assert!(begin_recovery(&fx.layout, &launcher, 42).is_err());
+        assert!(launcher.helpers.borrow().is_empty());
+        fs::remove_file(fx.layout.data_dir().join(crate::paths::ACTIVE_EXAM_MARKER)).unwrap();
+        fs::rename(fx.layout.current(), fx.layout.previous()).unwrap();
+        fs::rename(staged_app_dir(&fx.layout, "1.1.0"), fx.layout.current()).unwrap();
+        assert_eq!(
+            run_recovery(&fx.layout, &services(&launcher, &Gone, &Free), 42, &|| 1000).unwrap(),
+            Outcome::Nothing
+        );
+        assert_eq!(Journal::read(&fx.layout).unwrap().state, State::Swapped);
+        assert_eq!(launcher.started.borrow()[0].1, ["--first-start", "1.1.0"]);
+        assert!(fx.layout.previous().exists());
+    }
+
     #[test]
     fn corrupt_and_traversing_journals_block_startup_and_helpers_without_mutation() {
         let fx = fixture();
@@ -923,7 +1151,7 @@ mod tests {
         );
         assert_eq!(
             startup_check(&fx.layout, "1.0.0", 500),
-            StartupAction::UpdaterBusy
+            StartupAction::RecoveryRequired
         );
         assert!(!fx.layout.current().exists());
         assert_eq!(read(fx.layout.previous().join(MAIN_EXE)), "old shell");
@@ -1185,6 +1413,22 @@ mod tests {
         fs::remove_file(t.path().join("locked.marker")).unwrap();
         fs::write(t.path().join("prelock.marker"), b"{}").unwrap();
         assert!(probe.context().may_install().is_err());
+        fs::remove_file(t.path().join("prelock.marker")).unwrap();
+        for name in ["native-lock.dat", "native-lock.dev.dat"] {
+            let path = t.path().join(name);
+            fs::write(&path, b"saved native lock").unwrap();
+            assert!(probe.context().may_install().is_err());
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(probe.context().may_install().is_err());
+            fs::remove_dir(path).unwrap();
+        }
+        let universal = t.path().join(crate::paths::ACTIVE_EXAM_MARKER);
+        fs::write(&universal, b"unreadable protected state").unwrap();
+        assert!(probe.context().may_install().is_err());
+        fs::remove_file(&universal).unwrap();
+        fs::create_dir(&universal).unwrap();
+        assert!(probe.context().may_install().is_err());
     }
 
     #[test]
@@ -1379,9 +1623,9 @@ mod tests {
         fs::rename(fx.layout.current(), fx.layout.previous()).unwrap();
         assert_eq!(
             startup_check(&fx.layout, "1.0.0", 1000 + BUSY_SECONDS + 1),
-            StartupAction::Proceed
+            StartupAction::RecoveryRequired
         );
-        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert!(!fx.layout.current().exists());
         // a stale Staged journal does not block the app forever
         Journal {
             state: State::Staged,

@@ -17,103 +17,59 @@ const NATIVE_LOCK_FILE: &str = "native-lock.dat";
 const NATIVE_LOCK_SUBKEY: &str = "Software\\FairPlay\\NativeLock";
 const PENDING_FILE: &str = "connect-pending-leave.dat";
 const OUTBOX_FILE: &str = "event-outbox.dat";
-/// A state file is never larger than this (markers, the leave marker, the top-sites list).
-const MAX_STATE_BYTES: u64 = 1024 * 1024;
-
 pub struct WinStateStore {
-    dir: PathBuf,
+    files: fp_windows::state_files::StateFiles,
 }
 
 impl WinStateStore {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
-    }
-
-    fn file(&self, name: &str) -> io::Result<PathBuf> {
-        let plain = !name.is_empty()
-            && name.len() <= 128
-            && name != "."
-            && name != ".."
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-        if plain {
-            Ok(self.dir.join(name))
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a state file name is plain letters, digits, dot, dash and underscore",
-            ))
+        Self {
+            files: fp_windows::state_files::StateFiles::new(dir),
         }
     }
 }
 
 impl StateStore for WinStateStore {
     fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
-        let path = self.file(name)?;
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.len() > MAX_STATE_BYTES => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "state file too large",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        }
-        match std::fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
+        self.files.read(name)
     }
 
     fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        use std::io::Write;
-        let path = self.file(name)?;
-        if bytes.len() as u64 > MAX_STATE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "state file too large",
-            ));
-        }
-        std::fs::create_dir_all(&self.dir)?;
-        let temp = self.dir.join(format!("{name}.{}.tmp", std::process::id()));
-        let written = (|| {
-            let mut file = std::fs::File::create(&temp)?;
-            file.write_all(bytes)?;
-            file.sync_all()
-        })();
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&temp);
-            return Err(error);
-        }
-        std::fs::rename(&temp, &path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&temp);
-        })
+        self.files.write(name, bytes)
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
-        match std::fs::remove_file(self.file(name)?) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        self.files.remove(name)
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.dir.join(name)
+        self.files.path(name).unwrap_or_default()
     }
 }
 
 pub struct WinStores {
     dir: PathBuf,
+    development: bool,
 }
 
 impl WinStores {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self::for_build(dir, false)
+    }
+
+    pub fn for_build(dir: PathBuf, development: bool) -> Self {
+        Self { dir, development }
+    }
+
+    fn native_location(&self) -> (PathBuf, &'static str) {
+        if self.development {
+            (
+                self.dir.join("native-lock.dev.dat"),
+                "Software\\FairPlay-Dev\\NativeLock",
+            )
+        } else {
+            (self.dir.join(NATIVE_LOCK_FILE), NATIVE_LOCK_SUBKEY)
+        }
     }
 }
 
@@ -123,21 +79,21 @@ fn other<E: std::fmt::Debug>(error: E) -> io::Error {
 
 impl Stores for WinStores {
     fn pending_leaves(&self) -> Result<Box<dyn PendingLeaveStore + Send>, io::Error> {
-        Ok(Box::new(
-            WindowsPendingLeaveStore::open(self.dir.join(PENDING_FILE)).map_err(other)?,
-        ))
+        let mut store =
+            WindowsPendingLeaveStore::open(self.dir.join(PENDING_FILE)).map_err(other)?;
+        store.migrate_legacy().map_err(other)?;
+        Ok(Box::new(store))
     }
 
     fn outbox(&self) -> Result<Box<dyn outbox::Store + Send>, io::Error> {
-        Ok(Box::new(
-            WindowsOutboxStore::open(self.dir.join(OUTBOX_FILE)).map_err(other)?,
-        ))
+        let mut store = WindowsOutboxStore::open(self.dir.join(OUTBOX_FILE)).map_err(other)?;
+        store.migrate_legacy(now_ms()).map_err(other)?;
+        Ok(Box::new(store))
     }
 
     fn clear_native_lock(&self) -> Result<(), io::Error> {
-        let mut store =
-            WindowsNativeLockStore::open(self.dir.join(NATIVE_LOCK_FILE), NATIVE_LOCK_SUBKEY)
-                .map_err(other)?;
+        let (path, subkey) = self.native_location();
+        let mut store = WindowsNativeLockStore::open(path, subkey).map_err(other)?;
         let monotonic = native_guess_clock().ok_or_else(|| other(StoreError))?;
         store
             .transaction(now_ms(), monotonic)
@@ -147,9 +103,9 @@ impl Stores for WinStores {
     }
 
     fn native_lock(&self) -> Result<Box<dyn NativeLockStore + Send>, io::Error> {
+        let (path, subkey) = self.native_location();
         Ok(Box::new(NativeStore(
-            WindowsNativeLockStore::open(self.dir.join(NATIVE_LOCK_FILE), NATIVE_LOCK_SUBKEY)
-                .map_err(other)?,
+            WindowsNativeLockStore::open(path, subkey).map_err(other)?,
         )))
     }
 }
@@ -175,5 +131,32 @@ impl NativeLockStore for NativeStore {
     fn save(&mut self, state: NativeLockState) -> Result<(), StoreError> {
         let monotonic = native_guess_clock().ok_or(StoreError)?;
         self.0.transaction(now_ms(), monotonic)?.save(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn development_native_state_never_uses_the_release_file_or_registry_key() {
+        let directory = PathBuf::from(r"C:\FairPlayState");
+        let release = WinStores::new(directory.clone()).native_location();
+        let development = WinStores::for_build(directory.clone(), true).native_location();
+        assert_eq!(
+            release,
+            (
+                directory.join("native-lock.dat"),
+                r"Software\FairPlay\NativeLock"
+            )
+        );
+        assert_eq!(
+            development,
+            (
+                directory.join("native-lock.dev.dat"),
+                r"Software\FairPlay-Dev\NativeLock"
+            )
+        );
+        assert_ne!(release, development);
     }
 }

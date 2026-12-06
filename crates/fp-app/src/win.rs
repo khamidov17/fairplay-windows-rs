@@ -81,9 +81,12 @@ pub fn platform(
     let clock = Arc::new(WinClock::new());
     let transport =
         Arc::new(WinTransport::new(config).map_err(|e| PlatformError::Transport(e.to_string()))?);
-    let identity = Arc::new(WinIdentity::open(lease).map_err(|e| PlatformError::Identity(e))?);
+    let identity = Arc::new(WinIdentity::open(lease).map_err(PlatformError::Identity)?);
     let state = Arc::new(WinStateStore::new(lease.directory().to_path_buf()));
-    let stores = Arc::new(WinStores::new(lease.directory().to_path_buf()));
+    let stores = Arc::new(WinStores::for_build(
+        lease.directory().to_path_buf(),
+        config.is_dev(),
+    ));
     let system = Arc::new(WinSystem::new());
     let lock = Arc::new(WinLock::new(config, surface, poster, lease).map_err(PlatformError::Lock)?);
     let helper = Arc::new(WinHelper::new(config, lease));

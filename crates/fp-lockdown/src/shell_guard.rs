@@ -261,6 +261,7 @@ pub struct ShellGuard {
     wake: Option<Sender<()>>,
     done: Option<Receiver<()>>,
     thread: Option<JoinHandle<()>>,
+    workers: crate::workers::Workers,
     sweep_soon: Arc<AtomicBool>,
 }
 
@@ -279,8 +280,14 @@ impl ShellGuard {
             wake: None,
             done: None,
             thread: None,
+            workers: crate::workers::Workers::default(),
             sweep_soon,
         }
+    }
+
+    pub(crate) fn with_workers(mut self, workers: crate::workers::Workers) -> Self {
+        self.workers = workers;
+        self
     }
 
     /// Hide foreign windows on the next loop turn (~120 ms) instead of the next ~1 s sweep.
@@ -302,9 +309,11 @@ impl ShellGuard {
         let log = self.log.clone();
         self.wake = Some(wake);
         self.done = Some(done);
+        let running = self.workers.begin();
         self.thread = thread::Builder::new()
             .name("FairPlay shell guard".into())
             .spawn(move || {
+                let _running = running;
                 while !stop.load(Ordering::SeqCst) {
                     if let Ok(mut core) = core.lock() {
                         let result = catch_unwind(AssertUnwindSafe(|| core.step()));
@@ -321,18 +330,36 @@ impl ShellGuard {
             .ok();
     }
 
-    fn halt(&mut self) {
+    fn halt(&mut self) -> bool {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(wake) = self.wake.take() {
             let _ = wake.send(());
         }
-        if let Some(done) = self.done.take() {
-            let _ = done.recv_timeout(Duration::from_millis(1500));
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|worker| worker.thread().id() == thread::current().id())
+        {
+            return false;
         }
-        if let Some(thread) = self.thread.take() {
-            // The thread has signalled it is done (or is stuck in a Win32 call: do not wait).
-            drop(thread);
+        let finished = self.thread.as_ref().is_none_or(JoinHandle::is_finished);
+        if !finished
+            && self
+                .done
+                .as_ref()
+                .is_some_and(|done| done.recv_timeout(Duration::from_millis(1500)).is_err())
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+        {
+            return false;
         }
+        self.done = None;
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
+        }
+        true
     }
 
     /// Stop hiding and show the taskbar now, without waiting for the thread: for a dying process.
@@ -342,12 +369,15 @@ impl ShellGuard {
     }
 
     /// Stop, show every hidden window and the taskbar again (unlock).
-    pub fn dispose(&mut self) {
-        self.halt();
+    pub fn dispose(&mut self) -> bool {
+        if !self.halt() {
+            return false;
+        }
         if let Ok(mut core) = self.core.lock() {
             core.restore_hidden();
         }
         restore_taskbars(&self.dir, &*self.desktop, &*self.log);
+        true
     }
 }
 
@@ -628,6 +658,7 @@ mod tests {
             wake: None,
             done: None,
             thread: None,
+            workers: crate::workers::Workers::default(),
             sweep_soon: Arc::new(AtomicBool::new(false)),
         };
         guard.start();
@@ -641,5 +672,34 @@ mod tests {
         assert!(desktop.visible(50));
         assert!(desktop.with(|s| s.taskbars.iter().all(|t| t.1)));
         assert!(!dir.join(FLAG_FILE).exists());
+    }
+
+    #[test]
+    fn blocked_shell_worker_never_turns_bounded_stop_into_an_unbounded_core_lock() {
+        let r = rig(true, false);
+        let workers = crate::workers::Workers::default();
+        let mut guard = ShellGuard {
+            core: Arc::new(Mutex::new(r.core)),
+            desktop: r.desktop,
+            dir: r.dir,
+            log: crate::events::null_log(),
+            stop: Arc::new(AtomicBool::new(false)),
+            wake: None,
+            done: None,
+            thread: None,
+            workers: workers.clone(),
+            sweep_soon: Arc::new(AtomicBool::new(false)),
+        };
+        let core = guard.core.clone();
+        let held = core.lock().unwrap();
+        guard.start();
+        thread::sleep(Duration::from_millis(100));
+        let began = std::time::Instant::now();
+        assert!(!guard.dispose());
+        assert!(began.elapsed() < Duration::from_secs(3));
+        assert!(workers.active());
+        drop(held);
+        assert!(guard.dispose());
+        assert!(!workers.active());
     }
 }

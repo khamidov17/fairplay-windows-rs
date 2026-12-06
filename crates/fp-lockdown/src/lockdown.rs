@@ -75,6 +75,9 @@ pub enum LockError {
     /// Windows refused the keyboard hook (`tap_unavailable` was raised). Nothing was changed.
     KeyboardHookRefused,
     InvalidGeneration,
+    RecoveryMarkerUnavailable,
+    PreviousWorkersRunning,
+    RestorationIncomplete,
 }
 
 /// Which lock mode is in force.
@@ -194,14 +197,20 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(name: &str, body: impl FnOnce(&AtomicBool, &Signal) + Send + 'static) -> Option<Self> {
+    fn spawn(
+        name: &str,
+        workers: &crate::workers::Workers,
+        body: impl FnOnce(&AtomicBool, &Signal) + Send + 'static,
+    ) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let signal = Arc::new(Signal::default());
         let (tx, done) = mpsc::channel();
         let (s, g) = (stop.clone(), signal.clone());
+        let running = workers.begin();
         let handle = thread::Builder::new()
             .name(format!("FairPlay {name}"))
             .spawn(move || {
+                let _running = running;
                 let _ = catch_unwind(AssertUnwindSafe(|| body(&s, &g)));
                 let _ = tx.send(());
             })
@@ -272,6 +281,7 @@ struct Shared {
     reset_tap_report: AtomicU32,
     next_wake_ms: AtomicU64,
     check_signal: Mutex<Option<Arc<Signal>>>,
+    workers: crate::workers::Workers,
 }
 
 /// Parts that only the controlling thread touches.
@@ -284,6 +294,8 @@ struct Control {
     clipboard: Option<Worker>,
     checker: Option<Worker>,
     preview: Option<Preview>,
+    retired_keyboard: Option<Box<dyn KeyboardPort>>,
+    retired_mouse: Option<Box<dyn MousePort>>,
 }
 
 struct Preview {
@@ -323,6 +335,7 @@ impl Lockdown {
             reset_tap_report: AtomicU32::new(0),
             next_wake_ms: AtomicU64::new(0),
             check_signal: Mutex::new(None),
+            workers: crate::workers::Workers::default(),
         });
         Self {
             shared,
@@ -437,6 +450,7 @@ impl Lockdown {
             .ok_or(LockError::InvalidGeneration)?;
         self.stop_preview_held(&mut control);
         let s = &self.shared;
+        self.ensure_workers_stopped(&mut control)?;
 
         let keyboard = match s.ports.keyboard.start(hook_policy(options)) {
             Ok(keyboard) => keyboard,
@@ -505,6 +519,7 @@ impl Lockdown {
                 Box::new(move |detail| ev(events::OTHER_APP_FOREGROUND, detail)),
                 Some(Box::new(move || flag.store(true, Ordering::Release))),
             ))
+            .with_workers(s.workers.clone())
         };
         s.ports.surface.enter_locked_mode();
         s.ports.capture.exclude(hwnd);
@@ -537,7 +552,8 @@ impl Lockdown {
             },
             self_keys: s.self_keys.clone(),
             sweep_soon,
-        });
+        })
+        .with_workers(s.workers.clone());
         shell.start();
         control.shell = Some(shell);
 
@@ -550,7 +566,7 @@ impl Lockdown {
         );
         clipboard.clear_now();
         let shared = self.shared.clone();
-        control.clipboard = Worker::spawn("clipboard", move |stop, signal| {
+        control.clipboard = Worker::spawn("clipboard", &s.workers, move |stop, signal| {
             while !stop.load(Ordering::SeqCst) {
                 if signal.wait(CLIPBOARD_PERIOD) || stop.load(Ordering::SeqCst) {
                     break;
@@ -560,7 +576,7 @@ impl Lockdown {
         });
 
         let shared = self.shared.clone();
-        control.pump = Worker::spawn("keyboard pump", move |stop, signal| {
+        control.pump = Worker::spawn("keyboard pump", &s.workers, move |stop, signal| {
             while !stop.load(Ordering::SeqCst) {
                 shared.pump_keyboard(false);
                 if signal.wait(PUMP_PERIOD) {
@@ -573,7 +589,7 @@ impl Lockdown {
         // exits. A cycle reads every running exe's identity, which can take a second or two, so
         // it never runs on the caller's (UI) thread.
         let shared = self.shared.clone();
-        control.checker = Worker::spawn("checks", move |stop, signal| {
+        control.checker = Worker::spawn("checks", &s.workers, move |stop, signal| {
             shared.run_checks(false);
             while !stop.load(Ordering::SeqCst) {
                 let wake = shared.next_wake_ms.load(Ordering::SeqCst);
@@ -663,7 +679,10 @@ impl Lockdown {
     pub fn start_preview(&self) -> bool {
         let mut control = self.control();
         let s = &self.shared;
-        if self.is_locked() || control.preview.is_some() {
+        if self.is_locked()
+            || control.preview.is_some()
+            || self.ensure_workers_stopped(&mut control).is_err()
+        {
             return false;
         }
         // Refused by Windows: not an error here, the preview simply has no keyboard blocking.
@@ -677,7 +696,8 @@ impl Lockdown {
             s.ports.procs.my_pid(),
             Box::new(|_| {}),
             None,
-        ));
+        ))
+        .with_workers(s.workers.clone());
         s.ports.surface.enter_locked_mode();
         foreground.bring_to_front();
         foreground.start();
@@ -698,11 +718,12 @@ impl Lockdown {
             },
             self_keys: Arc::new(AtomicU64::new(0)),
             sweep_soon: Arc::new(AtomicBool::new(false)),
-        });
+        })
+        .with_workers(s.workers.clone());
         shell.start();
         // The preview's keyboard is drained by its own pump: only the emergency exit matters.
         let shared = self.shared.clone();
-        let pump = Worker::spawn("preview keyboard", move |stop, signal| {
+        let pump = Worker::spawn("preview keyboard", &s.workers, move |stop, signal| {
             while !stop.load(Ordering::SeqCst) {
                 shared.pump_keyboard(true);
                 if signal.wait(PUMP_PERIOD) {
@@ -740,16 +761,78 @@ impl Lockdown {
         if let Some(pump) = preview.pump.take() {
             pump.stop(Duration::from_secs(3));
         }
-        if let Some(mut keyboard) = self.shared.keyboard_lock().take() {
-            keyboard.stop();
+        if let Some(mut keyboard) = self.shared.keyboard_lock().take()
+            && !self
+                .shared
+                .restore_step("preview keyboard", || keyboard.stop_confirmed())
+        {
+            control.retired_keyboard = Some(keyboard);
         }
         self.shared.ports.surface.exit_locked_mode();
+        if self.shared.workers.active() || control.retired_keyboard.is_some() {
+            self.shared.restore_pending.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn ensure_hooks_stopped(&self, control: &mut Control) -> Result<(), LockError> {
+        if self.shared.workers.active() {
+            return Err(LockError::PreviousWorkersRunning);
+        }
+        if let Some(mut keyboard) = control.retired_keyboard.take()
+            && !self
+                .shared
+                .restore_step("retired keyboard", || keyboard.stop_confirmed())
+        {
+            control.retired_keyboard = Some(keyboard);
+        }
+        if let Some(mut mouse) = control.retired_mouse.take()
+            && !self
+                .shared
+                .restore_step("retired mouse", || mouse.stop_confirmed())
+        {
+            control.retired_mouse = Some(mouse);
+        }
+        if control.retired_keyboard.is_some() || control.retired_mouse.is_some() {
+            return Err(LockError::PreviousWorkersRunning);
+        }
+        Ok(())
+    }
+
+    fn ensure_workers_stopped(&self, control: &mut Control) -> Result<(), LockError> {
+        self.ensure_hooks_stopped(control)?;
+        if self.shared.restore_pending.load(Ordering::SeqCst) {
+            let s = &self.shared;
+            let mut clean = s.restorer().restore_all().clean();
+            clean &= s.restore_step("desktop lock", || {
+                s.ports.exam_desktop.set_locked(false);
+                true
+            });
+            clean &= s.restore_step("capture", || {
+                s.ports.capture.release(s.ports.surface.window_handle())
+            });
+            clean &= s.restore_step("blocking screen", || {
+                s.ports.surface.hide_blocking();
+                true
+            });
+            clean &= s.restore_step("window", || {
+                s.ports.surface.exit_locked_mode();
+                true
+            });
+            s.restore_pending.store(!clean, Ordering::SeqCst);
+            if !clean {
+                return Err(LockError::RestorationIncomplete);
+            }
+        }
+        Ok(())
     }
 
     /// Release the lock and restore everything exactly, in order. Safe when not locked.
     pub fn unlock(&self) {
         let mut control = self.control();
         if !self.is_locked() {
+            if self.shared.restore_pending.load(Ordering::SeqCst) {
+                let _ = self.ensure_workers_stopped(&mut control);
+            }
             return;
         }
         let s = &self.shared;
@@ -776,28 +859,25 @@ impl Lockdown {
             worker.stop(Duration::from_secs(2));
         }
         if let Some(mut foreground) = control.foreground.take() {
-            foreground.stop();
+            clean &= foreground.stop();
         }
         if let Some(mut shell) = control.shell.take() {
-            clean &= s.restore_step("shell", || {
-                shell.dispose();
-                true
-            });
+            clean &= s.restore_step("shell", || shell.dispose());
         }
         if let Some(worker) = control.pump.take() {
             worker.stop(Duration::from_secs(2));
         }
-        if let Some(mut keyboard) = s.keyboard_lock().take() {
-            clean &= s.restore_step("keyboard", || {
-                keyboard.stop();
-                true
-            });
+        if let Some(mut keyboard) = s.keyboard_lock().take()
+            && !s.restore_step("keyboard", || keyboard.stop_confirmed())
+        {
+            control.retired_keyboard = Some(keyboard);
+            clean = false;
         }
-        if let Some(mut mouse) = s.mouse_lock().take() {
-            clean &= s.restore_step("mouse", || {
-                mouse.stop();
-                true
-            });
+        if let Some(mut mouse) = s.mouse_lock().take()
+            && !s.restore_step("mouse", || mouse.stop_confirmed())
+        {
+            control.retired_mouse = Some(mouse);
+            clean = false;
         }
         if let Some(guard) = s.processes_lock().take() {
             guard.dispose();
@@ -820,6 +900,7 @@ impl Lockdown {
             s.ports.surface.exit_locked_mode();
             true
         });
+        clean &= !s.workers.active();
         s.restore_pending.store(!clean, Ordering::SeqCst);
         *s.state() = CheckState::default();
         s.event(events::LOCK_ENDED, "");
@@ -830,9 +911,13 @@ impl Lockdown {
     /// accessibility hotkeys, machine policy and the registry policies, exactly. When something
     /// was restored the `win_policy_restored` event is raised. Never touches a running lock.
     pub fn recover_on_start(&self) -> Recovery {
-        let _control = self.control();
+        let mut control = self.control();
         let s = &self.shared;
-        if self.is_locked() {
+        if self.is_locked() || s.workers.active() {
+            return Recovery::default();
+        }
+        if self.ensure_hooks_stopped(&mut control).is_err() {
+            s.restore_pending.store(true, Ordering::SeqCst);
             return Recovery::default();
         }
         let screen_returned = !s.ports.exam_desktop.host_running();
@@ -841,7 +926,8 @@ impl Lockdown {
             s.ports.exam_desktop.switch_back_to_default();
         }
         let outcome = s.restorer().restore_all();
-        s.restore_pending.store(!outcome.clean(), Ordering::SeqCst);
+        let clean = outcome.clean() && self.ensure_workers_stopped(&mut control).is_ok();
+        s.restore_pending.store(!clean, Ordering::SeqCst);
         if outcome.restored_something() {
             s.event(
                 events::POLICY_RESTORED,
@@ -1039,9 +1125,11 @@ impl Shared {
         let launcher = self.ports.accessibility.clone();
         let sink = self.cb.on_event.clone();
         let name = tool.executable_name();
+        let running = self.workers.begin();
         let _ = thread::Builder::new()
             .name("FairPlay accessibility".into())
             .spawn(move || {
+                let _running = running;
                 let kind = if launcher.start(name) {
                     events::CLIENT_ACCESSIBILITY_TOOL
                 } else {
@@ -1239,6 +1327,7 @@ mod tests {
         probes: u32,
         policy: Option<HookPolicy>,
         stopped: bool,
+        refuse_stop: bool,
     }
     struct Kb(Arc<Mutex<KbState>>, Log);
     impl KeyboardPort for Kb {
@@ -1264,6 +1353,10 @@ mod tests {
         fn stop(&mut self) {
             self.0.lock().unwrap().stopped = true;
             note(&self.1, "kbd.stop");
+        }
+        fn stop_confirmed(&mut self) -> bool {
+            self.stop();
+            !self.0.lock().unwrap().refuse_stop
         }
     }
     struct KbFactory(Arc<Mutex<KbState>>, Log, Arc<AtomicBool>);
@@ -2263,5 +2356,129 @@ mod tests {
         wait_for("the unlock", || !lock.is_locked());
         assert_eq!(emergency.load(Ordering::SeqCst), 1);
         slot.lock().unwrap().take();
+    }
+
+    #[test]
+    fn timed_out_worker_blocks_new_generations_until_exit_and_restoration() {
+        let r = rig(false, false);
+        r.lock.lock_with_generation(OPTS, 1).unwrap();
+        let prior = r.lock.control().checker.take().unwrap();
+        prior.stop(Duration::from_secs(2));
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let worker = Worker::spawn("blocked test", &r.lock.shared.workers, move |_, _| {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(15)).unwrap();
+        })
+        .unwrap();
+        r.lock.control().checker = Some(worker);
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let began = std::time::Instant::now();
+        r.lock.unlock();
+        assert!(began.elapsed() < Duration::from_secs(8));
+        assert!(!r.lock.is_locked());
+        assert!(r.lock.status().restore_pending);
+        assert_eq!(
+            r.lock.lock_with_generation(OPTS, 2),
+            Err(LockError::PreviousWorkersRunning)
+        );
+        assert!(!r.lock.start_preview());
+        release.send(()).unwrap();
+        wait_for("old worker completed", || !r.lock.shared.workers.active());
+        r.restore_ok.store(false, Ordering::SeqCst);
+        assert_eq!(
+            r.lock.lock_with_generation(OPTS, 2),
+            Err(LockError::RestorationIncomplete)
+        );
+        r.restore_ok.store(true, Ordering::SeqCst);
+        r.lock.lock_with_generation(OPTS, 2).unwrap();
+        assert!(!r.lock.status().restore_pending);
+        r.lock.unlock();
+    }
+
+    #[test]
+    fn worker_panic_releases_completion_fence() {
+        let workers = crate::workers::Workers::default();
+        let worker = Worker::spawn("panic test", &workers, |_, _| {
+            panic!("injected worker panic")
+        })
+        .unwrap();
+        worker.stop(Duration::from_secs(2));
+        assert!(!workers.active());
+    }
+
+    #[test]
+    fn unconfirmed_native_hooks_are_retained_and_refuse_lock_and_preview_until_stopped() {
+        struct PendingMouse(Arc<AtomicBool>);
+        impl MousePort for PendingMouse {
+            fn synthetic_count(&self) -> u64 {
+                0
+            }
+            fn stop(&mut self) {}
+            fn stop_confirmed(&mut self) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        let r = rig(false, false);
+        r.lock.lock_with_generation(OPTS, 1).unwrap();
+        r.kb.lock().unwrap().refuse_stop = true;
+        let mouse_done = Arc::new(AtomicBool::new(false));
+        *r.lock.shared.mouse_lock() = Some(Box::new(PendingMouse(mouse_done.clone())));
+        r.lock.unlock();
+        assert!(r.lock.status().restore_pending);
+        assert_eq!(
+            r.lock.lock_with_generation(OPTS, 2),
+            Err(LockError::PreviousWorkersRunning)
+        );
+        assert!(!r.lock.start_preview());
+        assert!(r.lock.control().retired_keyboard.is_some());
+        assert!(r.lock.control().retired_mouse.is_some());
+        r.kb.lock().unwrap().refuse_stop = false;
+        assert_eq!(
+            r.lock.lock_with_generation(OPTS, 2),
+            Err(LockError::PreviousWorkersRunning)
+        );
+        assert!(r.lock.control().retired_keyboard.is_none());
+        assert!(r.lock.control().retired_mouse.is_some());
+        mouse_done.store(true, Ordering::SeqCst);
+        r.lock.lock_with_generation(OPTS, 2).unwrap();
+        assert!(r.lock.control().retired_mouse.is_none());
+        assert!(!r.lock.status().restore_pending);
+        r.lock.unlock();
+    }
+
+    #[test]
+    fn authorized_unlock_retry_waits_for_hooks_and_retries_capture_before_clearing_pending() {
+        struct RetryingCapture(Arc<AtomicBool>);
+        impl CaptureHost for RetryingCapture {
+            fn exclude(&self, _: Hwnd) -> bool {
+                true
+            }
+            fn release(&self, _: Hwnd) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        let mut r = rig(false, false);
+        let capture_ok = Arc::new(AtomicBool::new(false));
+        Arc::get_mut(&mut r.lock.shared).unwrap().ports.capture =
+            Arc::new(RetryingCapture(capture_ok.clone()));
+        r.lock.lock_with_generation(OPTS, 1).unwrap();
+        r.kb.lock().unwrap().refuse_stop = true;
+        r.lock.unlock();
+        assert!(r.lock.status().restore_pending);
+        assert!(r.lock.recover_on_start().outcome.is_none());
+        assert!(r.lock.status().restore_pending);
+        r.kb.lock().unwrap().refuse_stop = false;
+        r.lock.unlock();
+        assert!(r.lock.status().restore_pending);
+        assert_eq!(
+            r.lock.lock_with_generation(OPTS, 2),
+            Err(LockError::RestorationIncomplete)
+        );
+        capture_ok.store(true, Ordering::SeqCst);
+        r.lock.unlock();
+        assert!(!r.lock.status().restore_pending);
+        r.lock.lock_with_generation(OPTS, 2).unwrap();
+        r.lock.unlock();
     }
 }

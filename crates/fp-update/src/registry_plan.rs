@@ -39,6 +39,9 @@ pub struct RegistryPlan {
 pub trait Registry {
     fn set(&mut self, subkey: &str, name: Option<&str>, value: &Value) -> Result<()>;
     fn get_string(&self, subkey: &str, name: Option<&str>) -> Result<Option<String>>;
+    fn has_value(&self, subkey: &str, name: Option<&str>) -> Result<bool> {
+        self.get_string(subkey, name).map(|value| value.is_some())
+    }
     /// Delete the key and everything below it; a missing key is fine.
     fn delete_tree(&mut self, subkey: &str) -> Result<()>;
 }
@@ -248,6 +251,12 @@ impl Registry for MemoryRegistry {
                 _ => None,
             },
         )
+    }
+
+    fn has_value(&self, subkey: &str, name: Option<&str>) -> Result<bool> {
+        Ok(self
+            .values
+            .contains_key(&(Self::norm(subkey), name.unwrap_or("").to_lowercase())))
     }
 
     fn delete_tree(&mut self, subkey: &str) -> Result<()> {

@@ -49,13 +49,35 @@ pub fn quote_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
         arg.to_owned()
     } else {
-        format!("\"{}\"", arg.replace('"', "\\\""))
+        quote_windows(arg)
     }
+}
+
+fn quote_windows(arg: &str) -> String {
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0;
+    for character in arg.chars() {
+        if character == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        let escaped = if character == '"' {
+            backslashes * 2 + 1
+        } else {
+            backslashes
+        };
+        quoted.extend(std::iter::repeat_n('\\', escaped));
+        quoted.push(character);
+        backslashes = 0;
+    }
+    quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+    quoted.push('"');
+    quoted
 }
 
 /// `"exe" arg1 arg2 ...` (the executable always quoted).
 pub fn build_command_line<S: AsRef<str>>(exe: &str, args: &[S]) -> String {
-    let mut line = format!("\"{exe}\"");
+    let mut line = quote_windows(exe);
     for arg in args {
         line.push(' ');
         line.push_str(&quote_arg(arg.as_ref()));
@@ -246,6 +268,8 @@ mod tests {
         assert_eq!(quote_arg("a b"), "\"a b\"");
         assert_eq!(quote_arg("a\tb"), "\"a\tb\"");
         assert_eq!(quote_arg("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(quote_arg(r"C:\App Dir\"), r#""C:\App Dir\\""#);
+        assert_eq!(quote_arg(r#"a\"b"#), r#""a\\\"b""#);
         assert_eq!(
             build_command_line(r"C:\App Dir\x.exe", &["--a", "b c"]),
             "\"C:\\App Dir\\x.exe\" --a \"b c\""

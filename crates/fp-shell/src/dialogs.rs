@@ -34,6 +34,7 @@ pub struct HtmlDialog {
     key: u32,
     hwnd: HWND,
     owner: HWND,
+    shell: std::rc::Weak<Shell>,
     kind: Kind,
     pane: RefCell<Option<Rc<Pane>>>,
     closing: Cell<bool>,
@@ -51,8 +52,13 @@ impl HtmlDialog {
             return;
         }
         self.closing.set(true);
-        if let Some(pane) = self.pane.borrow_mut().take() {
-            let _ = pane.close();
+        let pane = self.pane.borrow_mut().take();
+        if let Some(pane) = pane {
+            if let Some(shell) = self.shell.upgrade() {
+                shell.wipe_pane(&pane);
+            } else {
+                let _ = pane.close();
+            }
         }
         unsafe {
             let _ = EnableWindow(self.owner, true);
@@ -144,6 +150,7 @@ fn open(shell: &Rc<Shell>, kind: Kind, title: &str, width: i32, height: i32) {
         key,
         hwnd,
         owner,
+        shell: Rc::downgrade(shell),
         kind: kind.clone(),
         pane: RefCell::new(None),
         closing: Cell::new(false),

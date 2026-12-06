@@ -381,6 +381,7 @@ fn navigation_scope_refuses_foreign_links_but_confirms_real_redirect_hops() {
     let (mut rig, view, _) = running(PAGE);
     let nav = |url: &str, id, redirected, user| {
         Query::Navigation(NavInfo {
+            kind: fp_core::connect::scope::NavigationKind::Link,
             view,
             nav_id: id,
             url: url.into(),
@@ -467,4 +468,30 @@ fn late_create_completion_after_timeout_is_ignored() {
     rig.pump();
     assert!(!rig.lock.is_locked());
     assert!(rig.net.seen_to("/ticket").is_empty());
+}
+
+#[test]
+fn reload_and_history_keep_their_navigation_kind_even_when_the_method_is_post() {
+    let (mut rig, view, _) = running(PAGE);
+    for kind in [
+        fp_core::connect::scope::NavigationKind::Reload,
+        fp_core::connect::scope::NavigationKind::BackForward,
+    ] {
+        let result = rig.app.query(
+            view,
+            &Query::Navigation(NavInfo {
+                kind,
+                view,
+                nav_id: 100,
+                url: "https://unrelated-signin.test/login".into(),
+                source: PAGE.into(),
+                user_initiated: true,
+                redirected: false,
+                method: "POST".into(),
+                open_tabs: 1,
+            }),
+        );
+        assert!(matches!(result, Answer::Nav(NavDecision::Block { .. })));
+    }
+    assert!(rig.lock.is_locked());
 }

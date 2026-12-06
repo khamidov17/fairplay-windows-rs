@@ -35,8 +35,8 @@ pub trait RememberDevice: Send + Sync {
     fn can_gate(&self) -> bool;
     /// The protected store works.
     fn is_working(&self) -> bool;
-    fn save(&self, token: &str, name: &str) -> Result<(), ()>;
-    fn load(&self) -> Result<Option<String>, ()>;
+    fn save(&self, token: &str, name: &str) -> Result<(), StoreError>;
+    fn load(&self) -> Result<Option<String>, StoreError>;
     fn forget(&self);
     /// The name stored with the token (never the token).
     fn name(&self) -> Option<String>;
@@ -51,10 +51,10 @@ impl RememberStore for DeviceStore {
         self.0.is_working()
     }
     fn save(&mut self, token: &str, name: &str) -> Result<(), StoreError> {
-        self.0.save(token, name).map_err(|_| StoreError)
+        self.0.save(token, name)
     }
     fn load(&self) -> Result<Option<String>, StoreError> {
-        self.0.load().map_err(|_| StoreError)
+        self.0.load()
     }
     fn forget(&mut self) {
         self.0.forget();
@@ -133,7 +133,7 @@ impl App {
             Event::Toolbar(ToolbarAction::Button(id))
                 if id == CLOSE_BUTTON && self.homework.view.is_some() =>
             {
-                self.homework_finish(|state| HomeworkLogin::result_cancelled(state));
+                self.homework_finish(HomeworkLogin::result_cancelled);
             }
             Event::ViewFailed { view, .. } if self.homework.mine(*view) => {
                 self.homework_finish(|state| HomeworkLogin::result_error(state, FAILED_MESSAGE));

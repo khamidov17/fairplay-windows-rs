@@ -43,12 +43,25 @@ pub enum ProfileKind {
 /// Everything the shell reports. Delivered in order, never from two threads at once.
 #[derive(Clone, Debug)]
 pub enum Event {
+    StartPageReady,
+    SiteDataCleared {
+        view: ViewId,
+        ok: bool,
+    },
+    ViewCloseRequested {
+        view: ViewId,
+    },
     /// About 4 times a second (the `Host` sends it). The only source of time for timers.
     Tick,
     /// The shell finished creating the view the app asked for in [`UiCommand::OpenView`].
-    ViewReady { view: ViewId },
+    ViewReady {
+        view: ViewId,
+    },
     /// Creating the view failed (no WebView2, profile locked). The app decides what the student sees.
-    ViewFailed { view: ViewId, reason: String },
+    ViewFailed {
+        view: ViewId,
+        reason: String,
+    },
     /// `NavigationCompleted`. `nav_id` is the id from [`NavInfo::nav_id`] of the matching start.
     NavigationCompleted {
         view: ViewId,
@@ -58,11 +71,19 @@ pub enum Event {
         http_status: Option<u16>,
     },
     /// `SourceChanged` (also single-page navigations).
-    SourceChanged { view: ViewId, url: String },
+    SourceChanged {
+        view: ViewId,
+        url: String,
+    },
     /// `ContentLoading`: the new document started to load.
-    ContentLoading { view: ViewId },
+    ContentLoading {
+        view: ViewId,
+    },
     /// `DocumentTitleChanged`.
-    TitleChanged { view: ViewId, title: String },
+    TitleChanged {
+        view: ViewId,
+        title: String,
+    },
     /// `WebMessageReceived`: the raw JSON text and the `Source` of the sender.
     PageMessage {
         view: ViewId,
@@ -78,9 +99,16 @@ pub enum Event {
         http: bool,
     },
     /// The page's renderer died or hung.
-    ProcessFailed { view: ViewId, kind: ProcessFailure },
+    ProcessFailed {
+        view: ViewId,
+        kind: ProcessFailure,
+    },
     /// A download the app allowed finished or failed.
-    DownloadFinished { view: ViewId, id: u64, ok: bool },
+    DownloadFinished {
+        view: ViewId,
+        id: u64,
+        ok: bool,
+    },
     /// A top-level window of the browser process that is not a view (file picker, print preview,
     /// a native dialog). See [`Event::BrowserWindow`] answers in [`UiCommand::CloseWindow`].
     BrowserWindow {
@@ -90,13 +118,20 @@ pub enum Event {
         handle: isize,
     },
     /// The student answered (or dismissed) a dialog.
-    DialogResult { id: DialogId, result: DialogResult },
+    DialogResult {
+        id: DialogId,
+        result: DialogResult,
+    },
     /// A toolbar button or the address box.
     Toolbar(ToolbarAction),
     /// A `fairplay://` link, from the command line or a second launch.
-    OpenLink { url: String },
+    OpenLink {
+        url: String,
+    },
     /// The network came or went.
-    NetworkChanged { available: bool },
+    NetworkChanged {
+        available: bool,
+    },
     /// The display layout changed (refit the locked window).
     DisplayChanged,
     /// The window asked to close (the X button, Alt+F4, Quit menu). The app answers with
@@ -107,7 +142,10 @@ pub enum Event {
     /// The student pressed the Home button of an unlocked site, the Back arrow of a server page, etc.
     /// is an [`ToolbarAction`]; this one is the clipboard/foreground reports the lockdown crate raises.
     /// The shell never sends it; the lockdown callbacks do. Kept here so tests can inject guard events.
-    GuardEvent { kind: String, detail: String },
+    GuardEvent {
+        kind: String,
+        detail: String,
+    },
     NativeGuardEvent {
         generation: u64,
         kind: String,
@@ -253,6 +291,7 @@ pub struct ToolbarButton {
 /// The shell reports a navigation before it happens and needs the answer at once.
 #[derive(Clone, Debug)]
 pub struct NavInfo {
+    pub kind: fp_core::connect::scope::NavigationKind,
     pub view: ViewId,
     pub nav_id: u64,
     pub url: String,
@@ -281,6 +320,7 @@ pub enum NavDecision {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NewWindowDecision {
     Refuse,
+    OpenChild { view: ViewId },
     OpenTab { box_tab: bool },
 }
 

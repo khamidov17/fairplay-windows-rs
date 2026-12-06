@@ -113,6 +113,8 @@ pub enum HelperError {
 pub trait HelperHost: Send + Sync {
     fn start(&self, lock_generation: u64) -> Result<(), HelperError>;
     fn is_running(&self) -> bool;
+    fn arm_restart(&self, mode: fp_core::watchdog::RestartMode) -> Result<(), HelperError>;
+    fn disarm_restart(&self) -> Result<(), HelperError>;
     /// The authorised clean release: the helper exits without restoring or relaunching.
     fn release(&self, authority: &ReleaseAuthority) -> Result<(), HelperError>;
 }
@@ -144,6 +146,13 @@ pub trait SystemHost: Send + Sync {
     fn is_junction(&self, path: &std::path::Path) -> bool;
     /// The process id of this app and an unpredictable machine fingerprint for the native-browser identity.
     fn boot_session(&self) -> Option<String>;
+    fn process_identity(&self) -> Option<SystemProcessIdentity>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemProcessIdentity {
+    pub pid: u32,
+    pub creation_ticks: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -183,6 +192,7 @@ pub trait UpdateHost: Send + Sync {
         context: fp_core::update::UpdateContext,
     ) -> Result<(), String>;
     fn begin_rollback(&self) -> Result<(), String>;
+    fn begin_recovery(&self) -> Result<(), String>;
 }
 
 /// Everything the app is given at start.

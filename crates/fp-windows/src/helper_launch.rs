@@ -4,7 +4,10 @@ use crate::{
 };
 use fp_core::{
     recovery::Owner,
-    watchdog::{READY_BYTES, RELEASE_BYTE, Ready},
+    watchdog::{
+        DISARM_RESTART_BYTE, MANAGED_RESTART_BYTE, NATIVE_RESTART_BYTE, READY_BYTES, RELEASE_BYTE,
+        RESTART_BYTE, Ready, RestartMode,
+    },
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -64,6 +67,66 @@ pub struct VerifiedHelper {
     path: PathBuf,
     _image: File,
     _directories: Vec<File>,
+}
+
+pub struct VerifiedParentImage(VerifiedHelper);
+
+impl VerifiedParentImage {
+    pub(crate) fn capture(parent: &ProcessWatch) -> io::Result<Self> {
+        if parent.has_exited()? {
+            return Err(invalid());
+        }
+        let path = parent.image_path()?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || metadata.len() > MAX_HELPER_BYTES
+        {
+            return Err(invalid());
+        }
+        let mut hash = Sha256::new();
+        let mut buffer = [0u8; 65_536];
+        let mut total = 0u64;
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            total = total.checked_add(count as u64).ok_or_else(invalid)?;
+            if total > MAX_HELPER_BYTES {
+                return Err(invalid());
+            }
+            hash.update(&buffer[..count]);
+        }
+        let image = VerifiedHelper::open(&path, HelperPin::sha256(hash.finalize().into()))?;
+        if parent.has_exited()? || parent.image_path()? != path {
+            return Err(invalid());
+        }
+        Ok(Self(image))
+    }
+
+    pub fn launch(self, native: bool, exam_desktop: bool) -> io::Result<()> {
+        let mut command = std::process::Command::new(&self.0.path);
+        if exam_desktop {
+            command.arg("--exam-desktop");
+        }
+        if native {
+            command.arg("--relock");
+        }
+        let child = command
+            .current_dir(self.0.path.parent().ok_or_else(invalid)?)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        drop(child);
+        Ok(())
+    }
 }
 
 impl VerifiedHelper {
@@ -252,6 +315,45 @@ impl WatchdogChild {
     }
     pub fn is_running(&self) -> io::Result<bool> {
         Ok(!exited(&self.process, Duration::ZERO)?)
+    }
+    pub fn arm_restart(&self, mode: RestartMode) -> io::Result<()> {
+        self.send_intent(match mode {
+            RestartMode::Site => RESTART_BYTE,
+            RestartMode::Managed => MANAGED_RESTART_BYTE,
+            RestartMode::Native => NATIVE_RESTART_BYTE,
+        })
+    }
+
+    pub fn disarm_restart(&self) -> io::Result<()> {
+        if !self.is_running()? {
+            return Ok(());
+        }
+        match self.send_intent(DISARM_RESTART_BYTE) {
+            Err(_) if !self.is_running()? => Ok(()),
+            result => result,
+        }
+    }
+
+    fn send_intent(&self, intent: u8) -> io::Result<()> {
+        if !self.is_running()? {
+            return Err(invalid());
+        }
+        let control = self.control.as_ref().ok_or_else(invalid)?;
+        let mut written = 0;
+        if unsafe {
+            WriteFile(
+                control.as_raw_handle(),
+                &intent,
+                1,
+                &mut written,
+                null_mut(),
+            )
+        } == 0
+            || written != 1
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
     pub fn release(mut self) -> io::Result<()> {
         let result = (|| {
@@ -571,6 +673,48 @@ fn command_line(args: &[std::ffi::OsString]) -> io::Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_parent_image_fixture() {
+        if std::env::var_os("FP_PARENT_IMAGE_FIXTURE").is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    #[test]
+    fn captured_parent_image_stays_immutable_after_parent_death() {
+        use rand_core::{OsRng, RngCore};
+        let dir = std::env::temp_dir().join(format!(
+            "fairplay-parent-image-{}-{}",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("parent.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+        let mut child = std::process::Command::new(&path)
+            .args([
+                "--exact",
+                "helper_launch::tests::verified_parent_image_fixture",
+            ])
+            .env("FP_PARENT_IMAGE_FIXTURE", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = ProcessWatch::open(child.id()).unwrap();
+        let captured = VerifiedParentImage::capture(&process);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let captured = captured.unwrap();
+        assert!(VerifiedParentImage::capture(&process).is_err());
+        assert!(OpenOptions::new().write(true).open(&path).is_err());
+        assert!(std::fs::rename(&path, dir.join("replaced.exe")).is_err());
+        drop(captured);
+        assert!(OpenOptions::new().write(true).open(&path).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn helper_child_and_identity_can_cross_worker_threads() {

@@ -539,6 +539,16 @@ impl App {
             if let Some(exam) = self.oj.exam.as_mut() {
                 exam.releasing = false;
             }
+            if !self.p.lock.is_locked() {
+                let generation = self.lock_generation();
+                self.after(Duration::from_secs(1), move |app| {
+                    if app.lock_generation() == generation
+                        && app.lock_owner() == Some(LockOwner::Native)
+                    {
+                        app.oj_release(reason);
+                    }
+                });
+            }
             return false;
         }
         self.oj_clear_saved();
@@ -633,6 +643,7 @@ impl App {
                 detail: "native lock watchdog was stopped; started again".into(),
             });
         }
+        self.arm_exam_restart();
         self.oj_keeper_start();
     }
 }

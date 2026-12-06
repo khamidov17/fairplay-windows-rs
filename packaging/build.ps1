@@ -57,12 +57,40 @@ foreach ($p in @($ShellPackage, $WatchdogPackage)) {
     if ($p -and ($packages -notcontains $p)) { $packages += @("-p", $p) }
 }
 $profileArgs = if ($BuildProfile -eq "release") { @("--release") } else { @("--profile", $BuildProfile) }
-if (-not $SkipBuild) {
-    Invoke-Checked "cargo build" { cargo build @profileArgs --locked --target $Target @packages }
-}
 $metadata = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json)
 if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed." }
 $release = Join-Path (Join-Path $metadata.target_directory $Target) $(if ($BuildProfile -eq "release") { "release" } else { $BuildProfile })
+$configured = $ShellPackage -eq "fp-shell" -and ($env:FAIRPLAY_BUILD_JSON -or $env:FAIRPLAY_APP_KEY)
+if ($SkipBuild -and $configured) { throw "Configured packages must rebuild the shell against the actual watchdog hash; omit -SkipBuild." }
+if (-not $SkipBuild) {
+    if ($configured) {
+        if (-not $WatchdogPackage) { throw "A configured FairPlay build requires its watchdog package." }
+        Invoke-Checked "watchdog build" { cargo build @profileArgs --locked --target $Target -p $WatchdogPackage }
+        $helperImage = Join-Path $release "$WatchdogBin.exe"
+        $helperHash = (Get-FileHash -LiteralPath $helperImage -Algorithm SHA256).Hash.ToLowerInvariant()
+        $oldPin = $env:FAIRPLAY_WATCHDOG_SHA256
+        $oldJson = $env:FAIRPLAY_BUILD_JSON
+        try {
+            $env:FAIRPLAY_WATCHDOG_SHA256 = $helperHash
+            if ($oldJson) {
+                try { $build = $oldJson | ConvertFrom-Json -AsHashtable }
+                catch { throw "Embedded build configuration is invalid JSON." }
+                if ($build -isnot [System.Collections.IDictionary]) { throw "Embedded build configuration must be an object." }
+                $build["WatchdogSha256"] = $helperHash
+                $env:FAIRPLAY_BUILD_JSON = $build | ConvertTo-Json -Depth 20 -Compress
+            }
+            Invoke-Checked "configured shell build" { cargo build @profileArgs --locked --target $Target -p $ShellPackage -p fp-update }
+            if ((Get-FileHash -LiteralPath $helperImage -Algorithm SHA256).Hash.ToLowerInvariant() -ne $helperHash) {
+                throw "The watchdog changed while the configured shell was built."
+            }
+        } finally {
+            $env:FAIRPLAY_WATCHDOG_SHA256 = $oldPin
+            $env:FAIRPLAY_BUILD_JSON = $oldJson
+        }
+    } else {
+        Invoke-Checked "cargo build" { cargo build @profileArgs --locked --target $Target @packages }
+    }
+}
 
 function Resolve-Exe([string]$name) {
     $path = Join-Path $release "$name.exe"
@@ -93,7 +121,18 @@ if ($AssetsDir) {
     if (-not (Test-Path -LiteralPath $AssetsDir -PathType Container)) { throw "AssetsDir '$AssetsDir' does not exist." }
     Copy-Item -LiteralPath $AssetsDir -Destination (Join-Path $app "app-assets") -Recurse
 }
-foreach ($file in $ExtraFiles) { Copy-Item -LiteralPath $file -Destination $app }
+foreach ($file in $ExtraFiles) {
+    $extraItem = Get-Item -LiteralPath $file
+    if ($extraItem.PSIsContainer) { throw "ExtraFiles entries must be files." }
+    $extraName = $extraItem.Name.TrimEnd([char[]]@(' ', '.'))
+    if ($extraName -in @("FairPlay.exe", "FairPlay.Shell.exe", "FairPlay.Watchdog.exe", "FairPlay.Update.exe")) {
+        throw "ExtraFiles cannot replace a packaged executable."
+    }
+    Copy-Item -LiteralPath $file -Destination $app
+}
+if ($configured -and (Get-FileHash -LiteralPath (Join-Path $app "FairPlay.Watchdog.exe") -Algorithm SHA256).Hash.ToLowerInvariant() -ne $helperHash) {
+    throw "The staged watchdog differs from the configured application pin."
+}
 $setupStub = Resolve-Exe "fp-setup"
 $packer = Resolve-Exe "fp-pack"
 

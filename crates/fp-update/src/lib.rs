@@ -14,6 +14,8 @@
 pub mod apply;
 pub mod cache;
 pub mod check;
+#[cfg(any(windows, test))]
+mod command_line;
 pub mod decision;
 pub mod download;
 pub mod error;

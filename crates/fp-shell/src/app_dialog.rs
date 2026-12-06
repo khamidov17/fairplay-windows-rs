@@ -1,8 +1,9 @@
-use crate::gui::{child, get_text};
+use crate::gui::{child, get_text, set_text};
 use crate::shell::{Shell, current};
 use fp_app::api::{DialogResult, DialogSpec, Event};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -11,6 +12,7 @@ use windows::core::{HSTRING, Result, w};
 const CLASS: windows::core::PCWSTR = w!("FairPlayApplicationDialog");
 const BUTTON_BASE: u16 = 2000;
 const EM_LIMITTEXT: u32 = 0x00C5;
+const COUNTDOWN_TIMER: usize = 1;
 
 thread_local! {
     static DIALOGS: RefCell<Vec<Rc<AppDialog>>> = const { RefCell::new(Vec::new()) };
@@ -33,6 +35,8 @@ struct AppDialog {
     spec: DialogSpec,
     input: Option<HWND>,
     checks: Vec<(String, HWND)>,
+    countdown: Option<HWND>,
+    opened: Instant,
 }
 
 pub fn show(shell: &Rc<Shell>, id: u64, spec: DialogSpec) -> Result<()> {
@@ -150,6 +154,23 @@ pub fn show(shell: &Rc<Shell>, id: u64, spec: DialogSpec) -> Result<()> {
             checks.push((check.id.clone(), control));
             y += 28;
         }
+        let countdown = if let Some(seconds) = spec.countdown_seconds {
+            let control = child(
+                hwnd,
+                shell.instance(),
+                w!("STATIC"),
+                &countdown_text(seconds, Duration::ZERO),
+                WS_VISIBLE,
+                WINDOW_EX_STYLE::default(),
+                0,
+                font,
+            )?;
+            SetWindowPos(control, None, 20, y, 570, 24, SWP_NOZORDER)?;
+            y += 28;
+            Some(control)
+        } else {
+            None
+        };
         for (index, button) in spec.buttons.iter().take(12).enumerate() {
             let style = if spec.default_button.as_deref() == Some(&button.id) {
                 BS_DEFPUSHBUTTON
@@ -185,9 +206,14 @@ pub fn show(shell: &Rc<Shell>, id: u64, spec: DialogSpec) -> Result<()> {
             spec,
             input,
             checks,
+            countdown,
+            opened: Instant::now(),
         });
         DIALOGS.with(|dialogs| dialogs.borrow_mut().push(dialog));
         std::mem::forget(pending_window);
+        if countdown.is_some() {
+            SetTimer(Some(hwnd), COUNTDOWN_TIMER, 200, None);
+        }
         let _ = EnableWindow(shell.hwnd, false);
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
@@ -211,6 +237,7 @@ pub fn close(id: u64) {
                     .any(|other| other.owner == dialog.owner)
             });
             let _ = EnableWindow(dialog.owner, !another);
+            let _ = KillTimer(Some(dialog.hwnd), COUNTDOWN_TIMER);
             let _ = DestroyWindow(dialog.hwnd);
         }
     }
@@ -248,6 +275,13 @@ fn collect_result(dialog: &AppDialog, button: Option<String>) -> DialogResult {
     }
 }
 
+fn countdown_text(seconds: u32, elapsed: Duration) -> String {
+    let remaining = Duration::from_secs(seconds.into()).saturating_sub(elapsed);
+    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+    let unit = if seconds == 1 { "second" } else { "seconds" };
+    format!("{seconds} {unit} remaining")
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -257,6 +291,14 @@ unsafe extern "system" fn window_proc(
     let dialog = DIALOGS.with(|dialogs| dialogs.borrow().iter().find(|d| d.hwnd == hwnd).cloned());
     if let Some(dialog) = dialog {
         match message {
+            WM_TIMER if wparam.0 == COUNTDOWN_TIMER => {
+                if let (Some(control), Some(seconds)) =
+                    (dialog.countdown, dialog.spec.countdown_seconds)
+                {
+                    set_text(control, &countdown_text(seconds, dialog.opened.elapsed()));
+                }
+                return LRESULT(0);
+            }
             WM_CLOSE => {
                 answer(&dialog, None);
                 return LRESULT(0);
@@ -311,6 +353,20 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn countdown_uses_elapsed_time_without_authorizing_an_action() {
+        assert_eq!(countdown_text(10, Duration::ZERO), "10 seconds remaining");
+        assert_eq!(
+            countdown_text(10, Duration::from_millis(9_999)),
+            "1 second remaining"
+        );
+        assert_eq!(
+            countdown_text(10, Duration::from_secs(10)),
+            "0 seconds remaining"
+        );
+        assert_eq!(countdown_text(10, Duration::MAX), "0 seconds remaining");
+    }
+
+    #[test]
     fn native_input_checks_disabled_buttons_and_enter_use_the_app_specification() {
         let shell = Shell::create(
             Box::new(StandaloneBrain::new(
@@ -349,10 +405,11 @@ mod tests {
                 label: "Listed apps".into(),
                 checked: true,
             }],
-            countdown_seconds: None,
+            countdown_seconds: Some(10),
         };
         show(&shell, 42, spec).unwrap();
         let dialog = DIALOGS.with(|dialogs| dialogs.borrow().last().unwrap().clone());
+        assert_eq!(get_text(dialog.countdown.unwrap()), "10 seconds remaining");
         unsafe {
             SetWindowTextW(dialog.input.unwrap(), w!("12345678")).unwrap();
             SendMessageW(

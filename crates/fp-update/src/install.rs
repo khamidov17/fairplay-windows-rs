@@ -63,6 +63,18 @@ pub struct InstallServices<'a> {
     pub sleeper: &'a dyn Sleeper,
 }
 
+fn refuse_saved_native_registry(registry: &dyn Registry) -> Result<()> {
+    for key in [
+        r"Software\FairPlay\NativeLock",
+        r"Software\FairPlay-Dev\NativeLock",
+    ] {
+        if !matches!(registry.has_value(key, Some("state")), Ok(false)) {
+            return Err(UpdateError::Refused(fp_core::update::Refusal::Locked));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
     pub version: String,
@@ -100,6 +112,7 @@ pub fn install(
     request: &InstallRequest<'_>,
     services: &mut InstallServices<'_>,
 ) -> Result<Installed> {
+    refuse_saved_native_registry(services.registry)?;
     services
         .activity
         .context()
@@ -136,6 +149,12 @@ pub fn install(
             &app,
         )?;
         verify_tree(&app, &manifest)?;
+        refuse_saved_native_registry(services.registry)?;
+        services
+            .activity
+            .context()
+            .may_install()
+            .map_err(UpdateError::Refused)?;
         // 2. Place it: current -> previous, staged -> current (or just staged -> current on a fresh install).
         fs::create_dir_all(layout.root())?;
         remove_dir_all_if_exists(&layout.previous())?;
@@ -241,6 +260,7 @@ pub fn uninstall(
     registry: &mut dyn Registry,
     activity: &dyn ExamActivity,
 ) -> Result<Uninstalled> {
+    refuse_saved_native_registry(registry)?;
     activity
         .context()
         .may_install()
@@ -429,6 +449,54 @@ mod tests {
     }
 
     #[test]
+    fn exam_started_during_staging_preserves_existing_install() {
+        struct LockDuringStaging(std::path::PathBuf);
+        impl SecureDirs for LockDuringStaging {
+            fn create_private(&self, path: &Path) -> std::io::Result<()> {
+                fs::create_dir_all(&self.0)?;
+                fs::write(self.0.join(crate::paths::ACTIVE_EXAM_MARKER), b"locked")?;
+                fs::create_dir_all(path)
+            }
+        }
+
+        let mut f = fx();
+        run(&mut f, "0.9.0", true).unwrap();
+        let payload = payload_zip("0.9.1");
+        let activity = MarkerActivity {
+            data_dir: f.layout.data_dir(),
+        };
+        let dirs = LockDuringStaging(f.layout.data_dir());
+        let result = install(
+            &f.layout,
+            &InstallRequest {
+                payload: &payload,
+                stub: b"new installer",
+                desktop_shortcut: true,
+                today: "20261206",
+                now_unix: 10,
+            },
+            &mut InstallServices {
+                registry: &mut f.reg,
+                shortcuts: &f.sc,
+                dirs: &dirs,
+                activity: &activity,
+                sleeper: &NoSleep,
+            },
+        );
+        assert!(matches!(result, Err(UpdateError::Refused(_))));
+        assert_eq!(fs::read(f.layout.main_exe()).unwrap(), b"rust shell 0.9.0");
+        assert_eq!(read_installed_version(&f.layout).as_deref(), Some("0.9.0"));
+        assert_eq!(fs::read(f.layout.uninstaller()).unwrap(), b"MZ setup stub");
+        assert!(
+            f.layout
+                .data_dir()
+                .join(crate::paths::ACTIVE_EXAM_MARKER)
+                .exists()
+        );
+        assert!(!f.layout.previous().exists());
+    }
+
+    #[test]
     fn fresh_install_lays_out_files_registry_and_shortcuts() {
         let mut f = fx();
         let done = run(&mut f, "0.9.0", true).unwrap();
@@ -471,6 +539,74 @@ mod tests {
     }
 
     #[test]
+    fn saved_native_files_and_registry_refuse_update_repair_and_uninstall() {
+        let mut f = fx();
+        run(&mut f, "0.9.0", true).unwrap();
+        fs::create_dir_all(f.layout.data_dir()).unwrap();
+        fs::write(f.layout.data_dir().join("offline-answer.dat"), b"answer").unwrap();
+        for name in ["native-lock.dat", "native-lock.dev.dat"] {
+            let path = f.layout.data_dir().join(name);
+            fs::write(&path, b"protected or corrupt saved lock").unwrap();
+            assert!(matches!(
+                run(&mut f, "0.9.1", true),
+                Err(UpdateError::Refused(_))
+            ));
+            assert!(matches!(
+                run(&mut f, "0.9.0", true),
+                Err(UpdateError::Refused(_))
+            ));
+            let activity = MarkerActivity {
+                data_dir: f.layout.data_dir(),
+            };
+            assert!(matches!(
+                uninstall(&f.layout, &mut f.reg, &activity),
+                Err(UpdateError::Refused(_))
+            ));
+            assert_eq!(fs::read(f.layout.main_exe()).unwrap(), b"rust shell 0.9.0");
+            assert_eq!(fs::read(&path).unwrap(), b"protected or corrupt saved lock");
+            fs::remove_file(path).unwrap();
+        }
+        for key in [
+            r"Software\FairPlay\NativeLock",
+            r"Software\FairPlay-Dev\NativeLock",
+        ] {
+            f.reg
+                .set(
+                    key,
+                    Some("state"),
+                    &Value::Str("corrupt saved state".into()),
+                )
+                .unwrap();
+            assert!(matches!(
+                run(&mut f, "0.9.1", true),
+                Err(UpdateError::Refused(_))
+            ));
+            let activity = MarkerActivity {
+                data_dir: f.layout.data_dir(),
+            };
+            assert!(matches!(
+                uninstall(&f.layout, &mut f.reg, &activity),
+                Err(UpdateError::Refused(_))
+            ));
+            assert_eq!(
+                f.reg.get_string(key, Some("state")).unwrap().as_deref(),
+                Some("corrupt saved state")
+            );
+            f.reg.set(key, Some("state"), &Value::Dword(0)).unwrap();
+            assert!(matches!(
+                run(&mut f, "0.9.1", true),
+                Err(UpdateError::Refused(_))
+            ));
+            f.reg.delete_tree(key).unwrap();
+        }
+        run(&mut f, "0.9.1", true).unwrap();
+        assert_eq!(
+            fs::read(f.layout.data_dir().join("offline-answer.dat")).unwrap(),
+            b"answer"
+        );
+    }
+
+    #[test]
     fn desktop_shortcut_is_optional() {
         let mut f = fx();
         run(&mut f, "0.9.0", false).unwrap();
@@ -482,13 +618,13 @@ mod tests {
         let mut f = fx();
         run(&mut f, "0.9.0", true).unwrap();
         fs::create_dir_all(f.layout.data_dir()).unwrap();
-        fs::write(f.layout.data_dir().join("native-lock.dat"), b"sealed").unwrap();
+        fs::write(f.layout.data_dir().join("offline-answer.dat"), b"sealed").unwrap();
         fs::write(f.layout.current().join("stale.dll"), b"old").unwrap();
         run(&mut f, "0.9.1", true).unwrap();
         assert_eq!(fs::read(f.layout.main_exe()).unwrap(), b"rust shell 0.9.1");
         assert!(!f.layout.current().join("stale.dll").exists());
         assert_eq!(
-            fs::read(f.layout.data_dir().join("native-lock.dat")).unwrap(),
+            fs::read(f.layout.data_dir().join("offline-answer.dat")).unwrap(),
             b"sealed"
         );
     }
@@ -525,7 +661,7 @@ mod tests {
         .unwrap();
         fs::create_dir_all(l.data_dir().join("logs")).unwrap();
         for (n, c) in [
-            ("native-lock.dat", "sealed"),
+            ("offline-answer.dat", "sealed"),
             ("locked.marker", "{}"),
             ("accessibility-keys.json", "[]"),
             ("policy-journal.json", "{}"),
@@ -534,7 +670,7 @@ mod tests {
         }
         f.reg
             .set(
-                r"Software\FairPlay\NativeLock",
+                r"Software\FairPlay\Preferences",
                 Some("state"),
                 &Value::Str("counters".into()),
             )
@@ -581,7 +717,7 @@ mod tests {
         assert!(migration::migration_recorded(&l));
         assert_eq!(
             f.reg
-                .get_string(r"Software\FairPlay\NativeLock", Some("state"))
+                .get_string(r"Software\FairPlay\Preferences", Some("state"))
                 .unwrap()
                 .as_deref(),
             Some("counters")
@@ -698,14 +834,14 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_removes_the_app_but_never_the_lock_state() {
+    fn uninstall_removes_the_app_but_preserves_unrelated_offline_data() {
         let mut f = fx();
         run(&mut f, "0.9.0", true).unwrap();
         fs::create_dir_all(f.layout.data_dir()).unwrap();
-        fs::write(f.layout.data_dir().join("native-lock.dat"), b"sealed").unwrap();
+        fs::write(f.layout.data_dir().join("offline-answer.dat"), b"sealed").unwrap();
         f.reg
             .set(
-                r"Software\FairPlay\NativeLock",
+                r"Software\FairPlay\Preferences",
                 Some("state"),
                 &Value::Str("counters".into()),
             )
@@ -726,12 +862,12 @@ mod tests {
         );
         assert!(!registry_plan::protocol_is_ours(&f.reg, &f.layout.main_exe()).unwrap());
         assert_eq!(
-            fs::read(f.layout.data_dir().join("native-lock.dat")).unwrap(),
+            fs::read(f.layout.data_dir().join("offline-answer.dat")).unwrap(),
             b"sealed"
         );
         assert!(
             f.reg
-                .get_string(r"Software\FairPlay\NativeLock", Some("state"))
+                .get_string(r"Software\FairPlay\Preferences", Some("state"))
                 .unwrap()
                 .is_some()
         );

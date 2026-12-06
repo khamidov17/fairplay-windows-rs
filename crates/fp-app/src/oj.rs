@@ -103,6 +103,7 @@ pub(crate) struct OjState {
     pub exam: Option<Exam>,
     /// A start or a relock is in progress (before the exam exists).
     pub starting: bool,
+    pub relock_requested: bool,
 }
 
 impl OjState {
@@ -111,6 +112,7 @@ impl OjState {
             gateway: None,
             exam: None,
             starting: false,
+            relock_requested: false,
         }
     }
 }
@@ -118,6 +120,12 @@ impl OjState {
 const NOTICE_LEFT_ALONE: &str = "Your PC remains locked.";
 
 impl App {
+    pub fn request_native_relock(&mut self) {
+        if !self.started {
+            self.oj.relock_requested = true;
+        }
+    }
+
     /// True from the moment a DKU OJ exam starts until it is released (the updater and the start page
     /// wait for it).
     pub(crate) fn oj_active(&self) -> bool {

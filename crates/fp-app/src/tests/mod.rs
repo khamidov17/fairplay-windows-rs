@@ -6,3 +6,7 @@ mod smoke;
 mod startup;
 
 mod connect;
+
+mod generic;
+
+mod canvas;

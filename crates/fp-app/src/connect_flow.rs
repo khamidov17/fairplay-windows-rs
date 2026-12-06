@@ -4,9 +4,7 @@ use crate::config::{APP_VERSION, AppConfig};
 use crate::lockctl::LockOwner;
 use crate::ports::{BoxedPending, Ports};
 use fp_core::connect::exit::{EndReason, ExitDecision};
-use fp_core::connect::scope::{
-    ExamSiteScope, NavigationAction, NavigationKind, SignInScope, Verdict,
-};
+use fp_core::connect::scope::{ExamSiteScope, NavigationAction, SignInScope, Verdict};
 use fp_core::connect::session::{
     Confirmation, ConnectSession, LeaveOutcome, Phase, Release, Request, RequestKind, SessionError,
     TicketOutcome,
@@ -332,10 +330,10 @@ impl App {
             }
             RequestKind::Ticket => match session.complete_ticket(&request, status, body, now) {
                 Ok(TicketOutcome::Load(url)) => {
-                    if self.connect_owns_lock() {
-                        if let Some(view) = self.connect.view {
-                            self.view_command(view, UiCommand::Navigate { view, url: url.into() });
-                        }
+                    if self.connect_owns_lock()
+                        && let Some(view) = self.connect.view
+                    {
+                        self.view_command(view, UiCommand::Navigate { view, url: url.into() });
                     }
                 }
                 Ok(TicketOutcome::RetryAt(at)) => self.connect.ticket_due = Some(at),
@@ -489,6 +487,7 @@ impl App {
                     true,
                 );
             }
+            self.arm_exam_restart();
         }
         if self.connect.ticket_due.is_some_and(|at| at <= now) {
             self.connect_ticket();
@@ -729,17 +728,10 @@ impl App {
                     return Answer::deny(query);
                 };
                 let source = web_url(&info.source);
-                let kind = if info.method.eq_ignore_ascii_case("POST") {
-                    NavigationKind::Form
-                } else if info.user_initiated {
-                    NavigationKind::Link
-                } else {
-                    NavigationKind::Other
-                };
                 let verdict = scope.decide(&NavigationAction {
                     url: &url,
                     main_frame: true,
-                    kind,
+                    kind: info.kind,
                     navigation_id: Some(info.nav_id),
                     source: source.as_ref(),
                     source_origin: source.as_ref().map(Url::origin),
@@ -766,13 +758,15 @@ impl App {
                 Answer::Allow(allow)
             }
             Query::Resource { url, kind, .. } => {
-                let allow = web_url(url).is_some_and(|url| {
-                    if *kind == ResourceKind::Subresource {
-                        scope.site().scheme_ok(&url)
-                    } else {
-                        scope.response_allowed(&url, None)
-                    }
-                });
+                let allow = (*kind == ResourceKind::Subresource
+                    && Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "data" | "blob")))
+                    || web_url(url).is_some_and(|url| {
+                        if *kind == ResourceKind::Subresource {
+                            scope.site().scheme_ok(&url)
+                        } else {
+                            scope.response_allowed(&url, None)
+                        }
+                    });
                 Answer::Allow(allow)
             }
             Query::NewWindow { url, .. } => {

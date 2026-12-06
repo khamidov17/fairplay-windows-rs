@@ -220,6 +220,7 @@ pub fn rules(host: Arc<Host>, view: u32, server_origin: String, server_page: boo
             source: String::new(),
             server_origin: server_origin.clone(),
             server_page,
+            main_target: None,
         })
     })
 }
@@ -231,6 +232,7 @@ struct ApplicationPolicy {
     source: String,
     server_origin: String,
     server_page: bool,
+    main_target: Option<String>,
 }
 
 impl PanePolicy for ApplicationPolicy {
@@ -277,9 +279,13 @@ impl PanePolicy for ApplicationPolicy {
             user_initiated: n.user_initiated,
             redirected: n.redirected,
             method: n.method.clone().unwrap_or_else(|| "GET".into()),
+            kind: crate::policy::ExamNavigator::kind_of(n, false),
             open_tabs: self.open_tabs.get(),
         }) {
-            api::NavDecision::Allow => NavVerdict::Allow,
+            api::NavDecision::Allow => {
+                self.main_target = Some(n.url.clone());
+                NavVerdict::Allow
+            }
             api::NavDecision::Block { notice } => NavVerdict::Cancel {
                 notice: (!notice.is_empty()).then_some(notice),
             },
@@ -297,22 +303,27 @@ impl PanePolicy for ApplicationPolicy {
         self.host.resource_requested(
             self.view,
             url,
-            if document {
-                api::ResourceKind::Document
-            } else {
-                api::ResourceKind::Subresource
-            },
+            crate::browser_events::resource_kind(url, document, self.main_target.as_deref()),
             &self.source,
         )
     }
     fn new_window(&mut self, url: &str, user: bool, source: Option<&str>) -> PopupVerdict {
-        let _ = self
+        match self
             .host
-            .new_window_requested(self.view, url, user, source.unwrap_or_default());
-        PopupVerdict::Refuse { notice: None }
+            .new_window_requested(self.view, url, user, source.unwrap_or_default())
+        {
+            api::NewWindowDecision::OpenChild { view } => PopupVerdict::ApplicationChild { view },
+            api::NewWindowDecision::OpenTab { box_tab } => PopupVerdict::NewTab {
+                url: url.into(),
+                box_tab,
+            },
+            api::NewWindowDecision::Refuse => PopupVerdict::Refuse { notice: None },
+        }
     }
+
     fn committed(&mut self, url: &str, _id: u64) {
         self.source = url.into();
+        self.main_target = Some(url.into());
         self.host.send(Event::ContentLoading { view: self.view });
     }
     fn ended(&mut self, url: &str, id: u64, success: bool) {

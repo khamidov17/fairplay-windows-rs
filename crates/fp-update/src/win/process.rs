@@ -1,48 +1,185 @@
 use crate::apply::{AppProcess, Launcher, ParentWaiter};
 use fp_windows::runtime::ProcessWatch;
 use std::io;
-use std::os::windows::process::CommandExt;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
-use std::process::{Child, Command};
 use std::time::Duration;
+use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DETACHED_PROCESS,
+    PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
 pub struct WinLauncher;
 
-pub struct Spawned(Child);
+pub struct Spawned(OwnedHandle, Option<OwnedHandle>);
+
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
+};
+
+fn active_processes(job: &OwnedHandle) -> io::Result<u32> {
+    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    let ok = unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+            std::mem::size_of_val(&accounting) as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(accounting.ActiveProcesses)
+}
 
 impl AppProcess for Spawned {
     fn has_exited(&mut self) -> bool {
-        !matches!(self.0.try_wait(), Ok(None))
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) != WAIT_TIMEOUT }
     }
 
     fn kill(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Some(job) = &self.1 {
+            unsafe {
+                TerminateJobObject(job.as_raw_handle(), 1);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while active_processes(job).ok() != Some(0) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        unsafe {
+            if WaitForSingleObject(self.0.as_raw_handle(), 0) != WAIT_OBJECT_0 {
+                TerminateProcess(self.0.as_raw_handle(), 1);
+                WaitForSingleObject(self.0.as_raw_handle(), 5_000);
+            }
+        }
     }
+}
+
+fn terminated(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
+    let mut units: Vec<u16> = value.encode_wide().collect();
+    if units.is_empty() || units.contains(&0) || units.len() > 32_766 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid process path",
+        ));
+    }
+    units.push(0);
+    Ok(units)
+}
+
+fn spawn_default(exe: &Path, args: &[&str], flags: u32, track_tree: bool) -> io::Result<Spawned> {
+    let exe = exe.canonicalize()?;
+    let executable = terminated(exe.as_os_str())?;
+    let directory = terminated(
+        exe.parent()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "process directory is missing")
+            })?
+            .as_os_str(),
+    )?;
+    let mut arguments: Vec<Vec<u16>> = vec![exe.as_os_str().encode_wide().collect()];
+    arguments.extend(args.iter().map(|arg| arg.encode_utf16().collect()));
+    let mut command = crate::command_line::encode(&arguments)?;
+    let mut desktop: Vec<u16> = "winsta0\\Default".encode_utf16().chain(Some(0)).collect();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: desktop.as_mut_ptr(),
+        ..Default::default()
+    };
+    let job = if track_tree {
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Some(unsafe { OwnedHandle::from_raw_handle(handle) })
+    } else {
+        None
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    let created = unsafe {
+        CreateProcessW(
+            executable.as_ptr(),
+            command.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            flags | if track_tree { CREATE_SUSPENDED } else { 0 },
+            std::ptr::null(),
+            directory.as_ptr(),
+            &startup,
+            &mut process,
+        )
+    };
+    if created == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let thread = unsafe { OwnedHandle::from_raw_handle(process.hThread) };
+    let child = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
+    if let Some(job) = &job {
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+            let error = io::Error::last_os_error();
+            unsafe {
+                TerminateProcess(child.as_raw_handle(), 1);
+                WaitForSingleObject(child.as_raw_handle(), 5_000);
+            }
+            return Err(error);
+        }
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+            let error = io::Error::last_os_error();
+            unsafe {
+                TerminateJobObject(job.as_raw_handle(), 1);
+                WaitForSingleObject(child.as_raw_handle(), 5_000);
+            }
+            return Err(error);
+        }
+    }
+    drop(thread);
+    Ok(Spawned(child, job))
 }
 
 impl Launcher for WinLauncher {
     fn start_app(&self, exe: &Path, args: &[&str]) -> io::Result<Box<dyn AppProcess>> {
-        let mut command = Command::new(exe);
-        command.args(args).creation_flags(CREATE_NEW_PROCESS_GROUP);
-        if let Some(dir) = exe.parent() {
-            command.current_dir(dir);
-        }
-        Ok(Box::new(Spawned(command.spawn()?)))
+        spawn_default(exe, args, CREATE_NEW_PROCESS_GROUP, true)
+            .map(|process| Box::new(process) as Box<dyn AppProcess>)
     }
 
     fn spawn_helper(&self, exe: &Path, args: &[String]) -> io::Result<()> {
-        let mut command = Command::new(exe);
-        command
-            .args(args)
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        if let Some(dir) = exe.parent() {
-            command.current_dir(dir);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        spawn_default(
+            exe,
+            &args,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+            false,
+        )
+        .map(drop)
+    }
+}
+
+pub fn wait_for_desktop_host(timeout: Duration) -> bool {
+    wait_for_named_host(r"Local\FairPlay.ExamDesktop.Host", timeout)
+}
+
+fn wait_for_named_host(name: &str, timeout: Duration) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let handle = unsafe { OpenMutexW(0x0010_0000, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32);
         }
-        command.spawn().map(drop)
+        drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -69,6 +206,7 @@ impl ParentWaiter for WinWaiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn cmd() -> std::path::PathBuf {
         std::path::PathBuf::from(
@@ -112,5 +250,135 @@ mod tests {
         assert!(!live.has_exited());
         live.kill();
         assert!(live.has_exited());
+    }
+
+    #[test]
+    fn failed_update_termination_covers_the_app_host_and_its_descendants() {
+        let mut child = spawn_default(
+            &cmd(),
+            &["/C", "ping -n 30 127.0.0.1 >nul"],
+            CREATE_NO_WINDOW,
+            true,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while active_processes(child.1.as_ref().unwrap()).unwrap() < 2
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let descendants = active_processes(child.1.as_ref().unwrap()).unwrap();
+        child.kill();
+        assert!(descendants >= 2, "the fixture must create a child process");
+        assert_eq!(active_processes(child.1.as_ref().unwrap()).unwrap(), 0);
+        assert!(child.has_exited());
+    }
+
+    #[test]
+    fn helper_waits_for_the_original_desktop_host_to_release_its_image() {
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name = format!(r"Local\FairPlay.UpdateHostTest.{}", std::process::id());
+        let units: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, units.as_ptr()) };
+        assert!(!handle.is_null());
+        let owner = unsafe { OwnedHandle::from_raw_handle(handle) };
+        assert!(!wait_for_named_host(&name, Duration::from_millis(30)));
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(owner);
+        });
+        assert!(wait_for_named_host(&name, Duration::from_secs(5)));
+        released.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture invoked by launcher_selects_default_desktop"]
+    fn default_desktop_child() {
+        use windows_sys::Win32::System::StationsAndDesktops::{
+            GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        let mut name = [0u16; 256];
+        let mut needed = 0;
+        unsafe {
+            let desktop = GetThreadDesktop(GetCurrentThreadId());
+            assert_ne!(
+                GetUserObjectInformationW(
+                    desktop,
+                    UOI_NAME,
+                    name.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&name) as u32,
+                    &mut needed,
+                ),
+                0
+            );
+        }
+        let end = name.iter().position(|unit| *unit == 0).unwrap();
+        assert_eq!(String::from_utf16(&name[..end]).unwrap(), "Default");
+    }
+
+    #[test]
+    fn launcher_selects_default_desktop() {
+        std::thread::spawn(|| {
+            use windows_sys::Win32::System::StationsAndDesktops::{
+                CloseDesktop, CreateDesktopW, GetThreadDesktop, SetThreadDesktop,
+            };
+            use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetExitCodeProcess};
+            let name: Vec<u16> = format!("FairPlayUpdateTest{}", std::process::id())
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let original = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+            let desktop = unsafe {
+                CreateDesktopW(
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0x1000_0000,
+                    std::ptr::null(),
+                )
+            };
+            assert!(!desktop.is_null(), "{}", io::Error::last_os_error());
+            struct Restore {
+                original: windows_sys::Win32::System::StationsAndDesktops::HDESK,
+                desktop: windows_sys::Win32::System::StationsAndDesktops::HDESK,
+            }
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    unsafe {
+                        SetThreadDesktop(self.original);
+                        CloseDesktop(self.desktop);
+                    }
+                }
+            }
+            let _restore = Restore { original, desktop };
+            assert_ne!(unsafe { SetThreadDesktop(desktop) }, 0);
+            let mut child = spawn_default(
+                &std::env::current_exe().unwrap(),
+                &[
+                    "--ignored",
+                    "--exact",
+                    "win::process::tests::default_desktop_child",
+                    "--nocapture",
+                ],
+                CREATE_NO_WINDOW,
+                false,
+            )
+            .unwrap();
+            let wait = unsafe { WaitForSingleObject(child.0.as_raw_handle(), 30_000) };
+            if wait != WAIT_OBJECT_0 {
+                child.kill();
+            }
+            assert_eq!(wait, WAIT_OBJECT_0);
+            let mut code = u32::MAX;
+            assert_ne!(
+                unsafe { GetExitCodeProcess(child.0.as_raw_handle(), &mut code) },
+                0
+            );
+            assert_eq!(code, 0);
+        })
+        .join()
+        .unwrap();
     }
 }

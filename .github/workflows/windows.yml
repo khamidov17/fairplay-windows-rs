@@ -36,6 +36,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B tools/test-managed-server-e2e.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/test-e2e-all.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/test-update-feed.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Type-check all Windows targets
         run: cargo check --locked --workspace --all-targets --target x86_64-pc-windows-msvc
       - name: Lint all Windows targets
@@ -66,6 +70,21 @@ jobs:
       - name: Test packaged install and uninstall
         shell: pwsh
         run: ./packaging/test-install-ci.ps1
+      - name: Test updater download apply health and rollback
+        shell: pwsh
+        run: ./packaging/test-update-path.ps1 -BuildProfile release -SkipBinaryBuild
+      - name: Preserve updater execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fairplay-updater-execution-windows-x64
+          path: |
+            out/validation/update-path.*
+            out/validation/update-path-setup.log
+            out/validation/probe.log
+            out/validation/server-*.log
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Preserve native package and install evidence
         if: always() && steps.native_package.outcome == 'success'
         uses: actions/upload-artifact@v4

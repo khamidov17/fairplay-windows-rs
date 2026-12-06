@@ -74,12 +74,13 @@ impl WindowsRegistryPolicy {
         let root = self.root.as_deref();
         #[cfg(not(test))]
         let root = None;
-        let values_gone = delete_default_values(root);
-        let journal_gone = match std::fs::remove_file(&self.journal_path) {
+        if !delete_default_values(root) {
+            return false;
+        }
+        match std::fs::remove_file(&self.journal_path) {
             Ok(()) => true,
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        };
-        values_gone && journal_gone
+        }
     }
 
     /// Restore a pending journal. True when nothing is left to restore.
@@ -221,8 +222,8 @@ fn delete_default_values(root: Option<&str>) -> bool {
         if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
             all = false;
         }
-        unsafe {
-            RegFlushKey(key.0);
+        if unsafe { RegFlushKey(key.0) } != ERROR_SUCCESS {
+            all = false;
         }
     }
     all

@@ -9,6 +9,8 @@ The default shell is now `fairplay`, with the watchdog included. `-Target x86_64
 
 The Windows validation workflow currently uses `-SkipVelopack` to exercise the native Setup and portable ZIP without claiming the legacy migration/feed gate is complete. It installs and uninstalls the packaged binaries on the disposable runner, verifies hashes, registrations and preserved data, and uploads the installer plus size/evidence reports. Those artifacts contain no production credentials; release startup refuses missing embedded configuration. They are validation artifacts, not an exam-ready release. Velopack packaging and C# updater acceptance remain a separate open gate.
 
+The workflow also runs `test-update-path.ps1 -BuildProfile release -SkipBinaryBuild` against loopback probe feeds and preserves process-handoff, health, rollback, hash-rejection and exam-marker results. Probe feeds are generated fixtures, not `vpk pack` migration evidence. The script refuses execution outside disposable GitHub Windows runners and refuses pre-existing installation/state data. See `docs/round-8-updater.md` for the tested boundaries.
+
 Output in `out/packaging`:
 
 | File | Purpose |
@@ -55,3 +57,5 @@ when both exist); with neither, the package is refused.
    (lock file, markers, logs) or `HKCU\Software\FairPlay\NativeLock` was touched.
 
 Code signing is not set up yet; SmartScreen will warn until the exes are signed.
+
+Configured builds now compile the watchdog first, derive its actual SHA-256, then compile the shell with that pin (including `FAIRPLAY_BUILD_JSON` inputs). The temporary build environment is restored and the helper hash is rechecked. `-SkipBuild` refuses configured packaging because it cannot repair a stale embedded pin; it remains suitable for the unconfigured CI validation package. The configured two-pass PowerShell path still needs Windows execution with coordinator-provided build configuration; no configuration values are printed or added to the repository.

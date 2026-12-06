@@ -99,6 +99,9 @@ impl NavVerdict {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PopupVerdict {
+    ApplicationChild {
+        view: u32,
+    },
     Refuse {
         notice: Option<String>,
     },

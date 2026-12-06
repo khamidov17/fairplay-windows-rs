@@ -114,6 +114,7 @@ impl App {
             return;
         };
         let id = request.id;
+        self.srv.beat_pending = Some(id);
         self.srv_http(request.request, move |app, result| {
             app.server_beat_done(id, result)
         });
@@ -134,6 +135,10 @@ impl App {
     }
 
     fn server_beat_done(&mut self, id: RequestId, result: Result<ApiResponse, NetFailure>) {
+        if self.srv.beat_pending != Some(id) {
+            return;
+        }
+        self.srv.beat_pending = None;
         let (status, body, _) = split(result);
         let now = self.srv_ms();
         let Some(managed) = self.srv.managed.as_mut() else {
@@ -154,6 +159,7 @@ impl App {
         {
             self.server_beat_status(&status);
         }
+        self.external_ticket_beat_ready();
     }
 
     // ---- the offline exit key ----
@@ -251,6 +257,44 @@ impl App {
         self.server_flush_outbox();
     }
 
+    pub(crate) fn server_record_recovered_marker(
+        &mut self,
+        digest: [u8; 32],
+        event: outbox::Event,
+    ) -> bool {
+        if self.srv.outbox_busy {
+            return false;
+        }
+        if self.srv.outbox.is_none() {
+            self.srv.outbox = self
+                .p
+                .stores
+                .outbox()
+                .ok()
+                .and_then(|store| outbox::Outbox::open(crate::ports::BoxedOutbox(store)).ok());
+        }
+        let Some(outbox) = self.srv.outbox.as_mut() else {
+            self.log(
+                "events",
+                "the recovered marker is retained because the outbox is unavailable",
+            );
+            return false;
+        };
+        if let Err(error) = outbox
+            .reload()
+            .and_then(|()| outbox.record_recovered_marker(digest, event, self.p.clock.wall_ms()))
+        {
+            self.log(
+                "events",
+                format!("the recovered marker is retained: {error:?}"),
+            );
+            self.server_flush_outbox();
+            return false;
+        }
+        self.server_flush_outbox();
+        true
+    }
+
     /// Send what is due (one batch at a time; a 401 is retried at once with the attempt's current token).
     pub(crate) fn server_flush_outbox(&mut self) {
         if self.srv.outbox_busy {
@@ -299,7 +343,7 @@ impl App {
                             format!("{} event(s) were refused for good", done.discarded),
                         );
                     }
-                    if done.refreshed || done.delivered > 0 {
+                    if done.retry_at.is_none() {
                         app.server_flush_outbox();
                     }
                 }

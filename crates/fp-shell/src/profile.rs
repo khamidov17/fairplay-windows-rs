@@ -2,19 +2,20 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::size_of;
 use std::os::windows::{fs::MetadataExt, fs::OpenOptionsExt, io::AsRawHandle};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 use webview2_com::take_pwstr;
-use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows::Win32::Security::{
     DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     SetKernelObjectSecurity,
 };
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FileDispositionInfo,
-    SetFileInformationByHandle, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+    WRITE_DAC,
 };
 use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
@@ -137,6 +138,9 @@ pub struct Profile {
     directory: Option<File>,
     _parents: Vec<File>,
     cleanup_allowed: bool,
+    persistent: bool,
+    ownership: Option<File>,
+    ledger: std::rc::Rc<crate::private_profiles::Ledger>,
 }
 
 impl Profile {
@@ -173,12 +177,93 @@ impl Profile {
         let path = root.join(format!("profile-{nonce:?}"));
         std::fs::create_dir(&path)?;
         let directory = open_owned_path(&path, true, true, true)?;
+        let ledger = crate::private_profiles::Ledger::open(path.clone())?;
         Ok(Self {
+            ledger,
             path,
             directory: Some(directory),
             _parents: parents,
             cleanup_allowed: true,
+            persistent: false,
+            ownership: None,
         })
+    }
+
+    pub fn persistent_in_folder(app_folder: &str) -> io::Result<Self> {
+        let local = unsafe {
+            take_pwstr(
+                SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)
+                    .map_err(io_error)?,
+            )
+        };
+        Self::persistent_at(PathBuf::from(local).join(app_folder).join("webview"))
+    }
+
+    pub(crate) fn persistent_at(path: PathBuf) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(io::Error::other("Browser profile root is not absolute"));
+        }
+        let mut current = PathBuf::new();
+        let mut parents = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => {
+                    current.push(prefix.as_os_str());
+                    continue;
+                }
+                Component::RootDir => current.push(component.as_os_str()),
+                Component::Normal(part) => {
+                    current.push(part);
+                    match std::fs::create_dir(&current) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Component::CurDir | Component::ParentDir => {
+                    return Err(io::Error::other("Unsafe browser profile path"));
+                }
+            }
+            parents.push(open_owned_path(&current, true, false, current == path)?);
+        }
+        let directory = parents
+            .pop()
+            .ok_or_else(|| io::Error::other("Browser profile directory is missing"))?;
+        let ownership = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | WRITE_DAC.0)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path.join("fairplay-rust-profile.lock"))?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe {
+            GetFileInformationByHandle(HANDLE(ownership.as_raw_handle()), &mut info)
+                .map_err(io_error)?;
+        }
+        if !ownership.metadata()?.is_file()
+            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || info.nNumberOfLinks != 1
+        {
+            return Err(io::Error::other("Unsafe browser profile ownership file"));
+        }
+        private_acl(&ownership)?;
+        let ledger = crate::private_profiles::Ledger::open(path.clone())?;
+        Ok(Self {
+            ledger,
+            path,
+            directory: Some(directory),
+            _parents: parents,
+            cleanup_allowed: false,
+            persistent: true,
+            ownership: Some(ownership),
+        })
+    }
+
+    pub(crate) fn ledger(&self) -> std::rc::Rc<crate::private_profiles::Ledger> {
+        self.ledger.clone()
     }
 
     pub fn path(&self) -> &Path {
@@ -195,6 +280,11 @@ impl Profile {
             return Err(io::Error::other("Browser shutdown was not acknowledged"));
         }
         if self.directory.is_none() {
+            return Ok(());
+        }
+        if self.persistent {
+            self.ownership.take();
+            self.directory.take();
             return Ok(());
         }
         let mut remaining = MAX_CLEANUP_ENTRIES;
@@ -221,6 +311,54 @@ impl Drop for Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_profile_retains_legacy_bytes_and_excludes_a_second_owner() {
+        let mut root = Profile::new().unwrap();
+        let path = root.path().join("webview");
+        let mut first = Profile::persistent_at(path.clone()).unwrap();
+        let marker = path.join("Default");
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::write(marker.join("offline-answer"), b"saved answer").unwrap();
+        assert!(Profile::persistent_at(path.clone()).is_err());
+        assert!(std::fs::rename(&path, path.with_extension("moved")).is_err());
+        first.browser_requested();
+        assert!(first.cleanup(false).is_err());
+        first.cleanup(true).unwrap();
+        drop(first);
+        let mut second = Profile::persistent_at(path).unwrap();
+        assert_eq!(
+            std::fs::read(marker.join("offline-answer")).unwrap(),
+            b"saved answer"
+        );
+        second.cleanup(true).unwrap();
+        drop(second);
+        root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn persistent_profile_refuses_junction_ancestors_and_hardlinked_ownership() {
+        let mut root = Profile::new().unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let junction = root.path().join("link");
+        let output = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(Profile::persistent_at(junction.join("webview")).is_err());
+        assert!(!target.join("webview").exists());
+        std::fs::remove_dir(junction).unwrap();
+        let outside = root.path().join("keep");
+        std::fs::write(&outside, b"preserve").unwrap();
+        std::fs::hard_link(&outside, target.join("fairplay-rust-profile.lock")).unwrap();
+        assert!(Profile::persistent_at(target).is_err());
+        assert_eq!(std::fs::read(outside).unwrap(), b"preserve");
+        root.cleanup(true).unwrap();
+    }
 
     #[test]
     fn cleanup_removes_only_the_owned_profile_and_preserves_sibling() {

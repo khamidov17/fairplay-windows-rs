@@ -114,6 +114,28 @@ impl Registry for WinRegistry {
         read_string(HKEY_CURRENT_USER, &self.key(subkey)?, name)
     }
 
+    fn has_value(&self, subkey: &str, name: Option<&str>) -> Result<bool> {
+        let key = self.key(subkey)?;
+        let name = name.map(wide);
+        let mut size = 0;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ref().map_or(null(), |name| name.as_ptr()),
+                windows_sys::Win32::System::Registry::RRF_RT_ANY,
+                null_mut(),
+                null_mut(),
+                &mut size,
+            )
+        };
+        match status {
+            ERROR_SUCCESS | ERROR_MORE_DATA => Ok(true),
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+            _ => Err(error("RegGetValueW presence", status)),
+        }
+    }
+
     fn delete_tree(&mut self, subkey: &str) -> Result<()> {
         // a bare top-level name would delete a whole hive branch: only multi-part keys, or anything under a prefix
         if self.prefix.is_none() && !subkey.contains('\\') {

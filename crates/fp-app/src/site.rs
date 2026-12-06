@@ -372,6 +372,7 @@ impl App {
     }
 
     fn site_emit_start(&mut self, notice: Option<String>) {
+        self.startup_start_page_shown();
         self.emit(UiCommand::SetToolbar(ToolbarState::default()));
         let top_sites = self.site_cards();
         self.emit(UiCommand::ShowStart { notice, top_sites });

@@ -20,6 +20,46 @@ use windows_sys::Win32::{
 
 const ENTROPY: &[u8] = b"fairplay-native-lock|v1";
 
+pub fn saved_registry_state(registry_subkey: &str) -> Result<bool, StoreError> {
+    if !registry_subkey.starts_with("Software\\") {
+        return Err(StoreError);
+    }
+    let subkey = wide(OsStr::new(registry_subkey))?;
+    let mut handle = null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut handle,
+        )
+    };
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        return Ok(false);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(StoreError);
+    }
+    let key = RegistryKey(handle);
+    let name = wide(OsStr::new("state"))?;
+    let mut length = 0;
+    match unsafe {
+        RegQueryValueExW(
+            key.0,
+            name.as_ptr(),
+            null(),
+            null_mut(),
+            null_mut(),
+            &mut length,
+        )
+    } {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        _ => Err(StoreError),
+    }
+}
+
 fn read_primary(path: &Path) -> Result<Option<NativeLockState>, StoreError> {
     protected_file::read(path, ENTROPY)?
         .map(|bytes| decode(&bytes))
@@ -339,6 +379,38 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&self.folder);
         }
+    }
+
+    #[test]
+    fn saved_registry_probe_reads_presence_without_creating_or_decoding_state() {
+        let fixture = Fixture::new();
+        assert!(!saved_registry_state(&fixture.subkey).unwrap());
+        assert!(registry_key(&fixture.key(), false).unwrap().is_none());
+        let key = registry_key(&fixture.key(), true).unwrap().unwrap();
+        assert!(!saved_registry_state(&fixture.subkey).unwrap());
+        let name = wide(OsStr::new("state")).unwrap();
+        let malformed = [1u8, 2, 3];
+        assert_eq!(
+            unsafe {
+                RegSetValueExW(
+                    key.0,
+                    name.as_ptr(),
+                    0,
+                    REG_BINARY,
+                    malformed.as_ptr(),
+                    malformed.len() as u32,
+                )
+            },
+            ERROR_SUCCESS
+        );
+        assert!(saved_registry_state(&fixture.subkey).unwrap());
+        assert!(read_secondary(&fixture.key()).is_err());
+        assert_eq!(
+            unsafe { RegDeleteValueW(key.0, name.as_ptr()) },
+            ERROR_SUCCESS
+        );
+        assert!(!saved_registry_state(&fixture.subkey).unwrap());
+        assert!(saved_registry_state("\0").is_err());
     }
 
     #[test]

@@ -374,3 +374,412 @@ fn prelock_promotes_without_an_unlock_gap_and_no_longer_accepts_preunlock() {
     assert!(rig.lock.is_locked());
     assert_eq!(rig.lock.count("unlock"), 0);
 }
+
+#[test]
+fn server_main_document_resources_load_only_in_the_current_allowed_phase() {
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    let resource = |url: &str| Query::Resource {
+        url: url.into(),
+        kind: ResourceKind::Document,
+        source: format!("{SERVER}/student"),
+    };
+    assert_eq!(
+        rig.app.query(view, &resource(&format!("{SERVER}/student"))),
+        Answer::Allow(true)
+    );
+    for url in [
+        "https://evil.test/student",
+        "http://exam.test/student",
+        "https://exam.test:8443/student",
+        "https://exam.test/teacher",
+        "https://exam.test/student/login",
+        "https://user@exam.test/student",
+    ] {
+        assert_eq!(
+            rig.app.query(view, &resource(url)),
+            Answer::Allow(false),
+            "{url}"
+        );
+    }
+    lock(&mut rig, view);
+    assert_eq!(
+        rig.app
+            .query(view, &resource(&format!("{SERVER}/student/exam/{ATTEMPT}"))),
+        Answer::Allow(true)
+    );
+    assert_eq!(
+        rig.app.query(
+            view,
+            &resource("https://exam.test/student/exam/another-attempt")
+        ),
+        Answer::Allow(false)
+    );
+}
+
+#[test]
+fn failed_lock_keeps_the_safety_helper_until_pending_restoration_is_complete() {
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    {
+        let mut state = rig.lock.0.lock().unwrap();
+        state.fail_lock = true;
+        state.fail_lock_pending = true;
+    }
+    lock(&mut rig, view);
+    assert!(!rig.lock.is_locked());
+    assert_eq!(rig.helper.0.lock().unwrap().started, 1);
+    assert_eq!(rig.helper.0.lock().unwrap().released, 0);
+    assert!(rig.helper.0.lock().unwrap().running);
+    assert_eq!(rig.app.lock_owner(), None);
+}
+
+#[test]
+fn authorized_release_keeps_the_helper_when_native_restoration_is_still_pending() {
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    lock(&mut rig, view);
+    rig.lock.0.lock().unwrap().restore_pending = true;
+    rig.app.server_unlock_exam("test signed release", false);
+    rig.pump();
+    assert!(!rig.lock.is_locked());
+    assert_eq!(rig.app.lock_owner(), None);
+    assert!(rig.helper.0.lock().unwrap().running);
+    assert_eq!(rig.helper.0.lock().unwrap().released, 0);
+    assert_eq!(rig.helper.0.lock().unwrap().disarmed, 1);
+    assert_eq!(rig.helper.0.lock().unwrap().restart_native, None);
+}
+
+#[test]
+fn prelock_is_restore_only_and_promotion_arms_exam_restart() {
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    message(&mut rig, view, json!({"action":"prelock"}));
+    assert_eq!(rig.helper.0.lock().unwrap().armed, 0);
+    lock(&mut rig, view);
+    assert_eq!(rig.helper.0.lock().unwrap().armed, 1);
+    assert_eq!(rig.helper.0.lock().unwrap().native_armed, 0);
+}
+
+#[test]
+fn successful_exam_arms_restart_but_refused_lock_does_not() {
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    rig.lock.0.lock().unwrap().fail_lock = true;
+    lock(&mut rig, view);
+    assert_eq!(rig.helper.0.lock().unwrap().armed, 0);
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    lock(&mut rig, view);
+    assert_eq!(rig.helper.0.lock().unwrap().armed, 1);
+    assert_eq!(rig.helper.0.lock().unwrap().native_armed, 0);
+}
+
+#[test]
+fn restart_arming_failure_never_releases_an_active_exam() {
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    rig.helper.0.lock().unwrap().fail_arm = true;
+    lock(&mut rig, view);
+    assert!(rig.lock.is_locked());
+    assert_eq!(rig.app.lock_owner(), Some(LockOwner::Managed));
+    assert_eq!(rig.lock.count("unlock"), 0);
+    assert_eq!(rig.helper.0.lock().unwrap().released, 0);
+}
+
+#[test]
+fn managed_release_retains_marker_until_helper_restart_is_disarmed() {
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    lock(&mut rig, view);
+    rig.helper.0.lock().unwrap().fail_disarm = true;
+    rig.app.server_unlock_exam("test signed release", false);
+    assert_eq!(rig.app.lock_owner(), Some(LockOwner::Managed));
+    assert!(rig.state.0.lock().unwrap().contains_key("locked.marker"));
+    rig.helper.0.lock().unwrap().fail_disarm = false;
+    rig.advance(Duration::from_secs(1), 1);
+    assert_eq!(rig.app.lock_owner(), None);
+    assert!(!rig.state.0.lock().unwrap().contains_key("locked.marker"));
+    assert_eq!(rig.helper.0.lock().unwrap().restart_native, None);
+}
+
+#[test]
+fn authorized_cleanup_retries_retained_restoration_and_releases_the_old_helper() {
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    lock(&mut rig, view);
+    rig.lock.0.lock().unwrap().restore_pending = true;
+    rig.app.server_unlock_exam("test signed release", false);
+    assert_eq!(rig.app.lock_owner(), None);
+    assert_eq!(
+        rig.app.begin_lock(LockOwner::Managed, Default::default()),
+        Err(crate::lockctl::LockRefusal::Busy)
+    );
+    rig.advance(Duration::from_secs(1), 1);
+    assert_eq!(rig.helper.0.lock().unwrap().released, 0);
+    assert!(rig.lock.count("unlock") >= 2);
+    rig.lock.0.lock().unwrap().restore_pending = false;
+    rig.advance(Duration::from_secs(1), 1);
+    assert_eq!(rig.helper.0.lock().unwrap().released, 1);
+    assert!(!rig.helper.0.lock().unwrap().running);
+    assert_eq!(
+        rig.app.begin_lock(LockOwner::Managed, Default::default()),
+        Ok(())
+    );
+    let unlocks = rig.lock.count("unlock");
+    rig.advance(Duration::from_secs(2), 1);
+    assert_eq!(rig.lock.count("unlock"), unlocks);
+    assert!(rig.lock.is_locked());
+}
+
+#[test]
+fn refused_lock_cleanup_retries_without_arming_exam_restart() {
+    let mut rig = Rig::new();
+    {
+        let mut state = rig.lock.0.lock().unwrap();
+        state.fail_lock = true;
+        state.fail_lock_pending = true;
+    }
+    let view = page(&mut rig);
+    lock(&mut rig, view);
+    assert_eq!(rig.helper.0.lock().unwrap().armed, 0);
+    assert!(rig.helper.0.lock().unwrap().running);
+    rig.lock.0.lock().unwrap().restore_pending = false;
+    rig.advance(Duration::from_secs(1), 1);
+    assert_eq!(rig.helper.0.lock().unwrap().released, 1);
+    assert!(!rig.helper.0.lock().unwrap().running);
+}
+
+#[test]
+fn a_permanently_refused_outbox_record_does_not_stall_the_next_ready_attempt() {
+    let mut rig = Rig::new();
+    rig.net.when("/events", |request| {
+        reply(
+            if request.endpoint.contains("refused-attempt") {
+                400
+            } else {
+                200
+            },
+            json!({"ok":true}),
+        )
+    });
+    for attempt in ["refused-attempt", "ready-attempt"] {
+        rig.app.server_enqueue(
+            attempt.into(),
+            "event-token".into(),
+            Some("event-session".into()),
+            "previous_run_killed",
+            "recovered event",
+            "2026-12-06T00:00:00Z",
+        );
+    }
+    rig.pump();
+    let sent = rig.net.seen_to("/events");
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].endpoint.contains("refused-attempt"));
+    assert!(sent[1].endpoint.contains("ready-attempt"));
+    assert_eq!(rig.app.srv.outbox.as_ref().unwrap().pending(), 0);
+}
+
+#[test]
+fn managed_marker_binds_actual_process_creation_identity_and_lock_generation() {
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    lock(&mut rig, view);
+    let bytes = rig.state.0.lock().unwrap()["locked.marker"].clone();
+    let marker: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(marker["OwnerPid"], 4242);
+    assert_eq!(marker["OwnerStartTicks"], 639006000000000000i64);
+    assert_eq!(marker["LockGeneration"], rig.app.lock_generation());
+    assert_eq!(
+        rig.helper.0.lock().unwrap().restart_mode,
+        Some(fp_core::watchdog::RestartMode::Managed)
+    );
+}
+
+#[test]
+fn missing_process_identity_never_writes_a_fabricated_watchdog_report_authority() {
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    let system = crate::testkit::FakeSystem::default();
+    *system.process.lock().unwrap() = None;
+    rig.app.p.system = Arc::new(system);
+    lock(&mut rig, view);
+    assert!(rig.lock.is_locked());
+    assert!(!rig.state.0.lock().unwrap().contains_key("locked.marker"));
+}
+
+#[derive(Clone)]
+struct MarkerState {
+    inner: crate::testkit::MemState,
+    fail_read: Arc<AtomicBool>,
+    fail_remove: Arc<AtomicBool>,
+}
+
+impl StateStore for MarkerState {
+    fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        if name == "locked.marker" && self.fail_read.load(Ordering::SeqCst) {
+            return Err(io::Error::other("injected marker read failure"));
+        }
+        self.inner.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write(name, bytes)
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        if name == "locked.marker" && self.fail_remove.load(Ordering::SeqCst) {
+            return Err(io::Error::other("injected marker removal failure"));
+        }
+        self.inner.remove(name)
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.inner.path(name)
+    }
+}
+
+fn recovered_marker(rig: &Rig) -> Vec<u8> {
+    let bytes = serde_json::to_vec(&json!({"AttemptId":"recovered-attempt", "Token":"recovery-token", "Session":"recovery-session", "OwnerPid":1, "OwnerStartTicks":1})).unwrap();
+    rig.state.write("locked.marker", &bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn startup_retains_the_marker_until_outbox_persistence_recovers() {
+    for unavailable in [false, true] {
+        let mut rig = Rig::new();
+        let bytes = recovered_marker(&rig);
+        {
+            let mut stores = rig.stores.0.lock().unwrap();
+            stores.fail_outbox_write = !unavailable;
+            stores.fail_outbox_read = unavailable;
+        }
+        rig.net.when("/events", |_| reply(200, json!({"ok":true})));
+        rig.app.start();
+        rig.pump();
+        assert_eq!(rig.state.read("locked.marker").unwrap(), Some(bytes));
+        assert!(rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })));
+        assert!(!rig.app.update_exam_allowed());
+        assert!(!rig.lock.is_locked());
+        assert!(rig.net.seen_to("/events").is_empty());
+        {
+            let mut stores = rig.stores.0.lock().unwrap();
+            stores.fail_outbox_write = false;
+            stores.fail_outbox_read = false;
+        }
+        rig.advance(Duration::from_secs(6), 1);
+        assert_eq!(rig.state.read("locked.marker").unwrap(), None);
+        assert_eq!(rig.net.seen_to("/events").len(), 1);
+        assert!(!rig.app.srv.marker_recovery_pending);
+    }
+}
+
+#[test]
+fn marker_removal_failure_does_not_duplicate_a_delivered_event_across_restart() {
+    let mut rig = Rig::new();
+    let bytes = recovered_marker(&rig);
+    let state = MarkerState {
+        inner: rig.state.clone(),
+        fail_read: Arc::new(AtomicBool::new(false)),
+        fail_remove: Arc::new(AtomicBool::new(true)),
+    };
+    rig.app.p.state = Arc::new(state.clone());
+    rig.net.when("/events", |_| reply(200, json!({"ok":true})));
+    rig.app.start();
+    rig.pump();
+    rig.advance(Duration::from_secs(6), 2);
+    assert_eq!(rig.net.seen_to("/events").len(), 1);
+    assert_eq!(rig.stores.0.lock().unwrap().outbox.pending(), 0);
+    assert_eq!(rig.state.read("locked.marker").unwrap(), Some(bytes));
+    let mut restarted = Rig::with(rig.state.clone(), rig.stores.clone());
+    restarted.app.p.state = Arc::new(state.clone());
+    restarted
+        .net
+        .when("/events", |_| reply(200, json!({"ok":true})));
+    restarted.app.start();
+    restarted.pump();
+    assert!(restarted.net.seen_to("/events").is_empty());
+    state.fail_remove.store(false, Ordering::SeqCst);
+    restarted.advance(Duration::from_secs(6), 1);
+    assert_eq!(restarted.state.read("locked.marker").unwrap(), None);
+    assert!(restarted.net.seen_to("/events").is_empty());
+    assert!(!restarted.app.srv.marker_recovery_pending);
+}
+
+#[test]
+fn full_outbox_preserves_recovery_marker_without_evicting_older_events() {
+    let mut rig = Rig::new();
+    let bytes = recovered_marker(&rig);
+    let legacy = "{\"aid\":\"older-attempt\",\"token\":\"token\",\"type\":\"event\"}\n"
+        .repeat(fp_core::outbox::MAX_ENTRIES);
+    rig.stores.0.lock().unwrap().outbox = fp_core::outbox::Snapshot::default()
+        .import_legacy(
+            fp_core::outbox::LegacySource::Events,
+            "1:2",
+            legacy.as_bytes(),
+            0,
+        )
+        .unwrap();
+    rig.net.set_offline(true);
+    rig.app.start();
+    rig.pump();
+    assert_eq!(
+        rig.stores.0.lock().unwrap().outbox.pending(),
+        fp_core::outbox::MAX_ENTRIES
+    );
+    assert_eq!(rig.state.read("locked.marker").unwrap(), Some(bytes));
+    rig.net.set_offline(false);
+    rig.net.when("/events", |_| reply(200, json!({"ok":true})));
+    rig.advance(Duration::from_secs(6), 3);
+    assert_eq!(rig.stores.0.lock().unwrap().outbox.pending(), 0);
+    assert_eq!(rig.state.read("locked.marker").unwrap(), None);
+    assert_eq!(rig.net.seen_to("recovered-attempt/events").len(), 1);
+}
+
+#[test]
+fn unreadable_marker_and_stale_retry_never_remove_a_new_generation_marker() {
+    let mut rig = Rig::new();
+    let bytes = recovered_marker(&rig);
+    let state = MarkerState {
+        inner: rig.state.clone(),
+        fail_read: Arc::new(AtomicBool::new(true)),
+        fail_remove: Arc::new(AtomicBool::new(false)),
+    };
+    rig.app.p.state = Arc::new(state.clone());
+    rig.app.start();
+    rig.pump();
+    assert_eq!(rig.state.read("locked.marker").unwrap(), Some(bytes));
+    assert!(rig.app.srv.marker_recovery_pending);
+    state.fail_read.store(false, Ordering::SeqCst);
+    assert_eq!(
+        rig.app.begin_lock(LockOwner::Managed, Default::default()),
+        Ok(())
+    );
+    let fresh = br#"{"AttemptId":"fresh","Token":"fresh-token"}"#.to_vec();
+    rig.state.write("locked.marker", &fresh).unwrap();
+    rig.advance(Duration::from_secs(6), 1);
+    assert_eq!(rig.state.read("locked.marker").unwrap(), Some(fresh));
+    assert!(rig.net.seen_to("/events").is_empty());
+}
+
+#[test]
+fn old_managed_evidence_waits_for_a_resumed_native_exam_then_is_reported_once() {
+    let mut rig = Rig::new();
+    let bytes = recovered_marker(&rig);
+    rig.stores.0.lock().unwrap().native =
+        Some(fp_core::native_lock::NativeLockState::new("ABCD2345".into(), 1).unwrap());
+    rig.net.set_offline(true);
+    rig.app.start();
+    rig.pump();
+    assert_eq!(rig.app.lock_owner(), Some(LockOwner::Native));
+    rig.advance(Duration::from_secs(6), 1);
+    assert_eq!(rig.state.read("locked.marker").unwrap(), Some(bytes));
+    assert!(rig.net.seen_to("/events").is_empty());
+    assert!(rig.app.oj_release("test signed native release"));
+    rig.net.set_offline(false);
+    rig.net.when("/events", |_| reply(200, json!({"ok":true})));
+    rig.advance(Duration::from_secs(6), 1);
+    assert_eq!(rig.state.read("locked.marker").unwrap(), None);
+    assert_eq!(rig.net.seen_to("/events").len(), 1);
+    assert_eq!(rig.lock.count("recover_on_start"), 1);
+    assert!(!rig.app.srv.marker_recovery_pending);
+}

@@ -31,7 +31,9 @@ impl App {
                 self.view_ready(*view);
                 self.route_view_event(*view, &event);
             }
-            Event::ViewFailed { view, .. }
+            Event::SiteDataCleared { view, .. }
+            | Event::ViewCloseRequested { view }
+            | Event::ViewFailed { view, .. }
             | Event::NavigationCompleted { view, .. }
             | Event::SourceChanged { view, .. }
             | Event::ContentLoading { view }

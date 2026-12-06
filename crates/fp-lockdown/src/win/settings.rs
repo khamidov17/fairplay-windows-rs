@@ -194,8 +194,9 @@ impl MachineBackend for WindowsMachineBackend {
         if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
             return Err(format!("registry delete failed ({status})"));
         }
-        unsafe {
-            RegFlushKey(key.0);
+        let flushed = unsafe { RegFlushKey(key.0) };
+        if flushed != ERROR_SUCCESS {
+            return Err(format!("registry flush failed ({flushed})"));
         }
         Ok(())
     }
@@ -219,13 +220,10 @@ fn session_user() -> Option<String> {
     if ok == 0 || buffer.is_null() {
         return None;
     }
-    let mut len = 0usize;
-    unsafe {
-        while *buffer.add(len) != 0 && len < 512 {
-            len += 1;
-        }
-    }
-    let name = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(buffer, len) });
+    let units = (bytes as usize / std::mem::size_of::<u16>()).min(512);
+    let value = unsafe { std::slice::from_raw_parts(buffer, units) };
+    let len = value.iter().position(|unit| *unit == 0).unwrap_or(units);
+    let name = String::from_utf16_lossy(&value[..len]);
     unsafe {
         WTSFreeMemory(buffer.cast());
     }

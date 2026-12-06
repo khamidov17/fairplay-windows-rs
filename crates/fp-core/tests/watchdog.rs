@@ -1,5 +1,27 @@
 use fp_core::recovery::Owner;
-use fp_core::watchdog::{NativeWatch, ParentState, READY_BYTES, RELEASE_BYTE, Ready, Step};
+use fp_core::watchdog::{
+    NativeWatch, ParentState, READY_BYTES, RELEASE_BYTE, RESTART_BYTE, Ready, Step,
+};
+
+#[test]
+fn restart_requires_explicit_exam_intent_and_release_always_disarms_it() {
+    let mut watch = NativeWatch::default();
+    assert!(!watch.restart_armed());
+    watch.receive(&[0, RESTART_BYTE]);
+    assert!(watch.restart_armed());
+    watch.close_channel();
+    assert!(watch.restart_armed());
+    let mut prelock = NativeWatch::default();
+    prelock.close_channel();
+    prelock.receive(&[RESTART_BYTE]);
+    assert!(!prelock.restart_armed());
+    for bytes in [[RESTART_BYTE, RELEASE_BYTE], [RELEASE_BYTE, RESTART_BYTE]] {
+        let mut released = NativeWatch::default();
+        released.receive(&bytes);
+        assert!(!released.restart_armed());
+        assert_eq!(released.step(ParentState::Dead), Step::Released);
+    }
+}
 
 #[test]
 fn parent_death_requires_restart_even_after_pipe_loss() {
@@ -94,4 +116,59 @@ fn invalid_readiness_cannot_be_encoded_or_decoded() {
     let mut same_process = frame();
     same_process.helper_pid = same_process.owner.pid;
     assert_eq!(same_process.encode(), None);
+}
+
+#[test]
+fn native_restart_is_sticky_after_promotion_but_never_after_release_or_pipe_close() {
+    use fp_core::watchdog::NATIVE_RESTART_BYTE;
+    let mut watch = NativeWatch::default();
+    watch.receive(&[RESTART_BYTE]);
+    assert!(!watch.native_restart());
+    watch.receive(&[NATIVE_RESTART_BYTE, RESTART_BYTE]);
+    assert!(watch.native_restart());
+    watch.receive(&[RELEASE_BYTE]);
+    assert!(!watch.native_restart());
+    let mut closed = NativeWatch::default();
+    closed.close_channel();
+    closed.receive(&[NATIVE_RESTART_BYTE]);
+    assert!(!closed.native_restart());
+}
+
+#[test]
+fn authorized_release_disarms_restart_without_disabling_restoration() {
+    use fp_core::watchdog::{DISARM_RESTART_BYTE, NATIVE_RESTART_BYTE};
+    let mut watch = NativeWatch::default();
+    watch.receive(&[NATIVE_RESTART_BYTE, DISARM_RESTART_BYTE]);
+    assert!(!watch.restart_armed());
+    assert!(!watch.native_restart());
+    assert_eq!(
+        watch.step(ParentState::Dead),
+        Step::RestoreAndRequireRestart
+    );
+    watch.receive(&[RESTART_BYTE]);
+    assert!(watch.restart_armed());
+    assert!(!watch.native_restart());
+    watch.receive(&[RELEASE_BYTE, NATIVE_RESTART_BYTE]);
+    assert!(!watch.restart_armed());
+    assert_eq!(watch.step(ParentState::Dead), Step::Released);
+    let mut ordered = NativeWatch::default();
+    ordered.receive(&[DISARM_RESTART_BYTE, NATIVE_RESTART_BYTE]);
+    assert!(ordered.native_restart());
+}
+
+#[test]
+fn explicit_managed_intent_never_downgrades_native_or_survives_disarm() {
+    use fp_core::watchdog::{
+        DISARM_RESTART_BYTE, MANAGED_RESTART_BYTE, NATIVE_RESTART_BYTE, RestartMode,
+    };
+    let mut watch = NativeWatch::default();
+    watch.receive(&[RESTART_BYTE]);
+    assert_eq!(watch.restart_mode(), Some(RestartMode::Site));
+    watch.receive(&[MANAGED_RESTART_BYTE, RESTART_BYTE]);
+    assert_eq!(watch.restart_mode(), Some(RestartMode::Managed));
+    watch.receive(&[NATIVE_RESTART_BYTE, MANAGED_RESTART_BYTE, RESTART_BYTE]);
+    assert_eq!(watch.restart_mode(), Some(RestartMode::Native));
+    assert!(!watch.managed_restart());
+    watch.receive(&[DISARM_RESTART_BYTE]);
+    assert_eq!(watch.restart_mode(), None);
 }

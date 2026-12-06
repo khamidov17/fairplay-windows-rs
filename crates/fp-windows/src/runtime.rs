@@ -2,7 +2,10 @@ use std::{
     ffi::c_void,
     io,
     mem::{size_of, size_of_val},
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
     path::{Path, PathBuf},
     ptr::null_mut,
     time::Duration,
@@ -22,7 +25,7 @@ use windows_sys::{
             Threading::{
                 GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess,
                 PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-                WaitForSingleObject,
+                QueryFullProcessImageNameW, WaitForSingleObject,
             },
             WindowsProgramming::QueryInterruptTime,
         },
@@ -233,6 +236,23 @@ impl ProcessWatch {
 
     pub fn identity(&self) -> ProcessIdentity {
         self.identity
+    }
+
+    pub fn image_path(&self) -> io::Result<PathBuf> {
+        let mut bytes = vec![0u16; 32_768];
+        let mut length = bytes.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(self.raw_handle(), 0, bytes.as_mut_ptr(), &mut length)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if length == 0 || length as usize >= bytes.len() {
+            return Err(io::Error::other("invalid process image path"));
+        }
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(
+            &bytes[..length as usize],
+        )))
     }
 
     pub(crate) fn raw_handle(&self) -> *mut c_void {

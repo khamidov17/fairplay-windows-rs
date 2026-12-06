@@ -1,0 +1,433 @@
+use crate::api::*;
+use crate::generic_net::{iso_to_ms, ms_to_iso};
+use crate::ports::{Clock, LockHost};
+use crate::testkit::{Rig, SERVER, reply};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const ATTEMPT: &str = "generic-attempt-01";
+const PAGE: &str = "https://school.test/exam/start";
+
+fn page(rig: &mut Rig) -> ViewId {
+    let view = rig.app.server_view();
+    rig.pump();
+    rig.send(Event::ViewReady { view });
+    rig.send(Event::SourceChanged {
+        view,
+        url: format!("{SERVER}/student"),
+    });
+    message(rig, view, json!({"action":"hello"}));
+    view
+}
+
+fn message(rig: &mut Rig, view: ViewId, value: Value) {
+    rig.send(Event::PageMessage {
+        view,
+        source: format!("{SERVER}/student"),
+        json: value.to_string(),
+    });
+}
+
+fn body(url: &str, site: &str, exam_type: &str) -> Value {
+    json!({"action":"openExternal", "attempt_id":ATTEMPT, "session":"generic-session-01", "token":"generic-token-01", "kind":"generic", "url":url, "site_state":site, "exam_type":exam_type, "title":"Test exam", "finish_url_contains":"school.test/exam/submitted"})
+}
+
+fn begin(url: &str, site: &str, exam_type: &str) -> (Rig, ViewId) {
+    let mut rig = Rig::new();
+    let server = page(&mut rig);
+    rig.net.when("api/app/update", |_| reply(200, json!({})));
+    message(&mut rig, server, body(url, site, exam_type));
+    rig.ready_views();
+    let view = rig
+        .view_of(ViewKind::External)
+        .expect("external browser opened");
+    assert!(rig.lock.is_locked());
+    (rig, view)
+}
+
+fn navigate(rig: &mut Rig, view: ViewId, url: &str, id: u64) -> Answer {
+    rig.app.query(
+        view,
+        &Query::Navigation(NavInfo {
+            kind: fp_core::connect::scope::NavigationKind::Link,
+            view,
+            nav_id: id,
+            url: url.into(),
+            source: PAGE.into(),
+            user_initiated: true,
+            redirected: false,
+            method: "GET".into(),
+            open_tabs: 1,
+        }),
+    )
+}
+
+#[test]
+fn teacher_exam_requires_a_reachable_way_out_before_lock() {
+    let mut rig = Rig::new();
+    let server = page(&mut rig);
+    message(&mut rig, server, body(PAGE, "registered", "supervised"));
+    assert!(!rig.lock.is_locked());
+    assert!(rig.view_of(ViewKind::External).is_none());
+    assert_eq!(rig.lock.count("lock"), 0);
+}
+
+#[test]
+fn connected_generic_ticket_is_requested_only_after_helper_and_lock_and_bound_to_start() {
+    let mut rig = Rig::new();
+    let server = page(&mut rig);
+    rig.net.when("api/app/update", |_| reply(200, json!({})));
+    let lock = rig.lock.clone();
+    let helper = rig.helper.clone();
+    rig.net.when("/connect-ticket", move |_| {
+        assert!(lock.is_locked());
+        assert!(helper.0.lock().unwrap().running);
+        reply(200, json!({"url":format!("{PAGE}?fp_ticket=one-time")}))
+    });
+    message(&mut rig, server, body(PAGE, "connected", "supervised"));
+    rig.ready_views();
+    assert_eq!(rig.net.seen_to("/connect-ticket").len(), 1);
+    assert!(rig.saw(|command| matches!(command, UiCommand::Navigate { url, .. } if url.contains("fp_ticket=one-time"))));
+    assert!(
+        rig.state
+            .0
+            .lock()
+            .unwrap()
+            .values()
+            .all(|bytes| !String::from_utf8_lossy(bytes).contains("fp_ticket"))
+    );
+}
+
+#[test]
+fn mismatched_ticket_cannot_navigate_the_locked_browser() {
+    let mut rig = Rig::new();
+    let server = page(&mut rig);
+    rig.net.when("api/app/update", |_| reply(200, json!({})));
+    rig.net.when("/connect-ticket", |_| {
+        reply(
+            200,
+            json!({"url":"https://evil.test/exam/start?fp_ticket=x"}),
+        )
+    });
+    message(&mut rig, server, body(PAGE, "connected", "supervised"));
+    rig.ready_views();
+    assert_eq!(rig.net.seen_to("/connect-ticket").len(), 2);
+    assert!(rig.lock.is_locked());
+    assert!(!rig.saw(
+        |command| matches!(command, UiCommand::Navigate { url, .. } if url.contains("evil.test"))
+    ));
+}
+
+#[test]
+fn registered_generic_quit_sheet_does_not_offer_unauthorized_leave() {
+    let (mut rig, _) = begin(PAGE, "registered", "practice");
+    rig.send(Event::CloseRequested);
+    let (_, sheet) = rig.dialogs.front().expect("quit sheet");
+    assert_eq!(sheet.kind, DialogKind::QuitSheet);
+    assert!(!sheet.buttons.iter().any(|button| button.label == "Leave"));
+    rig.answer("99");
+    assert!(rig.lock.is_locked());
+    assert!(rig.app.external_active());
+}
+
+#[test]
+fn unregistered_practice_enforces_wait_then_covers_and_returns_to_server_without_unlocking() {
+    let (mut rig, view) = begin(PAGE, "unregistered", "practice");
+    rig.send(Event::CloseRequested);
+    let (_, sheet) = rig.dialogs.front().expect("quit sheet");
+    let leave = sheet
+        .buttons
+        .iter()
+        .find(|button| !button.enabled)
+        .expect("leave waits")
+        .id
+        .clone();
+    rig.answer(&leave);
+    assert!(!rig.saw(|command| matches!(command, UiCommand::CoverView { .. })));
+    rig.send(Event::CloseRequested);
+    rig.advance(Duration::from_secs(3), 1);
+    let (_, sheet) = rig.dialogs.front().expect("enabled quit sheet");
+    let leave = sheet.buttons.last().unwrap().id.clone();
+    assert!(sheet.buttons.last().unwrap().enabled);
+    rig.answer(&leave);
+    assert!(rig.saw(
+        |command| matches!(command, UiCommand::CoverView { view:v, text:Some(_) } if *v == view)
+    ));
+    rig.advance(Duration::from_secs(10), 7);
+    assert!(rig.saw(
+        |command| matches!(command, UiCommand::CloseView { view:v, wipe:true } if *v == view)
+    ));
+    assert!(!rig.app.external_active());
+    assert!(rig.lock.is_locked());
+    assert!(rig.saw(|command| matches!(command, UiCommand::Navigate { url, .. } if url.contains("external-done"))));
+}
+
+#[test]
+fn http_exam_navigation_and_frames_keep_the_same_origin_scope_as_https() {
+    for start in [PAGE, "http://school.test/exam/start"] {
+        let (mut rig, view) = begin(start, "unregistered", "practice");
+        assert_eq!(
+            navigate(&mut rig, view, start, 1),
+            Answer::Nav(NavDecision::Allow)
+        );
+        assert!(matches!(
+            navigate(&mut rig, view, "https://evil.test/", 2),
+            Answer::Nav(NavDecision::Block { .. })
+        ));
+        assert_eq!(
+            rig.app.query(
+                view,
+                &Query::FrameNavigation {
+                    url: start.into(),
+                    source: start.into()
+                }
+            ),
+            Answer::Allow(true)
+        );
+        assert_eq!(
+            rig.app.query(
+                view,
+                &Query::FrameNavigation {
+                    url: "https://evil.test/".into(),
+                    source: start.into()
+                }
+            ),
+            Answer::Allow(false)
+        );
+    }
+}
+
+#[test]
+fn deadline_parser_rejects_out_of_range_values_and_round_trips_server_time() {
+    for value in [
+        "9223372036854775807-01-01T00:00:00Z",
+        "2026-02-31T00:00:00Z",
+        "2026-01-01T-1:00:00Z",
+        "2026-01-01T00:00:00+99:00",
+        "2026-01-01T00:00:00+14:01",
+    ] {
+        assert_eq!(iso_to_ms(value), None, "{value}");
+    }
+    let rig = Rig::new();
+    let now = rig.clock.server_ms();
+    assert_eq!(iso_to_ms(&ms_to_iso(now)), Some(now));
+    assert_eq!(iso_to_ms("1970-01-01T08:00:00+08:00"), Some(0));
+    assert_eq!(iso_to_ms("2000-02-29T00:00:00Z"), Some(951782400000));
+}
+
+#[test]
+fn a_delayed_heartbeat_cannot_change_a_reopened_exam_with_the_same_attempt() {
+    let (mut rig, _) = begin(PAGE, "unregistered", "practice");
+    rig.net.when("/heartbeat", |_| {
+        reply(
+            200,
+            json!({"status":"submitted", "deadline_at":"2030-01-01T00:00:00Z"}),
+        )
+    });
+    rig.app.external_heartbeat();
+    let jobs = rig.app.take_jobs();
+    assert_eq!(jobs.len(), 1);
+    rig.app.generic_external_released();
+    let server = rig.app.server_view();
+    message(&mut rig, server, body(PAGE, "unregistered", "practice"));
+    assert!(rig.app.external_active());
+    for job in jobs {
+        rig.app.job_done(job.run());
+    }
+    rig.pump();
+    assert_eq!(rig.app.generic.exam.as_ref().unwrap().deadline_ms, None);
+    assert!(rig.app.external_active());
+    assert!(rig.lock.is_locked());
+}
+
+#[test]
+fn rejected_ticket_responses_do_not_reuse_the_request_timestamp() {
+    let mut rig = Rig::new();
+    let server = page(&mut rig);
+    rig.net.when("api/app/update", |_| reply(200, json!({})));
+    rig.net.when("/connect-ticket", |_| reply(503, json!({})));
+    message(&mut rig, server, body(PAGE, "connected", "supervised"));
+    let tickets = rig.net.seen_to("/connect-ticket");
+    assert_eq!(tickets.len(), 2);
+    assert!(tickets[1].json()["ts"].as_i64().unwrap() > tickets[0].json()["ts"].as_i64().unwrap());
+    assert!(rig.lock.is_locked());
+}
+
+#[test]
+fn failed_lock_does_not_request_a_connect_ticket_or_open_the_exam() {
+    let mut rig = Rig::new();
+    let server = page(&mut rig);
+    rig.net.when("api/app/update", |_| reply(200, json!({})));
+    rig.lock.0.lock().unwrap().fail_lock = true;
+    message(&mut rig, server, body(PAGE, "connected", "supervised"));
+    assert!(rig.net.seen_to("/connect-ticket").is_empty());
+    assert!(!rig.app.external_active());
+    assert!(rig.view_of(ViewKind::External).is_none());
+    assert!(!rig.lock.is_locked());
+}
+
+#[test]
+fn a_single_page_finish_detects_immediately_and_keep_working_cancels_auto_quit() {
+    let (mut rig, view) = begin(PAGE, "unregistered", "practice");
+    rig.send(Event::SourceChanged {
+        view,
+        url: "https://school.test/exam/submitted".into(),
+    });
+    assert!(rig.saw(|command| matches!(command, UiCommand::SetToolbar(toolbar) if toolbar.buttons.iter().any(|button| button.id == "external_keep"))));
+    rig.send(Event::Toolbar(ToolbarAction::Button(
+        "external_keep".into(),
+    )));
+    rig.take();
+    rig.advance(Duration::from_secs(1), 12);
+    assert!(!rig.saw(|command| matches!(command, UiCommand::CoverView { .. })));
+    assert!(rig.app.external_active());
+    assert!(rig.lock.is_locked());
+}
+
+#[test]
+fn failed_navigation_clears_the_signin_chain_and_reload_does_not_grant_form_scope() {
+    let (mut rig, view) = begin(PAGE, "unregistered", "practice");
+    assert_eq!(
+        navigate(&mut rig, view, PAGE, 9),
+        Answer::Nav(NavDecision::Allow)
+    );
+    rig.send(Event::NavigationCompleted {
+        view,
+        nav_id: 9,
+        url: PAGE.into(),
+        ok: false,
+        http_status: None,
+    });
+    for (kind, method, nav_id) in [
+        (fp_core::connect::scope::NavigationKind::Other, "GET", 9),
+        (fp_core::connect::scope::NavigationKind::Reload, "POST", 10),
+        (
+            fp_core::connect::scope::NavigationKind::BackForward,
+            "POST",
+            11,
+        ),
+    ] {
+        let result = rig.app.query(
+            view,
+            &Query::Navigation(NavInfo {
+                kind,
+                view,
+                nav_id,
+                url: "https://new-signin.test/login".into(),
+                source: PAGE.into(),
+                user_initiated: true,
+                redirected: true,
+                method: method.into(),
+                open_tabs: 1,
+            }),
+        );
+        assert!(matches!(result, Answer::Nav(NavDecision::Block { .. })));
+    }
+}
+
+#[test]
+fn embedded_image_resources_remain_available_without_becoming_document_navigation_targets() {
+    let (mut rig, view) = begin(PAGE, "unregistered", "practice");
+    for url in [
+        "data:image/png;base64,aGVsbG8=",
+        "blob:https://school.test/example",
+    ] {
+        assert_eq!(
+            rig.app.query(
+                view,
+                &Query::Resource {
+                    url: url.into(),
+                    kind: ResourceKind::Subresource,
+                    source: PAGE.into()
+                }
+            ),
+            Answer::Allow(true)
+        );
+        assert_eq!(
+            rig.app.query(
+                view,
+                &Query::Resource {
+                    url: url.into(),
+                    kind: ResourceKind::Document,
+                    source: PAGE.into()
+                }
+            ),
+            Answer::Allow(false)
+        );
+    }
+}
+
+#[test]
+fn external_and_server_tick_share_one_signed_beat_schedule() {
+    let (mut rig, _) = begin(PAGE, "unregistered", "practice");
+    rig.net.clear_log();
+    rig.advance(Duration::from_secs(5), 1);
+    let first = rig.net.seen_to("/app-beat");
+    assert_eq!(first.len(), 1);
+    rig.advance(Duration::from_secs(5), 1);
+    let all = rig.net.seen_to("/app-beat");
+    assert_eq!(all.len(), 2);
+    assert!(all[1].json()["ts"].as_i64().unwrap() > all[0].json()["ts"].as_i64().unwrap());
+}
+
+#[test]
+fn a_connected_ticket_waits_for_the_initial_inflight_beat_completion() {
+    let mut rig = Rig::new();
+    let server = page(&mut rig);
+    rig.app.note_server_reached();
+    rig.app.handle(Event::PageMessage {
+        view: server,
+        source: format!("{SERVER}/student"),
+        json: body(PAGE, "connected", "supervised").to_string(),
+    });
+    let jobs = rig.app.take_jobs();
+    assert!(rig.app.generic.ticket_wait.is_some());
+    assert!(rig.net.seen_to("/connect-ticket").is_empty());
+    assert!(rig.app.take_jobs().is_empty());
+    for job in jobs {
+        rig.app.job_done(job.run());
+    }
+    rig.pump();
+    assert_eq!(rig.net.seen_to("/connect-ticket").len(), 2);
+    assert!(rig.app.generic.ticket_wait.is_none());
+    assert!(rig.lock.is_locked());
+}
+
+#[test]
+fn returning_to_the_done_page_preserves_polite_consent_until_authorized_unlock() {
+    let (mut rig, _) = begin(PAGE, "unregistered", "practice");
+    let resets = rig.lock.count("polite_reset");
+    rig.app.external_finish("student_quit");
+    rig.pump();
+    assert!(rig.lock.is_locked());
+    assert_eq!(rig.lock.count("polite_reset"), resets);
+    rig.app.server_unlock_exam("test signed release", false);
+    rig.pump();
+    assert!(!rig.lock.is_locked());
+}
+
+#[test]
+fn generic_leave_waits_for_profile_clear_ack_then_removes_the_private_view() {
+    for success in [true, false] {
+        let (mut rig, view) = begin(PAGE, "unregistered", "home");
+        rig.send(Event::CloseRequested);
+        rig.answer("1");
+        rig.advance(Duration::from_secs(60), 1);
+        assert!(
+            rig.saw(|command| matches!(command, UiCommand::StopLoading { view:v } if *v == view))
+        );
+        assert!(rig.saw(|command| matches!(command, UiCommand::ClearSiteData { view:v, keep_hosts } if *v == view && keep_hosts.is_empty())));
+        assert!(rig.app.external_active());
+        assert!(
+            !rig.saw(
+                |command| matches!(command, UiCommand::CloseView { view:v, .. } if *v == view)
+            )
+        );
+        rig.send(Event::SiteDataCleared { view, ok: success });
+        assert!(!rig.app.external_active());
+        assert!(rig.saw(
+            |command| matches!(command, UiCommand::CloseView { view:v, wipe:true } if *v == view)
+        ));
+        assert!(rig.lock.is_locked());
+    }
+}

@@ -28,9 +28,141 @@ pub fn navigation_method<'a>(headers: impl IntoIterator<Item = &'a str>) -> &'st
     }
 }
 
+#[derive(Default)]
+pub struct StartPageReadiness {
+    ready: bool,
+    loaded: bool,
+    reported: bool,
+}
+
+impl StartPageReadiness {
+    pub fn script_ready(&mut self, source: &str) -> bool {
+        if source == "about:blank" {
+            self.ready = true;
+        }
+        self.report()
+    }
+
+    pub fn navigation_completed(&mut self, success: bool, url: &str, title: &str) -> bool {
+        if success && url == "about:blank" && title == "FairPlay" {
+            self.loaded = true;
+        }
+        self.report()
+    }
+
+    fn report(&mut self) -> bool {
+        if self.ready && self.loaded && !self.reported {
+            self.reported = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn popup_binding_matches(
+    expected_generation: u64,
+    current_generation: u64,
+    opener_alive: bool,
+    expected_uri: &str,
+    current_uri: &str,
+) -> bool {
+    opener_alive
+        && expected_generation == current_generation
+        && expected_uri == current_uri
+        && url::Url::parse(current_uri).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+pub fn resource_kind(
+    url: &str,
+    document: bool,
+    main_target: Option<&str>,
+) -> fp_app::api::ResourceKind {
+    if !document {
+        return fp_app::api::ResourceKind::Subresource;
+    }
+    let same_document = main_target.is_some_and(|target| {
+        let normalize = |raw: &str| {
+            let mut url = url::Url::parse(raw).ok()?;
+            url.set_fragment(None);
+            Some(url)
+        };
+        normalize(url)
+            .zip(normalize(target))
+            .is_some_and(|(url, target)| url == target)
+    });
+    if same_document {
+        fp_app::api::ResourceKind::Document
+    } else {
+        fp_app::api::ResourceKind::Frame
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_binding_rejects_stale_closed_retargeted_and_non_web_openers() {
+        let url = "https://sso.example/login";
+        assert!(popup_binding_matches(4, 4, true, url, url));
+        assert!(!popup_binding_matches(4, 5, true, url, url));
+        assert!(!popup_binding_matches(4, 4, false, url, url));
+        assert!(!popup_binding_matches(
+            4,
+            4,
+            true,
+            url,
+            "https://sso.example/other"
+        ));
+        assert!(!popup_binding_matches(
+            4,
+            4,
+            true,
+            "file:///c:/file",
+            "file:///c:/file"
+        ));
+    }
+
+    #[test]
+    fn start_page_health_needs_both_trusted_script_and_successful_local_load() {
+        let mut script_first = StartPageReadiness::default();
+        assert!(!script_first.script_ready("about:blank"));
+        assert!(!script_first.navigation_completed(true, "about:blank", ""));
+        assert!(!script_first.navigation_completed(false, "about:blank", "FairPlay"));
+        assert!(!script_first.navigation_completed(true, "https://exam.test/", "FairPlay"));
+        assert!(script_first.navigation_completed(true, "about:blank", "FairPlay"));
+        assert!(!script_first.navigation_completed(true, "about:blank", "FairPlay"));
+        assert!(!script_first.script_ready("about:blank"));
+        let mut load_first = StartPageReadiness::default();
+        assert!(!load_first.navigation_completed(true, "about:blank", "FairPlay"));
+        assert!(!load_first.script_ready("https://exam.test/"));
+        assert!(load_first.script_ready("about:blank"));
+    }
+
+    #[test]
+    fn resource_context_distinguishes_admitted_main_navigation_from_frames() {
+        use fp_app::api::ResourceKind::{Document, Frame, Subresource};
+        let main = Some("https://exam.test/student?attempt=1");
+        assert_eq!(
+            resource_kind("https://exam.test/student?attempt=1#answer", true, main),
+            Document
+        );
+        assert_eq!(
+            resource_kind("https://exam.test/student?attempt=2", true, main),
+            Frame
+        );
+        assert_eq!(resource_kind("https://sso.test/", true, main), Frame);
+        assert_eq!(
+            resource_kind("https://exam.test/student?attempt=1", false, main),
+            Subresource
+        );
+        assert_eq!(
+            resource_kind("https://exam.test/student?attempt=1", true, None),
+            Frame
+        );
+        assert_eq!(resource_kind("malformed", true, Some("malformed")), Frame);
+    }
 
     #[test]
     fn object_bridge_and_embedded_page_string_messages_are_supported() {

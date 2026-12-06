@@ -43,6 +43,7 @@ fn told_contains(rig: &Rig, needle: &str) -> bool {
 
 fn nav(url: &str) -> Query {
     Query::Navigation(NavInfo {
+        kind: fp_core::connect::scope::NavigationKind::Link,
         view: 0,
         nav_id: 1,
         url: url.into(),
@@ -770,13 +771,13 @@ impl RememberDevice for FakeDevice {
     fn is_working(&self) -> bool {
         true
     }
-    fn save(&self, token: &str, name: &str) -> Result<(), ()> {
+    fn save(&self, token: &str, name: &str) -> Result<(), fp_session::homework::StoreError> {
         let mut log = self.log.lock().unwrap();
         log.token = Some(token.into());
         log.name = Some(name.into());
         Ok(())
     }
-    fn load(&self) -> Result<Option<String>, ()> {
+    fn load(&self) -> Result<Option<String>, fp_session::homework::StoreError> {
         Ok(self.log.lock().unwrap().token.clone())
     }
     fn forget(&self) {

@@ -21,8 +21,6 @@ use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
 
-pub(crate) type ThenFn = Box<dyn FnOnce(&mut App) + Send>;
-
 /// A guard event is sent again at most this often for the same text, and at most this many per exam.
 const EVENT_REPEAT: Duration = Duration::from_secs(10);
 const MAX_EVENTS: usize = 200;
@@ -40,7 +38,11 @@ pub(crate) fn iso_to_ms(text: &str) -> Option<i64> {
     let year: i64 = d.next()?.parse().ok()?;
     let month: i64 = d.next()?.parse().ok()?;
     let day: i64 = d.next()?.parse().ok()?;
-    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if d.next().is_some()
+        || !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
         return None;
     }
     let zone_at = rest.find(['Z', 'z', '+', '-']);
@@ -52,12 +54,12 @@ pub(crate) fn iso_to_ms(text: &str) -> Option<i64> {
     let hour: i64 = c.next()?.parse().ok()?;
     let minute: i64 = c.next()?.parse().ok()?;
     let seconds = c.next().unwrap_or("0");
-    if c.next().is_some() || hour > 23 || minute > 59 {
+    if c.next().is_some() || !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
         return None;
     }
     let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
     let second: i64 = whole.parse().ok()?;
-    if second > 60 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+    if !(0..=59).contains(&second) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let mut millis: i64 = 0;
@@ -72,16 +74,20 @@ pub(crate) fn iso_to_ms(text: &str) -> Option<i64> {
             let (h, m) = body.split_once(':').unwrap_or((body, "0"));
             let h: i64 = h.parse().ok()?;
             let m: i64 = m.parse().ok()?;
-            if h > 23 || m > 59 {
+            if !(0..=14).contains(&h) || !(0..=59).contains(&m) || (h == 14 && m != 0) {
                 return None;
             }
             sign * (h * 60 + m)
         }
     };
-    let days = days_from_civil(year, month, day);
-    Some(
-        (((days * 24 + hour) * 60 + minute - offset_minutes) * 60 + second) * 1000 + millis,
+    time::Date::from_calendar_date(
+        year as i32,
+        time::Month::try_from(month as u8).ok()?,
+        day as u8,
     )
+    .ok()?;
+    let days = days_from_civil(year, month, day);
+    Some((((days * 24 + hour) * 60 + minute - offset_minutes) * 60 + second) * 1000 + millis)
 }
 
 /// Unix milliseconds to `2026-12-06T10:11:12.345Z`.
@@ -137,9 +143,9 @@ pub(crate) fn ticket_ok(returned: &Url, exam: &Url) -> bool {
     {
         return false;
     }
-    returned
-        .query()
-        .is_some_and(|q| url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "fp_ticket" && !v.is_empty()))
+    returned.query().is_some_and(|q| {
+        url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "fp_ticket" && !v.is_empty())
+    })
 }
 
 /// The server's own words for a failure (`message`, `detail` or `error`), at most 300 characters.
@@ -171,16 +177,33 @@ impl App {
         request: ApiRequest,
         then: impl FnOnce(&mut App, Option<u16>, Value) + Send + 'static,
     ) {
-        self.http(request, move |app, result| match result {
-            Ok(response) => {
-                app.note_server_reached();
-                then(app, Some(response.status), response.json().unwrap_or(Value::Null));
+        let generation = self.generic.exam.as_ref().map(|exam| exam.generation);
+        self.http(request, move |app, result| {
+            if generation.is_none()
+                || app.generic.exam.as_ref().map(|exam| exam.generation) != generation
+            {
+                return;
             }
-            Err(_) => then(app, None, Value::Null),
+            match result {
+                Ok(response) => {
+                    app.note_server_reached();
+                    then(
+                        app,
+                        Some(response.status),
+                        response.json().unwrap_or(Value::Null),
+                    );
+                }
+                Err(_) => then(app, None, Value::Null),
+            }
         });
     }
 
-    fn ext_request(&self, method: Method, endpoint: String, body: Option<Value>) -> Option<ApiRequest> {
+    fn ext_request(
+        &self,
+        method: Method,
+        endpoint: String,
+        body: Option<Value>,
+    ) -> Option<ApiRequest> {
         let exam = self.generic.exam.as_ref()?;
         let mut request = ApiRequest::new(method, endpoint, APP_VERSION);
         request.bearer = Zeroizing::new(exam.token.to_string());
@@ -219,45 +242,6 @@ impl App {
         if let Some(exam) = self.srv.session.binding.current().cloned() {
             self.server_post_event(&exam, kind, detail, &ms_to_iso(self.p.clock.server_ms()));
         }
-    }
-
-    // ---- the locked beat ----
-
-    /// One signed locked beat (`app-beat`), when one is due. `then` runs when it is answered, or at once
-    /// when no beat was due.
-    pub(crate) fn external_beat(&mut self, then: Option<ThenFn>) {
-        let now = self.ext_now_ms();
-        let server_ms = self.p.clock.server_ms();
-        let locked = self.p.lock.is_locked();
-        let checks = self.p.lock.check_summary();
-        let began = self
-            .generic
-            .managed
-            .as_mut()
-            .map(|m| m.begin_beat(now, server_ms, locked, &checks));
-        let Some(Ok(request)) = began else {
-            if let Some(then) = then {
-                then(self);
-            }
-            return;
-        };
-        let id = request.id;
-        self.ext_http(request.request, move |app, status, body| {
-            let now = app.ext_now_ms();
-            let seen = app
-                .generic
-                .managed
-                .as_mut()
-                .and_then(|m| m.complete_beat(id, now, status, &body).ok());
-            if let Some(seen) = seen
-                && seen.should_check_hand_in
-            {
-                app.external_status_closed(seen.status.as_deref() == Some("session_gone"));
-            }
-            if let Some(then) = then {
-                then(app);
-            }
-        });
     }
 
     // ---- the page heartbeat ----
@@ -306,7 +290,10 @@ impl App {
     /// Ask the server whether the signed hand-in is confirmed (`GET handin?nonce=..`, answered with a
     /// proof only the real server can make). `then(true)` only for a genuine confirmation. When a check is
     /// already running, this one is dropped: the running one reports.
-    pub(crate) fn external_hand_in_check(&mut self, then: impl FnOnce(&mut App, bool) + Send + 'static) {
+    pub(crate) fn external_hand_in_check(
+        &mut self,
+        then: impl FnOnce(&mut App, bool) + Send + 'static,
+    ) {
         let now = self.ext_now_ms();
         let began = self.generic.managed.as_mut().map(|m| m.begin_hand_in(now));
         let Some(Ok(request)) = began else {
@@ -332,16 +319,43 @@ impl App {
     /// beat. The address is loaded exactly as given and is never logged or stored. Two tries, each with a
     /// new `ts` (a signed request is accepted once).
     pub(crate) fn external_open_with_ticket(&mut self, plain: Url) {
-        self.external_beat(Some(Box::new(move |app| {
-            app.ticket_try(plain, 2, TICKET_FAILED.to_owned())
-        })));
+        self.generic.ticket_wait = Some((plain, self.now() + Duration::from_secs(10)));
+        self.server_beat();
+        if self.srv.beat_pending.is_none() {
+            self.external_ticket_beat_ready();
+        }
+    }
+
+    pub(crate) fn external_ticket_beat_ready(&mut self) {
+        if let Some((plain, deadline)) = self.generic.ticket_wait.take() {
+            if self.now() < deadline {
+                self.ticket_try(plain, 2, TICKET_FAILED.to_owned());
+            } else {
+                self.ticket_failed(TICKET_FAILED);
+            }
+        }
+    }
+
+    pub(crate) fn external_ticket_wait_tick(&mut self) {
+        if self
+            .generic
+            .ticket_wait
+            .as_ref()
+            .is_some_and(|(_, deadline)| self.now() >= *deadline)
+        {
+            self.generic.ticket_wait = None;
+            self.ticket_failed(TICKET_FAILED);
+        }
     }
 
     fn ticket_try(&mut self, plain: Url, tries_left: u32, failure: String) {
         let Some(exam) = self.generic.exam.as_ref() else {
             return;
         };
-        if exam.finishing || exam.released || self.generic.run.as_ref().is_none_or(|r| r.flow.leaving()) {
+        if exam.finishing
+            || exam.released
+            || self.generic.run.as_ref().is_none_or(|r| r.flow.leaving())
+        {
             return;
         }
         if tries_left == 0 {
@@ -359,7 +373,8 @@ impl App {
         self.generic.last_ticket_ts = ts;
         let message = format!("connect-ticket|{attempt}|{session}|{device}|{ts}");
         let signature = signing::sign(self.cfg.app_key(), &message);
-        let body = json!({"session": session, "device_id": device, "ts": ts, "signature": signature});
+        let body =
+            json!({"session": session, "device_id": device, "ts": ts, "signature": signature});
         let endpoint = format!("api/student/attempts/{attempt}/connect-ticket");
         let Some(request) = self.ext_request(Method::Post, endpoint, Some(body)) else {
             return;

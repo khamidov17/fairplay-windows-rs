@@ -491,8 +491,10 @@ name = "fp-watchdog"
 version = "0.1.0"
 dependencies = [
  "fp-core",
+ "fp-lockdown",
  "fp-windows",
  "rand_core",
+ "serde_json",
  "sha2",
  "windows-sys",
 ]

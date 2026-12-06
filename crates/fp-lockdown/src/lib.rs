@@ -20,6 +20,7 @@ pub mod process_guard;
 pub mod restore;
 pub mod settings;
 pub mod shell_guard;
+mod workers;
 
 /// The polite-lock consent gate lives in `fp_core::polite`.
 pub use fp_core::polite;

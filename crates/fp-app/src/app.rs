@@ -232,17 +232,14 @@ impl App {
 
     pub(crate) fn run_due_timers(&mut self) {
         let now = self.now();
-        loop {
-            let Some(index) = self
-                .timers
-                .iter()
-                .enumerate()
-                .filter(|(_, timer)| timer.due <= now)
-                .min_by_key(|(_, timer)| (timer.due, timer.id))
-                .map(|(index, _)| index)
-            else {
-                break;
-            };
+        while let Some(index) = self
+            .timers
+            .iter()
+            .enumerate()
+            .filter(|(_, timer)| timer.due <= now)
+            .min_by_key(|(_, timer)| (timer.due, timer.id))
+            .map(|(index, _)| index)
+        {
             let timer = self.timers.remove(index);
             (timer.run)(self);
         }

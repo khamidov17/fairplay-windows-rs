@@ -66,6 +66,7 @@ fn visit(rig: &mut Rig, view: ViewId, url: &str, title: &str) {
 
 fn nav_query(url: &str) -> Query {
     Query::Navigation(NavInfo {
+        kind: fp_core::connect::scope::NavigationKind::Link,
         view: 0,
         nav_id: 1,
         url: url.into(),

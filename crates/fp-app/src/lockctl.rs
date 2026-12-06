@@ -9,9 +9,10 @@
 //!   leaves the lock evidence and the helper in place; the watchdog restores and relaunches, and the
 //!   relaunched app lets the lock end only through an authorised release again.
 
-use crate::app::App;
+use crate::app::{App, TimerId};
 use crate::ports::ReleaseAuthority;
 use fp_lockdown::lockdown::LockOptions;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockOwner {
@@ -43,6 +44,7 @@ pub enum LockRefusal {
 pub(crate) struct LockCtl {
     owner: Option<LockOwner>,
     generation: u64,
+    restore_timer: Option<TimerId>,
 }
 
 impl App {
@@ -67,7 +69,11 @@ impl App {
         owner: LockOwner,
         options: LockOptions,
     ) -> Result<(), LockRefusal> {
-        if self.lockctl.owner.is_some() || self.p.lock.is_locked() {
+        if self.lockctl.owner.is_some()
+            || self.lockctl.restore_timer.is_some()
+            || self.p.lock.is_locked()
+            || self.p.lock.status().restore_pending
+        {
             return Err(LockRefusal::Busy);
         }
         let generation = self
@@ -86,7 +92,9 @@ impl App {
             .lock_with_generation(options, generation)
             .is_err()
         {
-            if started_here {
+            if self.p.lock.status().restore_pending {
+                self.schedule_restore_retry("the lock never started");
+            } else if started_here {
                 let _ = self
                     .p
                     .helper
@@ -96,6 +104,7 @@ impl App {
         }
         self.lockctl.generation = generation;
         self.lockctl.owner = Some(owner);
+        self.arm_exam_restart();
         Ok(())
     }
 
@@ -103,6 +112,29 @@ impl App {
     pub(crate) fn promote_lock(&mut self, owner: LockOwner) {
         if self.lockctl.owner.is_some() {
             self.lockctl.owner = Some(owner);
+            self.arm_exam_restart();
+        }
+    }
+
+    pub(crate) fn arm_exam_restart(&mut self) {
+        if self
+            .lockctl
+            .owner
+            .is_some_and(|owner| owner != LockOwner::PreLock)
+            && self
+                .p
+                .helper
+                .arm_restart(match self.lockctl.owner {
+                    Some(LockOwner::Native) => fp_core::watchdog::RestartMode::Native,
+                    Some(LockOwner::Managed) => fp_core::watchdog::RestartMode::Managed,
+                    _ => fp_core::watchdog::RestartMode::Site,
+                })
+                .is_err()
+        {
+            self.log(
+                "lock",
+                "the safety helper could not arm exam crash restart; the lock remains held",
+            );
         }
     }
 
@@ -117,8 +149,45 @@ impl App {
             self.log("lock", "release failed: still locked");
             return;
         }
-        let _ = self.p.helper.release(&ReleaseAuthority::new(reason));
+        if self.p.helper.disarm_restart().is_err() {
+            self.log(
+                "lock",
+                "the safety helper could not clear crash restart after authorized release",
+            );
+            return;
+        }
+        if !self.p.lock.status().restore_pending {
+            let _ = self.p.helper.release(&ReleaseAuthority::new(reason));
+        }
         self.lockctl.owner = None;
+        if self.p.lock.status().restore_pending {
+            self.schedule_restore_retry(reason);
+        }
+    }
+
+    fn schedule_restore_retry(&mut self, reason: &'static str) {
+        if self.lockctl.restore_timer.is_some() {
+            return;
+        }
+        let generation = self.lock_generation();
+        self.lockctl.restore_timer = Some(self.after(Duration::from_secs(1), move |app| {
+            app.lockctl.restore_timer = None;
+            if app.lock_generation() != generation || app.lock_owner().is_some() {
+                return;
+            }
+            app.p.lock.unlock(ReleaseAuthority::new(reason));
+            if app.p.lock.is_locked() || app.p.lock.status().restore_pending {
+                app.schedule_restore_retry(reason);
+            } else if app.p.helper.disarm_restart().is_err() {
+                app.log(
+                    "lock",
+                    "restoration completed but helper disarm failed; retrying",
+                );
+                app.schedule_restore_retry(reason);
+            } else {
+                let _ = app.p.helper.release(&ReleaseAuthority::new(reason));
+            }
+        }));
     }
 
     /// The process is going away: drop timers and pending work only. The lock, the helper and the lock

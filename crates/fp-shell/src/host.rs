@@ -885,7 +885,7 @@ fn execute(mode: Mode) -> Result<i32> {
     }
     let mut result = host.result.get();
     host.close_browser();
-    let mut shutdown_budget = ShutdownBudget::new(Duration::ZERO);
+    let mut shutdown_budget = ShutdownBudget::new(host.created_at.elapsed());
     while !host.lifecycle.borrow().settled() {
         if shutdown_budget.expired(&host.lifecycle.borrow(), host.created_at.elapsed()) {
             eprintln!(

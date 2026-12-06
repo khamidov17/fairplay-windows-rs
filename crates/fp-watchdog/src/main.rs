@@ -81,6 +81,13 @@ fn run_windows(arguments: Arguments) -> std::io::Result<u8> {
         return Err(std::io::Error::other("watchdog output is not a pipe"));
     }
     let mut monitor = ParentMonitor::attach(arguments.owner, ReleasePipe::new(input)?)?;
+    let parent_image = monitor.verified_parent_image()?;
+    let exam_desktop = fp_lockdown::win::exam_desktop::is_current_process_on_exam_desktop();
+    let mut reporter = fp_windows::watchdog_report::ManagedCrashReporter::attach(
+        arguments.owner,
+        arguments.directory.clone(),
+    )?;
+    let mut next_observation = std::time::Instant::now();
     let ready = monitor
         .readiness()?
         .encode()
@@ -88,17 +95,60 @@ fn run_windows(arguments: Arguments) -> std::io::Result<u8> {
     output.write_all(&ready)?;
     output.flush()?;
     loop {
-        match monitor.poll()? {
+        let step = monitor.poll()?;
+        if matches!(step, Step::Watch | Step::WatchWithoutChannel)
+            && std::time::Instant::now() >= next_observation
+        {
+            let captured = reporter.observe(monitor.managed_restart()).unwrap_or(false);
+            next_observation = std::time::Instant::now()
+                + std::time::Duration::from_millis(if captured { 1000 } else { 100 });
+        }
+        match step {
             Step::Watch | Step::WatchWithoutChannel => {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             Step::Released => return Ok(0),
             Step::RefuseUnknownParent => return Ok(4),
             Step::RestoreAndRequireRestart => {
-                return Ok(match monitor.recover(&arguments.directory) {
-                    Ok(report) if report.remaining == 0 => 10,
-                    _ => 11,
-                });
+                let mut report_failed = false;
+                return Ok(
+                    match monitor.recover_with_intent(&arguments.directory, |lease, intent| {
+                        let restored = fp_lockdown::win::ports::restore_shell_and_machine(lease);
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .ok()
+                            .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+                        report_failed = now.is_none_or(|now| {
+                            reporter
+                                .persist(
+                                    lease,
+                                    intent == Some(fp_core::watchdog::RestartMode::Managed),
+                                    now,
+                                )
+                                .is_err()
+                        });
+                        if restored {
+                            Ok(())
+                        } else {
+                            Err(fp_core::recovery::RecoveryError::Unavailable)
+                        }
+                    }) {
+                        Ok(report) if report.remaining == 0 => {
+                            if monitor.restart_armed()
+                                && parent_image
+                                    .launch(monitor.native_restart(), exam_desktop)
+                                    .is_err()
+                            {
+                                12
+                            } else if report_failed {
+                                13
+                            } else {
+                                10
+                            }
+                        }
+                        _ => 11,
+                    },
+                );
             }
         }
     }

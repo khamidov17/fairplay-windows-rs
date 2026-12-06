@@ -89,6 +89,21 @@ impl HelperHost for WinHelper {
             .is_some_and(|child| child.is_running().unwrap_or(false))
     }
 
+    fn arm_restart(&self, mode: fp_core::watchdog::RestartMode) -> Result<(), HelperError> {
+        self.guard()
+            .as_ref()
+            .ok_or(HelperError::NotReady)?
+            .arm_restart(mode)
+            .map_err(|_| HelperError::NotReady)
+    }
+
+    fn disarm_restart(&self) -> Result<(), HelperError> {
+        match self.guard().as_ref() {
+            Some(child) => child.disarm_restart().map_err(|_| HelperError::Release),
+            None => Ok(()),
+        }
+    }
+
     fn release(&self, _authority: &ReleaseAuthority) -> Result<(), HelperError> {
         match self.guard().take() {
             Some(child) => child.release().map_err(|_| HelperError::Release),

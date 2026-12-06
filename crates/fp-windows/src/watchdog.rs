@@ -122,6 +122,22 @@ pub struct ParentMonitor {
 }
 
 impl ParentMonitor {
+    pub fn verified_parent_image(&self) -> io::Result<crate::helper_launch::VerifiedParentImage> {
+        crate::helper_launch::VerifiedParentImage::capture(&self.parent)
+    }
+
+    pub fn native_restart(&self) -> bool {
+        self.watch.native_restart()
+    }
+
+    pub fn managed_restart(&self) -> bool {
+        self.watch.managed_restart()
+    }
+
+    pub fn restart_armed(&self) -> bool {
+        self.watch.restart_armed()
+    }
+
     pub fn attach(owner: Owner, pipe: ReleasePipe) -> io::Result<Self> {
         if owner.pid == std::process::id() || owner.generation == 0 || owner.creation_filetime == 0
         {
@@ -180,13 +196,33 @@ impl ParentMonitor {
     }
 
     pub fn recover(&mut self, directory: &Path) -> Result<RestoreReport, RecoveryError> {
+        self.recover_with(directory, |_| Ok(()))
+    }
+
+    pub fn recover_with(
+        &mut self,
+        directory: &Path,
+        additional: impl FnOnce(&ApplicationLease) -> Result<(), RecoveryError>,
+    ) -> Result<RestoreReport, RecoveryError> {
+        self.recover_with_intent(directory, |lease, _| additional(lease))
+    }
+
+    pub fn recover_with_intent(
+        &mut self,
+        directory: &Path,
+        additional: impl FnOnce(
+            &ApplicationLease,
+            Option<fp_core::watchdog::RestartMode>,
+        ) -> Result<(), RecoveryError>,
+    ) -> Result<RestoreReport, RecoveryError> {
         if !self.recovery_ready
             || self.poll().map_err(|_| RecoveryError::Unavailable)?
                 != Step::RestoreAndRequireRestart
         {
             return Err(RecoveryError::OwnerNotAuthorized);
         }
-        recover_all(
+        let intent = self.watch.restart_mode();
+        recover_all_with(
             self.owner,
             directory,
             |_| {},
@@ -195,26 +231,40 @@ impl ParentMonitor {
                     .and_then(|store| store.recover(&self.parent, self.owner.generation))
                     .map_err(|_| RecoveryError::Unavailable)
             },
+            |lease| additional(lease, intent),
         )
     }
 }
 
+#[cfg(test)]
 fn recover_all(
     owner: Owner,
     directory: &Path,
     configure: impl FnOnce(&mut WindowsPolicyJournal),
     accessibility: impl FnOnce(&ApplicationLease) -> Result<(), RecoveryError>,
 ) -> Result<RestoreReport, RecoveryError> {
+    recover_all_with(owner, directory, configure, accessibility, |_| Ok(()))
+}
+
+fn recover_all_with(
+    owner: Owner,
+    directory: &Path,
+    configure: impl FnOnce(&mut WindowsPolicyJournal),
+    accessibility: impl FnOnce(&ApplicationLease) -> Result<(), RecoveryError>,
+    additional: impl FnOnce(&ApplicationLease) -> Result<(), RecoveryError>,
+) -> Result<RestoreReport, RecoveryError> {
     let lease = ApplicationLease::acquire(directory).map_err(|_| RecoveryError::Unavailable)?;
+    let additional = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| additional(&lease)))
+        .unwrap_or(Err(RecoveryError::Unavailable));
     let policy = (|| {
         let mut journal = WindowsPolicyJournal::open(lease.directory().join(JOURNAL_FILE), &lease)?;
         configure(&mut journal);
         journal.restore(owner)
     })();
     let accessibility = accessibility(&lease);
-    match (policy, accessibility) {
-        (Ok(report), Ok(())) => Ok(report),
-        (Err(error), _) | (_, Err(error)) => Err(error),
+    match (policy, accessibility, additional) {
+        (Ok(report), Ok(()), Ok(())) => Ok(report),
+        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(error),
     }
 }
 
@@ -533,7 +583,7 @@ mod tests {
         ));
         assert_eq!(monitor.poll().unwrap(), Step::Watch);
         assert_eq!(
-            monitor.recover(&no_journal.directory),
+            monitor.recover_with(&no_journal.directory, |_| panic!("live owner recovery")),
             Err(RecoveryError::OwnerNotAuthorized)
         );
         write.write_all(&[RELEASE_BYTE]).unwrap();
@@ -646,5 +696,77 @@ mod tests {
             journal.set_test_root(fixture.registry.clone())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn additional_recovery_is_exclusive_and_failures_do_not_skip_other_journals() {
+        let fixture = Fixture::new();
+        let mut child = fixture.child();
+        let owner = fixture.await_owner(&mut child);
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        let path = fixture.directory.join(JOURNAL_FILE);
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"corrupt").unwrap();
+        let additional_ran = std::cell::Cell::new(false);
+        assert!(
+            recover_all_with(
+                owner,
+                &fixture.directory,
+                |journal| journal.set_test_root(fixture.registry.clone()),
+                |_| Ok(()),
+                |lease| {
+                    additional_ran.set(true);
+                    assert_eq!(
+                        lease.directory(),
+                        std::fs::canonicalize(&fixture.directory).unwrap()
+                    );
+                    assert!(ApplicationLease::acquire(&fixture.directory).is_err());
+                    Ok(())
+                }
+            )
+            .is_err()
+        );
+        assert!(additional_ran.get());
+        std::fs::write(&path, original).unwrap();
+        let accessibility_ran = std::cell::Cell::new(false);
+        assert!(
+            recover_all_with(
+                owner,
+                &fixture.directory,
+                |journal| journal.set_test_root(fixture.registry.clone()),
+                |_| {
+                    accessibility_ran.set(true);
+                    Ok(())
+                },
+                |_| panic!("injected shell recovery failure")
+            )
+            .is_err()
+        );
+        assert!(accessibility_ran.get());
+        assert_eq!(
+            recover(owner, &fixture.directory, |journal| journal
+                .set_test_root(fixture.registry.clone()))
+            .unwrap()
+            .remaining,
+            0
+        );
+        let blocker = ApplicationLease::acquire(&fixture.directory).unwrap();
+        let forbidden = std::cell::Cell::new(false);
+        assert!(
+            recover_all_with(
+                owner,
+                &fixture.directory,
+                |_| {},
+                |_| Ok(()),
+                |_| {
+                    forbidden.set(true);
+                    Ok(())
+                }
+            )
+            .is_err()
+        );
+        assert!(!forbidden.get());
+        drop(blocker);
     }
 }

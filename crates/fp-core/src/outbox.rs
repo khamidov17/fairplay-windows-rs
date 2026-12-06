@@ -4,6 +4,9 @@ use std::fmt;
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
 
+mod migration;
+pub use migration::LegacySource;
+
 pub const MAX_ENTRIES: usize = 500;
 pub const MAX_BATCH: usize = 20;
 pub const MAX_AUTH_ATTEMPTS: u8 = 5;
@@ -43,7 +46,7 @@ impl fmt::Debug for Event {
 }
 
 impl Event {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         safe(&self.attempt_id, 128)
             && self
                 .attempt_id
@@ -71,6 +74,12 @@ struct Entry {
     count: u32,
     due: i64,
     auth: u8,
+    #[serde(default, skip_serializing_if = "is_false")]
+    legacy_kill: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +89,12 @@ pub struct Snapshot {
     next_id: u64,
     retry_not_before: i64,
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    imports: Vec<migration::Import>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_watchdog_owner: Option<crate::recovery::Owner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_recovered_marker: Option<[u8; 32]>,
 }
 
 impl Default for Snapshot {
@@ -89,6 +104,9 @@ impl Default for Snapshot {
             next_id: 1,
             retry_not_before: 0,
             entries: Vec::new(),
+            imports: Vec::new(),
+            last_watchdog_owner: None,
+            last_recovered_marker: None,
         }
     }
 }
@@ -121,6 +139,10 @@ impl Snapshot {
             || self.next_id == 0
             || !(0..=MAX_TIME).contains(&self.retry_not_before)
             || self.entries.len() > MAX_ENTRIES
+            || !migration::valid_imports(&self.imports)
+            || self.last_watchdog_owner.is_some_and(|owner| {
+                owner.pid == 0 || owner.creation_filetime == 0 || owner.generation == 0
+            })
         {
             return Err(Error::InvalidData);
         }
@@ -140,6 +162,76 @@ impl Snapshot {
             previous = entry.id;
         }
         Ok(())
+    }
+
+    pub fn record_watchdog(
+        &self,
+        owner: crate::recovery::Owner,
+        event: Event,
+    ) -> Result<Self, Error> {
+        self.validate()?;
+        if owner.pid == 0
+            || owner.creation_filetime == 0
+            || owner.generation == 0
+            || event.kind != crate::watchdog_report::KILLED_KIND
+            || !event.valid()
+        {
+            return Err(Error::InvalidData);
+        }
+        if self.last_watchdog_owner == Some(owner) {
+            return Ok(self.clone());
+        }
+        if self.entries.len() == MAX_ENTRIES {
+            return Err(Error::Busy);
+        }
+        let mut replacement = self.clone();
+        let id = replacement.next_id;
+        replacement.next_id = id.checked_add(1).ok_or(Error::InvalidData)?;
+        replacement.entries.push(Entry {
+            id,
+            event,
+            count: 1,
+            due: 0,
+            auth: 0,
+            legacy_kill: true,
+        });
+        replacement.last_watchdog_owner = Some(owner);
+        replacement.validate()?;
+        Ok(replacement)
+    }
+}
+
+impl Snapshot {
+    pub fn record_recovered_marker(
+        &self,
+        digest: [u8; 32],
+        event: Event,
+        now: i64,
+    ) -> Result<Self, Error> {
+        self.validate()?;
+        if event.kind != "previous_run_killed" || !event.valid() || !(0..=MAX_TIME).contains(&now) {
+            return Err(Error::InvalidData);
+        }
+        if self.last_recovered_marker == Some(digest) {
+            return Ok(self.clone());
+        }
+        if self.entries.len() == MAX_ENTRIES {
+            return Err(Error::Busy);
+        }
+        let mut replacement = self.clone();
+        let id = replacement.next_id;
+        replacement.next_id = id.checked_add(1).ok_or(Error::InvalidData)?;
+        replacement.entries.push(Entry {
+            id,
+            event,
+            count: 1,
+            due: now,
+            auth: 0,
+            legacy_kill: false,
+        });
+        replacement.last_recovered_marker = Some(digest);
+        replacement.validate()?;
+        Ok(replacement)
     }
 }
 
@@ -232,6 +324,20 @@ pub struct Outbox<S> {
 }
 
 impl<S: Store> Outbox<S> {
+    pub fn record_recovered_marker(
+        &mut self,
+        digest: [u8; 32],
+        event: Event,
+        now: i64,
+    ) -> Result<(), Error> {
+        self.ready(now)?;
+        let replacement = self.snapshot.record_recovered_marker(digest, event, now)?;
+        if replacement != self.snapshot {
+            self.save(replacement)?;
+        }
+        Ok(())
+    }
+
     pub fn open(mut store: S) -> Result<Self, Error> {
         let snapshot = store.load()?;
         snapshot.validate()?;
@@ -302,6 +408,7 @@ impl<S: Store> Outbox<S> {
         if event.kind == BLOCKED_SHORTCUT
             && let Some(open) = replacement.entries.iter_mut().rev().find(|entry| {
                 entry.event.kind == BLOCKED_SHORTCUT
+                    && !entry.legacy_kill
                     && entry.event.attempt_id == event.attempt_id
                     && entry.event.session == event.session
                     && now < entry.due
@@ -327,6 +434,7 @@ impl<S: Store> Outbox<S> {
             count: 1,
             due,
             auth: 0,
+            legacy_kill: false,
         });
         let mut discarded = 0;
         if replacement.entries.len() > MAX_ENTRIES {
@@ -377,12 +485,13 @@ impl<S: Store> Outbox<S> {
                 if let Some(first) = entries.first()
                     && (first.event.attempt_id != entry.event.attempt_id
                         || first.event.token != entry.event.token
-                        || first.event.session != entry.event.session)
+                        || first.event.session != entry.event.session
+                        || entry.legacy_kill)
                 {
                     break;
                 }
                 entries.push(entry.clone());
-                if entries.len() == MAX_BATCH {
+                if entry.legacy_kill || entries.len() == MAX_BATCH {
                     break;
                 }
             }
@@ -427,8 +536,11 @@ impl<S: Store> Outbox<S> {
         }
         let mut outcome = Outcome::default();
         let success = status.is_some_and(|status| (200..300).contains(&status));
+        let legacy_kill = request.entries[0].legacy_kill;
         let permanent = status.is_some_and(|status| {
-            (400..500).contains(&status) && ![401, 408, 429].contains(&status)
+            (400..500).contains(&status)
+                && ![408, 429].contains(&status)
+                && (status != 401 || legacy_kill)
         });
         if permanent && request.entries.len() > 1 {
             self.split = request.entries.iter().map(|entry| entry.id).collect();
@@ -475,11 +587,19 @@ impl<S: Store> Outbox<S> {
             } else {
                 5
             };
-            outcome.retry_at = Some(
-                now.checked_add(i64::from(seconds) * 1000)
-                    .filter(|time| *time <= MAX_TIME)
-                    .ok_or(Error::InvalidData)?,
-            );
+            let retry = now
+                .checked_add(i64::from(seconds) * 1000)
+                .filter(|time| *time <= MAX_TIME)
+                .ok_or(Error::InvalidData)?;
+            if legacy_kill && status.is_some_and(|status| status != 429) {
+                for entry in &mut replacement.entries {
+                    if request.entries.iter().any(|sent| sent.id == entry.id) {
+                        entry.due = retry;
+                    }
+                }
+            } else {
+                outcome.retry_at = Some(retry);
+            }
         }
         if let Some(retry) = outcome.retry_at {
             replacement.retry_not_before = retry;

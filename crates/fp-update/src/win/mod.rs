@@ -9,7 +9,7 @@ pub mod setup;
 pub mod shortcuts;
 pub mod transport;
 
-use crate::apply::{MarkerActivity, Outcome, Services};
+use crate::apply::{MarkerActivity, Outcome, ParentWaiter, Services};
 use crate::download::ThreadSleeper;
 use crate::hooks;
 use crate::migration;
@@ -22,10 +22,24 @@ pub fn layout() -> std::io::Result<Layout> {
 /// First thing in the shell's `main`: when the command line is the updater helper's, do its work and return the exit
 /// code (0 = applied or nothing to do, 1 = rolled back or failed, 2 = could not even start).
 pub fn run_helper_if_requested(args: &[String]) -> Option<i32> {
-    crate::helper::parse(args)?;
+    let mode = crate::helper::parse(args)?;
     let Ok(layout) = layout() else { return Some(2) };
     let launcher = process::WinLauncher;
     let waiter = process::WinWaiter;
+    let wait_pid = match mode {
+        crate::helper::Mode::Apply { wait_pid }
+        | crate::helper::Mode::Rollback { wait_pid }
+        | crate::helper::Mode::Recover { wait_pid } => wait_pid,
+    };
+    if wait_pid != 0 && !waiter.wait_exit(wait_pid, crate::apply::PARENT_EXIT_TIMEOUT) {
+        return Some(1);
+    }
+    if !process::wait_for_desktop_host(std::time::Duration::from_secs(10)) {
+        return Some(1);
+    }
+    let Ok(_gate) = fp_windows::lock_marker::OperationGuard::acquire(&layout.data_dir()) else {
+        return Some(1);
+    };
     let activity = MarkerActivity {
         data_dir: layout.data_dir(),
     };

@@ -31,6 +31,35 @@ impl WindowsPendingLeaveStore {
         Ok(Self { path, coordination })
     }
 
+    pub fn migrate_legacy(&mut self) -> Result<(), StoreError> {
+        use fp_core::connect::migration::{LEGACY_PENDING_FILE, merge_pending};
+        let _gate = FileGate::acquire(&self.coordination).map_err(|_| StoreError::Unavailable)?;
+        let directory = self.path.parent().ok_or(StoreError::InvalidData)?;
+        let files = crate::state_files::StateFiles::new(directory.to_path_buf());
+        let Some((legacy, identity)) = files
+            .read_identified(
+                LEGACY_PENDING_FILE,
+                fp_core::connect::migration::MAX_LEGACY_PENDING_BYTES,
+            )
+            .map_err(|_| StoreError::Unavailable)?
+        else {
+            return Ok(());
+        };
+        let legacy = Zeroizing::new(legacy);
+        let current = self.read_locked()?;
+        let merged = merge_pending(&current, &legacy)?;
+        let bytes =
+            Zeroizing::new(serde_json::to_vec(&merged).map_err(|_| StoreError::InvalidData)?);
+        protected_file::write(&self.path, ENTROPY, &bytes).map_err(|_| StoreError::NotDurable)?;
+        if self.read_locked()? != merged {
+            return Err(StoreError::NotDurable);
+        }
+        files
+            .remove_identified(LEGACY_PENDING_FILE, &identity, &legacy)
+            .map_err(|_| StoreError::NotDurable)?;
+        Ok(())
+    }
+
     fn read_locked(&self) -> Result<Vec<PendingLeave>, StoreError> {
         let Some(plain) =
             protected_file::read(&self.path, ENTROPY).map_err(|_| StoreError::Unavailable)?
@@ -114,6 +143,91 @@ mod tests {
             reason: LeaveReason::Offline,
             at: 1_800_000_000,
         }
+    }
+
+    #[test]
+    fn imports_legacy_json_only_after_encrypted_readback_and_resumes_partial_import() {
+        let fixture = Fixture::new();
+        let legacy = fixture
+            .0
+            .join(fp_core::connect::migration::LEGACY_PENDING_FILE);
+        let records = vec![record(1), record(2)];
+        let raw = serde_json::to_vec(&records).unwrap();
+        std::fs::write(&legacy, &raw).unwrap();
+        let mut store = fixture.open();
+        store.migrate_legacy().unwrap();
+        assert!(store.load().unwrap() == records);
+        assert!(!legacy.exists());
+        let cipher = std::fs::read(fixture.path()).unwrap();
+        assert!(
+            !cipher
+                .windows(records[0].attempt_token.len())
+                .any(|part| part == records[0].attempt_token.as_bytes())
+        );
+        std::fs::write(&legacy, raw).unwrap();
+        drop(store);
+        let mut reopened = fixture.open();
+        reopened.migrate_legacy().unwrap();
+        assert!(reopened.load().unwrap() == records);
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn corrupt_conflicting_or_blocked_legacy_import_preserves_both_stores() {
+        let fixture = Fixture::new();
+        let legacy = fixture
+            .0
+            .join(fp_core::connect::migration::LEGACY_PENDING_FILE);
+        let mut store = fixture.open();
+        store.compare_and_store(&[], &[record(1)]).unwrap();
+        let original = std::fs::read(fixture.path()).unwrap();
+        for raw in [
+            b"invalid".to_vec(),
+            serde_json::to_vec(&[record(1), record(1)]).unwrap(),
+        ] {
+            std::fs::write(&legacy, &raw).unwrap();
+            assert!(store.migrate_legacy().is_err());
+            assert_eq!(std::fs::read(&legacy).unwrap(), raw);
+            assert_eq!(std::fs::read(fixture.path()).unwrap(), original);
+        }
+        let mut rotated = record(1);
+        rotated.attempt_token.push_str("-rotated");
+        let raw = serde_json::to_vec(&[rotated]).unwrap();
+        std::fs::write(&legacy, &raw).unwrap();
+        assert_eq!(store.migrate_legacy(), Err(StoreError::Conflict));
+        assert_eq!(std::fs::read(&legacy).unwrap(), raw);
+        assert_eq!(std::fs::read(fixture.path()).unwrap(), original);
+        let _gate = FileGate::acquire(&store.coordination).unwrap();
+        assert_eq!(store.migrate_legacy(), Err(StoreError::Unavailable));
+        assert_eq!(std::fs::read(&legacy).unwrap(), raw);
+    }
+
+    #[test]
+    fn denied_plaintext_delete_retains_encrypted_import_and_retries_without_duplicates() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let fixture = Fixture::new();
+        let legacy = fixture
+            .0
+            .join(fp_core::connect::migration::LEGACY_PENDING_FILE);
+        let raw = serde_json::to_vec(&[record(2)]).unwrap();
+        std::fs::write(&legacy, &raw).unwrap();
+        let mut store = fixture.open();
+        store.compare_and_store(&[], &[record(1)]).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&legacy)
+            .unwrap();
+        assert_eq!(store.migrate_legacy(), Err(StoreError::NotDurable));
+        assert_eq!(std::fs::read(&legacy).unwrap(), raw);
+        assert!(store.load().unwrap() == [record(1), record(2)]);
+        drop(held);
+        drop(store);
+        let mut restarted = fixture.open();
+        restarted.migrate_legacy().unwrap();
+        assert!(restarted.load().unwrap() == [record(1), record(2)]);
+        assert!(!legacy.exists());
     }
 
     #[test]

@@ -79,6 +79,7 @@ pub(crate) struct ServerState {
     pub(crate) managed: Option<ManagedSession>,
     /// `managed` has the exam `session.binding` holds.
     pub(crate) managed_bound: bool,
+    pub(crate) beat_pending: Option<fp_core::managed_session::RequestId>,
     /// The per-launch bridge nonce stamped on every app-to-page message.
     pub(crate) nonce: String,
     /// The page view this flow currently shows.
@@ -89,6 +90,8 @@ pub(crate) struct ServerState {
     pub(crate) teacher: TeacherAllowedApps,
     pub(crate) outbox: Option<Outbox<BoxedOutbox>>,
     pub(crate) outbox_busy: bool,
+    pub(crate) marker_recovery_pending: bool,
+    pub(crate) marker_recovery_timer: Option<crate::app::TimerId>,
     pub(crate) offline: OfflineExit<KeyFn, NowFn>,
     /// The exam key the offline exit verifies against (a copy of `ManagedSession::offline_key`).
     pub(crate) offline_key: Arc<Mutex<Option<Vec<u8>>>>,
@@ -129,6 +132,7 @@ impl ServerState {
             session: Session::new(cfg.server_url().clone(), APP_VERSION),
             managed: cfg.managed_session(&device).ok(),
             managed_bound: false,
+            beat_pending: None,
             nonce: hex::encode(nonce),
             view: None,
             foreground: false,
@@ -140,6 +144,8 @@ impl ServerState {
                 .ok()
                 .and_then(|store| Outbox::open(BoxedOutbox(store)).ok()),
             outbox_busy: false,
+            marker_recovery_pending: false,
+            marker_recovery_timer: None,
             offline: OfflineExit::with_clock(key_fn, None, now_fn),
             offline_key,
             unlock_busy: false,
@@ -440,7 +446,7 @@ impl App {
             Query::Navigation(info) => Answer::Nav(self.server_navigation(info)),
             Query::FrameNavigation { url, .. } => Answer::Allow(self.server_frame_ok(url)),
             Query::Resource { url, kind, .. } => Answer::Allow(match kind {
-                ResourceKind::Document => false,
+                ResourceKind::Document => self.server_document_ok(url),
                 ResourceKind::Subresource => true,
                 ResourceKind::Frame => self.server_frame_ok(url),
             }),
@@ -454,6 +460,18 @@ impl App {
             }
             _ => Answer::deny(query),
         }
+    }
+
+    fn server_document_ok(&self, url: &str) -> bool {
+        if url == "about:blank" {
+            return true;
+        }
+        fp_core::uri::parse_url(url).is_some_and(|url| {
+            is_server(&self.cfg, &url)
+                && !navigation::is_teacher_path(url.path())
+                && (!navigation::is_login_path(url.path()) || self.srv.session.is_locked())
+                && ModePolicy::server_page_allowed(&self.server_phase(), url.path())
+        })
     }
 
     /// A frame of the exam page: the server's own, an empty one, or (while locked) a teacher-allowed site.
@@ -834,17 +852,6 @@ impl App {
             Some(message) => self.server_send(message),
             None => self.server_send(json!({"type": types::ATTESTATION_FAILED})),
         }
-    }
-
-    /// The (unused by the page) summary of what this flow holds, for the logs.
-    pub(crate) fn server_summary(&self) -> String {
-        format!(
-            "locked={} pre={} bound={} outbox={}",
-            self.srv.session.is_locked(),
-            self.srv.session.is_pre_locked(),
-            self.srv.managed_bound,
-            self.srv.outbox.as_ref().map_or(0, Outbox::pending)
-        )
     }
 
     /// Any other flow may ask whether this one holds the page.

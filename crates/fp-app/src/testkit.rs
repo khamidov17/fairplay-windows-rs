@@ -187,6 +187,8 @@ pub struct LockLog {
     pub calls: Vec<String>,
     pub locked: bool,
     pub fail_lock: bool,
+    pub fail_lock_pending: bool,
+    pub restore_pending: bool,
     pub apps: Vec<AppInWay>,
     pub teacher: Vec<String>,
 }
@@ -205,10 +207,11 @@ impl FakeLock {
 
 impl LockHost for FakeLock {
     fn recover_on_start(&self) -> RecoverReport {
-        self.0.lock().unwrap().calls.push("recover_on_start".into());
+        let mut state = self.0.lock().unwrap();
+        state.calls.push("recover_on_start".into());
         RecoverReport {
             restored_something: false,
-            clean: true,
+            clean: !state.restore_pending,
         }
     }
     fn lock(&self, options: LockOptions) -> Result<(), LockError> {
@@ -216,6 +219,7 @@ impl LockHost for FakeLock {
         log.calls
             .push(format!("lock native={}", options.native_lock));
         if log.fail_lock {
+            log.restore_pending |= log.fail_lock_pending;
             return Err(LockError::KeyboardHookRefused);
         }
         log.locked = true;
@@ -237,7 +241,7 @@ impl LockHost for FakeLock {
             blocking: None,
             lock_mode: None,
             machine_policy_applied: false,
-            restore_pending: false,
+            restore_pending: self.0.lock().unwrap().restore_pending,
         }
     }
     fn polite_prepare(&self, choice: PreLockChoice, _: &[AppInWay]) {
@@ -295,6 +299,13 @@ pub struct HelperLog {
     pub released: usize,
     pub running: bool,
     pub fail_start: bool,
+    pub armed: usize,
+    pub native_armed: usize,
+    pub disarmed: usize,
+    pub restart_native: Option<bool>,
+    pub restart_mode: Option<fp_core::watchdog::RestartMode>,
+    pub fail_arm: bool,
+    pub fail_disarm: bool,
 }
 
 #[derive(Clone, Default)]
@@ -313,8 +324,32 @@ impl HelperHost for FakeHelper {
     fn is_running(&self) -> bool {
         self.0.lock().unwrap().running
     }
+    fn arm_restart(&self, mode: fp_core::watchdog::RestartMode) -> Result<(), HelperError> {
+        let native = mode == fp_core::watchdog::RestartMode::Native;
+        let mut log = self.0.lock().unwrap();
+        if !log.running || log.fail_arm {
+            return Err(HelperError::NotReady);
+        }
+        log.restart_mode = Some(mode);
+        log.restart_native = Some(native);
+        log.armed += 1;
+        log.native_armed += usize::from(native);
+        Ok(())
+    }
+    fn disarm_restart(&self) -> Result<(), HelperError> {
+        let mut log = self.0.lock().unwrap();
+        if log.fail_disarm {
+            return Err(HelperError::Release);
+        }
+        log.disarmed += 1;
+        log.restart_mode = None;
+        log.restart_native = None;
+        Ok(())
+    }
     fn release(&self, _: &ReleaseAuthority) -> Result<(), HelperError> {
         let mut log = self.0.lock().unwrap();
+        log.restart_mode = None;
+        log.restart_native = None;
         log.released += 1;
         log.running = false;
         Ok(())
@@ -385,11 +420,16 @@ impl StateStore for MemState {
 
 pub struct FakeSystem {
     pub displays: Mutex<DisplayFacts>,
+    pub process: Mutex<Option<SystemProcessIdentity>>,
 }
 
 impl Default for FakeSystem {
     fn default() -> Self {
         Self {
+            process: Mutex::new(Some(SystemProcessIdentity {
+                pid: 4242,
+                creation_ticks: 639006000000000000,
+            })),
             displays: Mutex::new(DisplayFacts {
                 count: 1,
                 mirrored: false,
@@ -419,6 +459,9 @@ impl SystemHost for FakeSystem {
     fn boot_session(&self) -> Option<String> {
         Some("boot-1".into())
     }
+    fn process_identity(&self) -> Option<SystemProcessIdentity> {
+        *self.process.lock().unwrap()
+    }
 }
 
 // ---- stores (survive a simulated restart) ----
@@ -429,6 +472,9 @@ pub struct StoreData {
     pub outbox: outbox::Snapshot,
     pub native: Option<NativeLockState>,
     pub fail_pending_write: bool,
+    pub fail_native_read: bool,
+    pub fail_outbox_write: bool,
+    pub fail_outbox_read: bool,
 }
 
 #[derive(Clone, Default)]
@@ -461,7 +507,12 @@ impl PendingLeaveStore for PendingHandle {
 
 impl outbox::Store for OutboxHandle {
     fn load(&mut self) -> Result<outbox::Snapshot, outbox::Error> {
-        Ok(self.0.lock().unwrap().outbox.clone())
+        let data = self.0.lock().unwrap();
+        if data.fail_outbox_read {
+            Err(outbox::Error::Unavailable)
+        } else {
+            Ok(data.outbox.clone())
+        }
     }
     fn compare_and_store(
         &mut self,
@@ -469,6 +520,9 @@ impl outbox::Store for OutboxHandle {
         replacement: &outbox::Snapshot,
     ) -> Result<(), outbox::Error> {
         let mut data = self.0.lock().unwrap();
+        if data.fail_outbox_write {
+            return Err(outbox::Error::NotDurable);
+        }
         if &data.outbox != expected {
             return Err(outbox::Error::Conflict);
         }
@@ -479,7 +533,12 @@ impl outbox::Store for OutboxHandle {
 
 impl NativeLockStore for NativeHandle {
     fn load(&mut self) -> Result<Option<NativeLockState>, NativeStoreError> {
-        Ok(self.0.lock().unwrap().native.clone())
+        let data = self.0.lock().unwrap();
+        if data.fail_native_read {
+            Err(NativeStoreError)
+        } else {
+            Ok(data.native.clone())
+        }
     }
     fn save(&mut self, state: NativeLockState) -> Result<(), NativeStoreError> {
         self.0.lock().unwrap().native = Some(state);

@@ -1,5 +1,5 @@
-#[cfg(any(windows, test))]
-mod lifecycle;
+#[cfg(windows)]
+use fp_shell::lifecycle;
 
 #[cfg(any(windows, test))]
 mod measurement;
@@ -14,7 +14,7 @@ mod host;
 mod device_preview;
 
 #[cfg(windows)]
-mod profile;
+use fp_shell::profile;
 
 #[cfg(windows)]
 fn main() {

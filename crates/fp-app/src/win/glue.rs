@@ -103,9 +103,7 @@ impl ProcessHost for WinProcessHost {
         let Some(identity) = identity_of(pid, start_ticks) else {
             return;
         };
-        if ProcessWatch::open_matching(identity).is_ok() {
-            sys::post_close(pid);
-        }
+        let _ = fp_windows::process_effects::request_close(identity, true);
     }
 
     fn terminate(&self, pid: u32, start_ticks: u64) -> bool {

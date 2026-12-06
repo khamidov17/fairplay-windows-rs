@@ -406,9 +406,11 @@ impl App {
         if self.oj_active() {
             return true;
         }
-        let Some(state) = self.oj_saved_state() else {
+        let state = self.oj_saved_state();
+        let relock_requested = std::mem::take(&mut self.oj.relock_requested);
+        if state.is_none() && !relock_requested {
             return false;
-        };
+        }
         let identity = self.oj.gateway.as_ref().and_then(|g| g.identity());
         let device_id = self.p.identity.device_id();
         let signing = self.cfg.native_trust().map(|t| *t.signing_public_key);
@@ -427,7 +429,13 @@ impl App {
                 .trusts(candidate)
             })
         };
-        match relaunch(Some(&state), false, now_ms, boot.as_deref(), trusts) {
+        match relaunch(
+            state.as_ref(),
+            relock_requested,
+            now_ms,
+            boot.as_deref(),
+            trusts,
+        ) {
             Ok(Relaunch::Normal) => false,
             Ok(Relaunch::Rebooted(old)) => {
                 self.log(
@@ -449,12 +457,24 @@ impl App {
                 true
             }
             Err(_) => {
-                self.log(
-                    "oj",
-                    "the saved native lock is invalid: it is kept and locks again",
-                );
                 self.oj.starting = true;
-                self.oj_relock(state, false, identity);
+                if let Some(state) = state {
+                    self.log(
+                        "oj",
+                        "the saved native lock is invalid: it is kept and locks again",
+                    );
+                    self.oj_relock(state, false, identity);
+                } else {
+                    self.log(
+                        "oj",
+                        "native crash recovery could not create a lock identifier; retrying",
+                    );
+                    self.oj.relock_requested = true;
+                    self.after(RELOCK_RETRY, |app| {
+                        app.oj.starting = false;
+                        app.oj_resume_saved_lock();
+                    });
+                }
                 true
             }
         }
@@ -475,11 +495,19 @@ impl App {
         ) {
             Ok(()) => {
                 self.oj.starting = false;
-                if !state.unclean {
-                    state.unclean = true;
-                    if let Ok(store) = self.p.stores.native_lock() {
-                        let _ = BoxedNative(store).save(state.clone());
+                state.unclean = true;
+                if let Ok(store) = self.p.stores.native_lock() {
+                    if BoxedNative(store).save(state.clone()).is_err() {
+                        self.log(
+                            "oj",
+                            "the recovered native lock could not be saved; the lock remains held",
+                        );
                     }
+                } else {
+                    self.log(
+                        "oj",
+                        "the recovered native lock store is unavailable; the lock remains held",
+                    );
                 }
                 let restored = state
                     .binding

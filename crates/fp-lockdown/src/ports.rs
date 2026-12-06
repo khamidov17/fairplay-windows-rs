@@ -210,6 +210,10 @@ pub trait KeyboardPort: Send {
     /// Drain one queued event.
     fn next_event(&mut self) -> Option<KeyboardEvent>;
     fn stop(&mut self);
+    fn stop_confirmed(&mut self) -> bool {
+        self.stop();
+        true
+    }
 }
 
 pub trait KeyboardFactory: Send + Sync {
@@ -221,6 +225,10 @@ pub trait KeyboardFactory: Send + Sync {
 pub trait MousePort: Send {
     fn synthetic_count(&self) -> u64;
     fn stop(&mut self);
+    fn stop_confirmed(&mut self) -> bool {
+        self.stop();
+        true
+    }
 }
 
 pub trait MouseFactory: Send + Sync {

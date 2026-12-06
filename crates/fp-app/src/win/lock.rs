@@ -18,6 +18,7 @@ use fp_lockdown::lockdown::{
 use fp_lockdown::polite::AppInWay;
 use fp_lockdown::ports::LockSurface;
 use fp_lockdown::win::ports::{External, WindowsSetup, windows_ports};
+use fp_windows::lock_marker::{OperationGuard, UpdateLockMarker};
 use fp_windows::runtime::ApplicationLease;
 use fp_windows::watchdog::JOURNAL_FILE;
 use std::io::Write;
@@ -37,6 +38,8 @@ pub struct WinLock {
     inner: ManuallyDrop<Lockdown>,
     generation: Arc<AtomicU64>,
     transition: Mutex<()>,
+    marker: UpdateLockMarker,
+    operation: ManuallyDrop<Mutex<Option<OperationGuard>>>,
 }
 
 struct FileLog {
@@ -144,18 +147,38 @@ impl WinLock {
             inner: ManuallyDrop::new(Lockdown::new(ports, cfg, callbacks)),
             generation,
             transition: Mutex::new(()),
+            marker: UpdateLockMarker::new(lease.identity()),
+            operation: ManuallyDrop::new(Mutex::new(None)),
         })
     }
 }
 
 impl LockHost for WinLock {
     fn recover_on_start(&self) -> RecoverReport {
+        let operation = if self.marker.is_pending() {
+            match OperationGuard::acquire(self.marker.directory()) {
+                Ok(operation) => Some(operation),
+                Err(_) => {
+                    return RecoverReport {
+                        restored_something: false,
+                        clean: false,
+                    };
+                }
+            }
+        } else {
+            None
+        };
         let recovery = self.inner.recover_on_start();
+        let mut clean = recovery.outcome.is_none_or(|outcome| outcome.clean())
+            && !self.inner.status().restore_pending;
+        if clean && let Some(operation) = operation.as_ref() {
+            clean = self.marker.clear_recovered_owner(operation).is_ok();
+        }
         RecoverReport {
             restored_something: recovery
                 .outcome
                 .is_some_and(|outcome| outcome.restored_something()),
-            clean: recovery.outcome.is_none_or(|outcome| outcome.clean()),
+            clean,
         }
     }
 
@@ -187,10 +210,35 @@ impl LockHost for WinLock {
         if generation <= prior {
             return Err(LockError::InvalidGeneration);
         }
+        let mut operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if operation.is_none() {
+            *operation = Some(
+                OperationGuard::acquire(self.marker.directory())
+                    .map_err(|_| LockError::RecoveryMarkerUnavailable)?,
+            );
+        }
+        let previous = match self.marker.begin(generation) {
+            Ok(previous) => previous,
+            Err(_) => {
+                if !self.marker.is_pending() {
+                    *operation = None;
+                }
+                return Err(LockError::RecoveryMarkerUnavailable);
+            }
+        };
         self.generation.store(generation, Ordering::SeqCst);
         let result = self.inner.lock_with_generation(options, generation);
         if result.is_err() {
-            self.generation.store(prior, Ordering::SeqCst);
+            let status = self.inner.status();
+            if !status.locked && !status.restore_pending {
+                self.generation.store(prior, Ordering::SeqCst);
+                if self.marker.cancel(generation, previous).is_ok() && !self.marker.is_pending() {
+                    *operation = None;
+                }
+            }
         }
         result
     }
@@ -202,6 +250,19 @@ impl LockHost for WinLock {
             .unwrap_or_else(|error| error.into_inner());
         let _reason = authority.reason();
         self.inner.unlock();
+        let status = self.inner.status();
+        if !status.locked
+            && !status.restore_pending
+            && self
+                .marker
+                .release(self.generation.load(Ordering::SeqCst))
+                .is_ok()
+        {
+            *self
+                .operation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = None;
+        }
     }
 
     fn is_locked(&self) -> bool {

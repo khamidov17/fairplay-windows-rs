@@ -25,6 +25,7 @@ pub const VELOPACK_UPDATE_EXE: &str = "Update.exe";
 pub const DATA_FOLDER: &str = "FairPlay";
 pub const LOCK_MARKER: &str = "locked.marker";
 pub const PRELOCK_MARKER: &str = "prelock.marker";
+pub const ACTIVE_EXAM_MARKER: &str = "exam-active.marker";
 pub const URL_SCHEME: &str = "fairplay";
 
 pub fn valid_version_component(version: &str) -> bool {

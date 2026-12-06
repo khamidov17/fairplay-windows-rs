@@ -11,7 +11,7 @@ use crate::hider;
 use crate::ports::{DesktopHost, RegistryPolicy, SystemSettings};
 use crate::shell_guard;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// What a restore did.
@@ -93,6 +93,26 @@ impl Restorer {
             registry_was_pending,
         }
     }
+}
+
+pub fn restore_shell_and_machine(
+    dir: &Path,
+    desktop: &dyn DesktopHost,
+    machine: &crate::machine_policy::MachinePolicy,
+    log: &dyn Fn(&str, &str),
+) -> bool {
+    let taskbars = guarded(false, || {
+        shell_guard::restore_taskbars(dir, desktop, log);
+        !dir.join(shell_guard::FLAG_FILE)
+            .try_exists()
+            .unwrap_or(true)
+    });
+    let windows = guarded(false, || {
+        hider::restore_from_file(dir, desktop);
+        !dir.join(hider::FILE_NAME).try_exists().unwrap_or(true)
+    });
+    let machine = guarded(false, || machine.restore());
+    taskbars && windows && machine
 }
 
 fn guarded<T>(fallback: T, f: impl FnOnce() -> T) -> T {
@@ -230,5 +250,90 @@ mod tests {
             desktop.with(|s| !s.taskbars[0].1),
             "no flag: the taskbar is not touched"
         );
+    }
+
+    struct Machine(Mutex<Option<u32>>);
+
+    impl crate::machine_policy::MachineBackend for Machine {
+        fn is_elevated(&self) -> bool {
+            true
+        }
+        fn read(&self) -> Result<crate::machine_policy::PriorValue, String> {
+            let value = *self.0.lock().unwrap();
+            Ok(crate::machine_policy::PriorValue {
+                existed: value.is_some(),
+                dword: value,
+            })
+        }
+        fn write(&self, value: u32) -> Result<(), String> {
+            *self.0.lock().unwrap() = Some(value);
+            Ok(())
+        }
+        fn delete(&self) -> Result<(), String> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn watchdog_shell_failure_does_not_skip_machine_restore_and_is_retryable() {
+        let directory = temp_dir("watchdog-shell-machine");
+        let desktop = FakeDesktop::new();
+        desktop.with(|state| {
+            state.taskbars = vec![(500, false)];
+            state.refuse_show = true;
+        });
+        let machine = Arc::new(Machine(Mutex::new(Some(9))));
+        let policy = crate::machine_policy::MachinePolicy::new(
+            directory.clone(),
+            machine.clone(),
+            crate::events::null_log(),
+        );
+        assert!(policy.apply());
+        std::fs::write(directory.join(shell_guard::FLAG_FILE), "x").unwrap();
+        assert!(!restore_shell_and_machine(
+            &directory,
+            &desktop,
+            &policy,
+            &|_, _| {}
+        ));
+        assert_eq!(*machine.0.lock().unwrap(), Some(9));
+        assert!(!directory.join(crate::machine_policy::FILE_NAME).exists());
+        assert!(directory.join(shell_guard::FLAG_FILE).exists());
+        desktop.with(|state| state.refuse_show = false);
+        assert!(restore_shell_and_machine(
+            &directory,
+            &desktop,
+            &policy,
+            &|_, _| {}
+        ));
+        assert!(desktop.with(|state| state.taskbars[0].1));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn watchdog_machine_corruption_does_not_skip_shell_or_discard_evidence() {
+        let directory = temp_dir("watchdog-corrupt-machine");
+        let desktop = FakeDesktop::new();
+        desktop.with(|state| state.taskbars = vec![(500, false)]);
+        let machine = Arc::new(Machine(Mutex::new(Some(1))));
+        let policy = crate::machine_policy::MachinePolicy::new(
+            directory.clone(),
+            machine.clone(),
+            crate::events::null_log(),
+        );
+        let journal = directory.join(crate::machine_policy::FILE_NAME);
+        std::fs::write(&journal, b"corrupt").unwrap();
+        std::fs::write(directory.join(shell_guard::FLAG_FILE), "x").unwrap();
+        assert!(!restore_shell_and_machine(
+            &directory,
+            &desktop,
+            &policy,
+            &|_, _| {}
+        ));
+        assert!(desktop.with(|state| state.taskbars[0].1));
+        assert_eq!(std::fs::read(&journal).unwrap(), b"corrupt");
+        assert_eq!(*machine.0.lock().unwrap(), Some(1));
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

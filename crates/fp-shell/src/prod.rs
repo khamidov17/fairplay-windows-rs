@@ -2,7 +2,6 @@
 //! private profile, the message loop and the bounded shutdown.
 
 use crate::brain::{Brain, StandaloneBrain};
-use crate::lifecycle::ShutdownBudget;
 use crate::link_pipe;
 use crate::pipe::{self, LinkServer};
 use crate::profile::Profile;
@@ -78,6 +77,14 @@ pub fn run() -> i32 {
         return 2;
     }
     let link = link_pipe::link_argument(&args).cloned();
+    let mut desktop = match config
+        .as_ref()
+        .map(|config| crate::desktop::start(&args, config))
+    {
+        Some(crate::desktop::Startup::Exit(code)) => return code,
+        Some(crate::desktop::Startup::Continue(session)) => Some(session),
+        None => None,
+    };
     // One instance per user; a second launch hands its link over and leaves.
     let name = if smoke.is_some() { MUTEX_SMOKE } else { MUTEX };
     let mutex = unsafe { CreateMutexW(None, true, &HSTRING::from(name)) };
@@ -97,6 +104,9 @@ pub fn run() -> i32 {
         }
         return 0;
     }
+    if let Some(desktop) = desktop.as_mut() {
+        desktop.arm_restore();
+    }
     if std::env::vars_os().any(|(k, _)| {
         k.to_string_lossy()
             .to_ascii_uppercase()
@@ -113,7 +123,8 @@ pub fn run() -> i32 {
         eprintln!("Install the Microsoft Edge WebView2 Runtime to open FairPlay.");
         return 3;
     }
-    match execute(smoke, link, config) {
+    let native_relock = args.iter().any(|argument| argument == "--relock");
+    match execute(smoke, link, config, native_relock) {
         Ok(code) => code,
         Err(error) => {
             eprintln!(
@@ -125,7 +136,7 @@ pub fn run() -> i32 {
     }
 }
 
-fn activate_running() {
+pub(crate) fn activate_running() {
     unsafe {
         if let Ok(hwnd) = FindWindowW(windows::core::w!("FairPlayWindow"), PCWSTR::null()) {
             if IsIconic(hwnd).as_bool() {
@@ -137,18 +148,13 @@ fn activate_running() {
 }
 
 fn make_brain() -> Box<dyn Brain> {
-    let folder = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("FairPlay");
-    let _ = std::fs::create_dir_all(&folder);
     let started = std::time::Instant::now();
     let base = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    Box::new(StandaloneBrain::with_folder(
-        folder,
+    Box::new(StandaloneBrain::new(
+        fp_session::top_sites::MemoryTopSitesStore::default(),
         Box::new(move || base + started.elapsed().as_millis() as i64),
     ))
 }
@@ -157,6 +163,17 @@ fn execute(
     smoke: Option<String>,
     link: Option<String>,
     config: Option<Arc<fp_app::config::AppConfig>>,
+    native_relock: bool,
+) -> Result<i32> {
+    execute_with_brain(smoke, link, config, native_relock, make_brain())
+}
+
+fn execute_with_brain(
+    smoke: Option<String>,
+    link: Option<String>,
+    config: Option<Arc<fp_app::config::AppConfig>>,
+    native_relock: bool,
+    brain: Box<dyn Brain>,
 ) -> Result<i32> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let _apartment = Apartment;
@@ -166,7 +183,7 @@ fn execute(
     let mut profile = if smoke.is_some() {
         Profile::new()
     } else {
-        Profile::in_folder("FairPlay")
+        Profile::persistent_in_folder("FairPlay")
     }
     .map_err(|_| Error::from(E_FAIL))?;
     let links: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -185,12 +202,14 @@ fn execute(
             .unwrap_or_else(|e| e.into_inner())
             .push_back(raw);
     }
-    let shell = Shell::create(make_brain(), mode, links, smoke.is_none())?;
+    let shell = Shell::create(brain, mode, links, smoke.is_none())?;
     if let Some(config) = config {
-        shell.install_application(config).map_err(|error| {
-            eprintln!("FairPlay platform could not start: {error}");
-            Error::from(E_FAIL)
-        })?;
+        shell
+            .install_application(config, native_relock)
+            .map_err(|error| {
+                eprintln!("FairPlay platform could not start: {error}");
+                Error::from(E_FAIL)
+            })?;
     }
     profile.browser_requested();
     let started = shell
@@ -218,7 +237,7 @@ fn execute(
     }
     let mut result = shell.result();
     shell.close_everything();
-    let mut budget = ShutdownBudget::new(Duration::ZERO);
+    let mut budget = shell.shutdown_budget();
     while !shell.lifecycle_settled() {
         if shell.budget_expired(&mut budget) {
             eprintln!(
@@ -262,3 +281,7 @@ fn execute(
     }
     Ok(result)
 }
+
+#[cfg(test)]
+#[path = "smoke_tests.rs"]
+mod smoke_tests;

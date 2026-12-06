@@ -100,6 +100,19 @@ mod probe {
                     }
                     std::thread::sleep(Duration::from_secs(1));
                 }
+                StartupAction::RecoveryRequired => {
+                    return if fp_update::apply::begin_recovery(
+                        &layout,
+                        &WinLauncher,
+                        std::process::id(),
+                    )
+                    .is_ok()
+                    {
+                        0
+                    } else {
+                        1
+                    };
+                }
                 StartupAction::RollbackNow => {
                     log(&layout, "rollback now");
                     let _ = begin_rollback(&layout, &WinLauncher, std::process::id());

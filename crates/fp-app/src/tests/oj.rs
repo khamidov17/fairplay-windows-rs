@@ -259,4 +259,80 @@ fn same_boot_restart_relocks_and_recovers_the_signed_binding() {
         "exam-1"
     );
     assert_eq!(resumed.lock.count("unlock"), 0);
+    assert!(
+        resumed
+            .stores
+            .0
+            .lock()
+            .unwrap()
+            .native
+            .as_ref()
+            .unwrap()
+            .unclean
+    );
+}
+
+#[test]
+fn explicit_native_watchdog_relock_recreates_deleted_state_without_an_exit_verifier() {
+    let (mut rig, _) = rig();
+    assert!(rig.stores.0.lock().unwrap().native.is_none());
+    rig.net.set_offline(true);
+    rig.app.request_native_relock();
+    rig.app.start();
+    rig.pump();
+    assert!(rig.lock.is_locked());
+    assert_eq!(rig.app.lock_owner(), Some(LockOwner::Native));
+    assert_eq!(rig.helper.0.lock().unwrap().native_armed, 1);
+    let state = rig.stores.0.lock().unwrap().native.clone().unwrap();
+    assert!(state.unclean);
+    assert!(state.verifier.is_none());
+    assert!(state.binding.is_none());
+    assert_eq!(rig.lock.count("unlock"), 0);
+}
+
+#[test]
+fn ordinary_start_without_saved_native_state_never_invents_a_native_lock() {
+    let (mut rig, _) = rig();
+    rig.app.start();
+    rig.pump();
+    assert!(!rig.lock.is_locked());
+    assert_eq!(rig.app.lock_owner(), None);
+    assert!(rig.stores.0.lock().unwrap().native.is_none());
+    rig.net.set_offline(true);
+    rig.app.request_native_relock();
+    assert!(!rig.app.oj.relock_requested);
+}
+
+#[test]
+fn authorized_native_release_with_pending_restore_cannot_resurrect_the_exam() {
+    let (mut rig, _) = rig();
+    start(&mut rig);
+    assert_eq!(rig.helper.0.lock().unwrap().restart_native, Some(true));
+    rig.lock.0.lock().unwrap().restore_pending = true;
+    rig.app.release_lock("test signed native release");
+    assert!(!rig.lock.is_locked());
+    assert!(rig.helper.0.lock().unwrap().running);
+    assert_eq!(rig.helper.0.lock().unwrap().released, 0);
+    assert_eq!(rig.helper.0.lock().unwrap().disarmed, 1);
+    assert_eq!(rig.helper.0.lock().unwrap().restart_native, None);
+}
+
+#[test]
+fn failed_helper_disarm_retains_native_state_until_authorized_release_retry_succeeds() {
+    for restore_pending in [false, true] {
+        let (mut rig, _) = rig();
+        start(&mut rig);
+        rig.lock.0.lock().unwrap().restore_pending = restore_pending;
+        rig.helper.0.lock().unwrap().fail_disarm = true;
+        assert!(!rig.app.oj_release("test signed native release"));
+        assert_eq!(rig.app.lock_owner(), Some(LockOwner::Native));
+        assert!(rig.stores.0.lock().unwrap().native.is_some());
+        assert_eq!(rig.helper.0.lock().unwrap().restart_native, Some(true));
+        rig.helper.0.lock().unwrap().fail_disarm = false;
+        rig.advance(Duration::from_secs(1), 1);
+        assert_eq!(rig.app.lock_owner(), None);
+        assert!(rig.stores.0.lock().unwrap().native.is_none());
+        assert_eq!(rig.helper.0.lock().unwrap().restart_native, None);
+        assert_eq!(rig.helper.0.lock().unwrap().running, restore_pending);
+    }
 }

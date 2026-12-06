@@ -44,10 +44,10 @@ fn compose() -> Option<String> {
         if *name == "FAIRPLAY_APP_KEY" {
             continue;
         }
-        if let Ok(value) = env::var(name) {
-            if !value.is_empty() {
-                map.insert((*field).into(), value.into());
-            }
+        if let Ok(value) = env::var(name)
+            && !value.is_empty()
+        {
+            map.insert((*field).into(), value.into());
         }
     }
     map.insert("AppKey".into(), app_key.into());

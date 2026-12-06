@@ -6,6 +6,7 @@ pub struct BrowserLifecycle {
     controller_pending: bool,
     exit_required: bool,
     exited: bool,
+    cleanup_pending: usize,
 }
 
 impl BrowserLifecycle {
@@ -33,14 +34,23 @@ impl BrowserLifecycle {
         self.exited = true;
     }
 
+    pub fn cleanup_requested(&mut self) {
+        self.cleanup_pending += 1;
+    }
+
+    pub fn cleanup_completed(&mut self) {
+        self.cleanup_pending = self.cleanup_pending.saturating_sub(1);
+    }
+
     pub fn settled(&self) -> bool {
-        !self.environment_pending
+        self.cleanup_pending == 0
+            && !self.environment_pending
             && !self.controller_pending
             && (!self.exit_required || self.exited)
     }
 
     pub fn callbacks_pending(&self) -> bool {
-        self.environment_pending || self.controller_pending
+        self.environment_pending || self.controller_pending || self.cleanup_pending != 0
     }
 
     pub fn pending_stage(&self) -> &'static str {
@@ -48,6 +58,8 @@ impl BrowserLifecycle {
             "environment completion"
         } else if self.controller_pending {
             "controller completion"
+        } else if self.cleanup_pending != 0 {
+            "private profile deletion"
         } else if self.exit_required && !self.exited {
             "browser process exit"
         } else {
@@ -85,6 +97,21 @@ impl ShutdownBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_exit_waits_for_all_profile_cleanup_completions() {
+        let mut state = BrowserLifecycle::default();
+        state.cleanup_requested();
+        state.cleanup_requested();
+        state.browser_exited();
+        assert!(!state.settled());
+        assert!(state.callbacks_pending());
+        assert_eq!(state.pending_stage(), "private profile deletion");
+        state.cleanup_completed();
+        assert!(!state.settled());
+        state.cleanup_completed();
+        assert!(state.settled());
+    }
 
     #[test]
     fn early_close_requires_controller_completion_and_browser_exit() {
@@ -161,6 +188,16 @@ mod tests {
         assert!(!closing.expired(&state, Duration::ZERO));
         assert!(closing.expired(&state, Duration::from_secs(5)));
         assert!(!state.settled());
+    }
+
+    #[test]
+    fn late_controller_creation_gets_a_bounded_shutdown_callback_budget() {
+        let mut state = BrowserLifecycle::default();
+        state.controller_requested();
+        let mut budget = ShutdownBudget::new(Duration::from_secs(3_600));
+        assert!(!budget.expired(&state, Duration::from_secs(3_600)));
+        assert!(!budget.expired(&state, Duration::from_secs(3_629)));
+        assert!(budget.expired(&state, Duration::from_secs(3_630)));
     }
 
     #[test]

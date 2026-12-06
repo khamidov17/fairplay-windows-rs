@@ -1,7 +1,7 @@
 //! `SystemHost`: facts about this PC.
 
 use super::sys;
-use crate::ports::{DisplayFacts, SystemHost};
+use crate::ports::{DisplayFacts, SystemHost, SystemProcessIdentity};
 use fp_update::win::registry::WinHiveReader;
 use fp_windows::system_checks;
 use std::os::windows::fs::MetadataExt;
@@ -64,5 +64,15 @@ impl SystemHost for WinSystem {
 
     fn boot_session(&self) -> Option<String> {
         fp_windows::runtime::boot_session()
+    }
+
+    fn process_identity(&self) -> Option<SystemProcessIdentity> {
+        let identity = fp_windows::runtime::ProcessWatch::current()
+            .ok()?
+            .identity();
+        Some(SystemProcessIdentity {
+            pid: identity.pid(),
+            creation_ticks: identity.legacy_ticks()?,
+        })
     }
 }

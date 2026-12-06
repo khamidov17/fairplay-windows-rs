@@ -292,6 +292,49 @@ impl<'a> ProcessEffects<'a> {
     }
 }
 
+pub fn request_close(
+    identity: ProcessIdentity,
+    include_default: bool,
+) -> Result<usize, EffectError> {
+    if identity.pid() == std::process::id() {
+        return Err(EffectError::Excluded);
+    }
+    let process = ProcessWatch::open_matching(identity).map_err(|_| EffectError::Changed)?;
+    verify_current_user_session(&process)?;
+    let windows = direct_windows(identity.pid(), include_default)?;
+    let mut posted = 0;
+    for window in windows {
+        let hwnd = window as HWND;
+        let mut owner = 0;
+        if process.has_exited().map_err(|_| EffectError::Unavailable)? {
+            return Ok(posted);
+        }
+        if unsafe { GetWindowThreadProcessId(hwnd, &mut owner) } == 0
+            || owner != identity.pid()
+            || !process_observation::is_app_window(hwnd)
+        {
+            continue;
+        }
+        if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+            posted += 1;
+        }
+    }
+    Ok(posted)
+}
+
+pub fn verify_current_user_session(process: &ProcessWatch) -> Result<(), EffectError> {
+    same_user(process)?;
+    let mut target_session = 0;
+    let mut own_session = 0;
+    if unsafe { ProcessIdToSessionId(process.identity().pid(), &mut target_session) } == 0
+        || unsafe { ProcessIdToSessionId(std::process::id(), &mut own_session) } == 0
+        || target_session != own_session
+    {
+        return Err(EffectError::Excluded);
+    }
+    Ok(())
+}
+
 fn same_user(process: &ProcessWatch) -> Result<(), EffectError> {
     fn token(process: &ProcessWatch) -> Result<OwnedHandle, EffectError> {
         let mut raw = std::ptr::null_mut();
@@ -758,5 +801,25 @@ mod tests {
             pointer.write(2);
         }
         assert!(bounded_sid(&buffer, offset + 12, pointer.cast()).is_err());
+    }
+
+    #[test]
+    fn native_close_adapter_holds_process_identity_and_refuses_stale_or_self_targets() {
+        let mut fixture = Fixture::new();
+        let identity = fixture.spawn("close");
+        let watch = ProcessWatch::open_matching(identity).unwrap();
+        assert_eq!(
+            request_close(ProcessWatch::current().unwrap().identity(), true),
+            Err(EffectError::Excluded)
+        );
+        let stale = ProcessIdentity::from_legacy_ticks(
+            identity.pid(),
+            identity.legacy_ticks().unwrap() + 1,
+        )
+        .unwrap();
+        assert_eq!(request_close(stale, true), Err(EffectError::Changed));
+        assert!(!watch.has_exited().unwrap());
+        assert_eq!(request_close(identity, true), Ok(1));
+        assert!(watch.wait_for_exit(Duration::from_secs(3)).unwrap());
     }
 }

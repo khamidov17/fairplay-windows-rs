@@ -8,10 +8,11 @@ use std::collections::BTreeSet;
 use std::rc::{Rc, Weak};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
-use windows::Win32::Foundation::{E_POINTER, RECT};
+use windows::Win32::Foundation::{E_FAIL, E_POINTER, RECT};
 use windows::core::{BOOL, Error, HSTRING, Interface, PWSTR, Result, w};
 
 pub type PaneId = u32;
+type ReadyCallback = Box<dyn FnOnce(Result<()>)>;
 
 /// Which requests the pane lets its policy see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +43,14 @@ pub struct PaneSpec {
 
 #[derive(Debug)]
 pub enum PaneEvent {
+    ApplicationPopup {
+        view: u32,
+        request: crate::popup::PendingPopup,
+    },
+    ApplicationPopupFailed {
+        view: u32,
+    },
+    CloseRequested,
     NavigationStarted {
         url: String,
     },
@@ -82,13 +91,18 @@ pub struct Pane {
     pub id: PaneId,
     pub view: u32,
     controller: RefCell<Option<ICoreWebView2Controller>>,
+    profile: ICoreWebView2Profile,
+    data_cleared: Cell<bool>,
     webview: RefCell<Option<ICoreWebView2>>,
     policy: RefCell<Box<dyn PanePolicy>>,
     main_uri: RefCell<Option<String>>,
     origins: RefCell<BTreeSet<String>>,
     script_pending: Cell<usize>,
+    scripts_ready: RefCell<Option<ReadyCallback>>,
+    navigation_generation: Cell<u64>,
     pending_navigation: RefCell<Option<String>>,
     pending_kind: Cell<NavKind>,
+    parked: Cell<bool>,
     blank_pending: Cell<bool>,
     blank_id: Cell<u64>,
     sink: Weak<dyn PaneSink>,
@@ -113,13 +127,18 @@ impl Pane {
             id,
             view: spec.view,
             controller: RefCell::new(Some(controller.clone())),
+            profile: unsafe { webview.cast::<ICoreWebView2_13>()?.Profile()? },
+            data_cleared: Cell::new(false),
             webview: RefCell::new(Some(webview.clone())),
             policy: RefCell::new(policy),
             main_uri: RefCell::new(None),
             origins: RefCell::new(BTreeSet::new()),
             script_pending: Cell::new(0),
+            scripts_ready: RefCell::new(None),
+            navigation_generation: Cell::new(0),
             pending_navigation: RefCell::new(None),
             pending_kind: Cell::new(NavKind::NewDocument),
+            parked: Cell::new(false),
             blank_pending: Cell::new(false),
             blank_id: Cell::new(0),
             sink,
@@ -145,6 +164,21 @@ impl Pane {
             let settings4 = settings.cast::<ICoreWebView2Settings4>()?;
             settings4.SetIsPasswordAutosaveEnabled(false)?;
             settings4.SetIsGeneralAutofillEnabled(false)?;
+            let settings7 = settings.cast::<ICoreWebView2Settings7>()?;
+            settings7.SetIsSwipeNavigationEnabled(false)?;
+            settings7.SetHiddenPdfToolbarItems(
+                COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT
+                    | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE
+                    | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE_AS,
+            )?;
+            let settings2 = settings.cast::<ICoreWebView2Settings2>()?;
+            let mut agent = PWSTR::null();
+            settings2.UserAgent(&mut agent)?;
+            let agent = take_pwstr(agent);
+            settings2.SetUserAgent(&HSTRING::from(format!(
+                "{agent} FairPlay/{} FairPlay-Windows",
+                fp_app::config::APP_VERSION
+            )))?;
         }
         pane.register(&webview, environment, spec.filter)?;
         let scripts = pane.policy.borrow().document_scripts();
@@ -161,6 +195,10 @@ impl Pane {
                             };
                             if result.is_err() {
                                 pane.pending_navigation.borrow_mut().take();
+                                let ready = pane.scripts_ready.borrow_mut().take();
+                                if let Some(ready) = ready {
+                                    ready(result);
+                                }
                                 pane.emit(PaneEvent::Failed);
                                 let _ = pane.close();
                                 return Ok(());
@@ -168,11 +206,15 @@ impl Pane {
                             pane.script_pending
                                 .set(pane.script_pending.get().saturating_sub(1));
                             if pane.script_pending.get() == 0 {
+                                let ready = pane.scripts_ready.borrow_mut().take();
+                                if let Some(ready) = ready {
+                                    ready(Ok(()));
+                                }
                                 let navigation = pane.pending_navigation.borrow_mut().take();
-                                if let Some(url) = navigation {
-                                    if pane.navigate(&url).is_err() {
-                                        pane.emit(PaneEvent::Failed);
-                                    }
+                                if let Some(url) = navigation
+                                    && pane.navigate(&url).is_err()
+                                {
+                                    pane.emit(PaneEvent::Failed);
                                 }
                             }
                             Ok(())
@@ -185,6 +227,9 @@ impl Pane {
     }
 
     fn emit(&self, event: PaneEvent) {
+        if self.parked.get() {
+            return;
+        }
         let Some(sink) = self.sink.upgrade() else {
             return;
         };
@@ -225,6 +270,10 @@ impl Pane {
                     let (Some(pane), Some(args)) = (weak.upgrade(), args) else {
                         return Ok(());
                     };
+                    if pane.parked.get() {
+                        args.SetCancel(true)?;
+                        return Ok(());
+                    }
                     let info = pane.nav_info(sender.as_ref(), &args, false)?;
                     let allowed = pane.policy.borrow_mut().frame_navigation(&info);
                     args.SetCancel(!allowed)?;
@@ -239,18 +288,40 @@ impl Pane {
                         return Ok(());
                     };
                     args.SetHandled(true)?;
+                    if pane.parked.get() {
+                        return Ok(());
+                    }
                     let mut uri = PWSTR::null();
                     args.Uri(&mut uri)?;
                     let uri = take_pwstr(uri);
                     let mut user = BOOL(0);
                     args.IsUserInitiated(&mut user)?;
-                    let source = sender.as_ref().and_then(source_of);
+                    let source = args
+                        .cast::<ICoreWebView2NewWindowRequestedEventArgs3>()
+                        .and_then(|args| args.OriginalSourceFrameInfo())
+                        .ok()
+                        .and_then(|frame| {
+                            let mut source = PWSTR::null();
+                            frame.Source(&mut source).ok()?;
+                            Some(take_pwstr(source))
+                        });
+                    let _ = sender;
                     let verdict = pane.policy.borrow_mut().new_window(
                         &uri,
                         user.as_bool(),
                         source.as_deref(),
                     );
-                    pane.emit(PaneEvent::Popup(verdict));
+                    match verdict {
+                        PopupVerdict::ApplicationChild { view } => {
+                            match crate::popup::PendingPopup::new(&pane, args.clone()) {
+                                Ok(request) => {
+                                    pane.emit(PaneEvent::ApplicationPopup { view, request })
+                                }
+                                Err(_) => pane.emit(PaneEvent::ApplicationPopupFailed { view }),
+                            }
+                        }
+                        verdict => pane.emit(PaneEvent::Popup(verdict)),
+                    }
                     pane.flush_policy_events();
                     Ok(())
                 })),
@@ -304,8 +375,7 @@ impl Pane {
                             if let Some(operation) = sender {
                                 let mut bytes = 0;
                                 if operation.BytesReceived(&mut bytes).is_err()
-                                    || bytes < 0
-                                    || bytes > fp_modes::download::MAX_BYTES
+                                    || !(0..=fp_modes::download::MAX_BYTES).contains(&bytes)
                                 {
                                     let _ = operation.Cancel();
                                 }
@@ -375,6 +445,10 @@ impl Pane {
                         let (Some(pane), Some(args)) = (weak.upgrade(), args) else {
                             return Ok(());
                         };
+                        if pane.parked.get() {
+                            args.SetResponse(&blocked)?;
+                            return Ok(());
+                        }
                         let request = args.Request()?;
                         let mut uri = PWSTR::null();
                         request.Uri(&mut uri)?;
@@ -404,14 +478,24 @@ impl Pane {
                     if let (Some(pane), Some(sender)) = (weak.upgrade(), sender)
                         && let Some(url) = source_of(&sender)
                     {
-                        if let Ok(parsed) = url::Url::parse(&url) {
-                            if matches!(parsed.scheme(), "http" | "https") {
-                                pane.origins
-                                    .borrow_mut()
-                                    .insert(parsed.origin().ascii_serialization());
-                            }
+                        if pane.parked.get() {
+                            return Ok(());
                         }
-                        pane.policy.borrow_mut().committed(&url, 0);
+                        if let Ok(parsed) = url::Url::parse(&url)
+                            && matches!(parsed.scheme(), "http" | "https")
+                        {
+                            pane.origins
+                                .borrow_mut()
+                                .insert(parsed.origin().ascii_serialization());
+                        }
+                        let script = {
+                            let mut policy = pane.policy.borrow_mut();
+                            policy.committed(&url, 0);
+                            policy.committed_script(&url)
+                        };
+                        if let Some(script) = script {
+                            pane.execute_script(&script);
+                        }
                         pane.emit(PaneEvent::Committed { url });
                     }
                     Ok(())
@@ -500,6 +584,9 @@ impl Pane {
                         pane.blank_id.set(0);
                         return Ok(());
                     }
+                    if pane.parked.get() {
+                        return Ok(());
+                    }
                     let mut success = BOOL(0);
                     args.IsSuccess(&mut success)?;
                     let url = source_of(&sender).unwrap_or_default();
@@ -534,6 +621,16 @@ impl Pane {
                     if let Some(json) = crate::browser_events::bridge_message(&take_pwstr(message))
                     {
                         pane.emit(PaneEvent::Message { source, json });
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            let weak = Rc::downgrade(self);
+            webview.add_WindowCloseRequested(
+                &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                    if let Some(pane) = weak.upgrade() {
+                        pane.emit(PaneEvent::CloseRequested);
                     }
                     Ok(())
                 })),
@@ -620,9 +717,21 @@ impl Pane {
             self.blank_id.set(info.id);
             return Ok(());
         }
+        if self.parked.get() {
+            unsafe {
+                args.SetCancel(true)?;
+            }
+            return Ok(());
+        }
         let verdict = self.policy.borrow_mut().navigation(&info);
         unsafe { args.SetCancel(!verdict.is_allow())? };
         if verdict.is_allow() {
+            let generation = self
+                .navigation_generation
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| Error::from(E_FAIL))?;
+            self.navigation_generation.set(generation);
             *self.main_uri.borrow_mut() = Some(info.url.clone());
             self.emit(PaneEvent::NavigationStarted { url: info.url });
         } else {
@@ -634,8 +743,64 @@ impl Pane {
 
     // ---------------------------------------------------------------- commands
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.navigation_generation.get()
+    }
+
+    pub(crate) fn core(&self) -> Option<ICoreWebView2> {
+        self.webview()
+    }
+
+    pub(crate) fn when_scripts_ready(&self, ready: ReadyCallback) {
+        if self.script_pending.get() == 0 {
+            ready(Ok(()));
+        } else {
+            *self.scripts_ready.borrow_mut() = Some(ready);
+        }
+    }
+
     fn webview(&self) -> Option<ICoreWebView2> {
         self.webview.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn security_settings_match(&self) -> Result<bool> {
+        let webview = self.webview().ok_or_else(|| Error::from(E_POINTER))?;
+        unsafe {
+            let settings = webview.Settings()?;
+            let mut devtools = BOOL(1);
+            let mut zoom = BOOL(1);
+            let mut shortcuts = BOOL(1);
+            let mut autofill = BOOL(1);
+            let mut passwords = BOOL(1);
+            let mut swipe = BOOL(1);
+            let mut pdf = COREWEBVIEW2_PDF_TOOLBAR_ITEMS_NONE;
+            settings.AreDevToolsEnabled(&mut devtools)?;
+            settings.IsZoomControlEnabled(&mut zoom)?;
+            let settings7 = settings.cast::<ICoreWebView2Settings7>()?;
+            settings7.AreBrowserAcceleratorKeysEnabled(&mut shortcuts)?;
+            settings7.IsGeneralAutofillEnabled(&mut autofill)?;
+            settings7.IsPasswordAutosaveEnabled(&mut passwords)?;
+            settings7.IsSwipeNavigationEnabled(&mut swipe)?;
+            settings7.HiddenPdfToolbarItems(&mut pdf)?;
+            let mut agent = PWSTR::null();
+            settings7.UserAgent(&mut agent)?;
+            let agent = take_pwstr(agent);
+            Ok(!devtools.as_bool()
+                && !zoom.as_bool()
+                && !shortcuts.as_bool()
+                && !autofill.as_bool()
+                && !passwords.as_bool()
+                && !swipe.as_bool()
+                && pdf
+                    == (COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT
+                        | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE
+                        | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE_AS)
+                && agent.ends_with(&format!(
+                    " FairPlay/{} FairPlay-Windows",
+                    fp_app::config::APP_VERSION
+                )))
+        }
     }
 
     pub fn navigate(&self, url: &str) -> Result<()> {
@@ -658,6 +823,56 @@ impl Pane {
                 let _ = webview.Stop();
             }
         }
+    }
+
+    pub(crate) fn clear_all(self: &Rc<Self>, done: Box<dyn FnOnce(bool)>) {
+        if self.close().is_err() {
+            done(false);
+            return;
+        }
+        if self.data_cleared.get() {
+            done(true);
+            return;
+        }
+        let callback = Rc::new(RefCell::new(Some(done)));
+        let completed = callback.clone();
+        let weak = Rc::downgrade(self);
+        let result = self
+            .profile
+            .cast::<ICoreWebView2Profile2>()
+            .and_then(|profile| unsafe {
+                profile.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(
+                    move |result| {
+                        if let Some(pane) = weak.upgrade() {
+                            pane.data_cleared.set(result.is_ok());
+                        }
+                        let done = completed.borrow_mut().take();
+                        if let Some(done) = done {
+                            done(result.is_ok());
+                        }
+                        Ok(())
+                    },
+                )))
+            });
+        if result.is_err() {
+            let done = callback.borrow_mut().take();
+            if let Some(done) = done {
+                done(false);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn data_cleared(&self) -> bool {
+        self.data_cleared.get()
+    }
+
+    pub(crate) fn profile(&self) -> ICoreWebView2Profile {
+        self.profile.clone()
+    }
+
+    pub(crate) fn mark_data_cleared(&self, ok: bool) {
+        self.data_cleared.set(ok);
     }
 
     pub fn clear_site_data(&self, keep_hosts: &[String]) {
@@ -793,6 +1008,7 @@ impl Pane {
     /// Home: the page stops, a blank page shows, the sound is off and the pane is hidden; it stays warm for reuse.
     pub fn park(&self) -> Result<()> {
         let (controller, webview) = self.pair()?;
+        self.parked.set(true);
         self.blank_pending.set(true);
         *self.main_uri.borrow_mut() = None;
         crate::parking::native::park(&controller, &webview)
@@ -800,8 +1016,9 @@ impl Pane {
 
     pub fn unpark(&self) -> Result<()> {
         let (controller, webview) = self.pair()?;
-        self.blank_pending.set(false);
-        crate::parking::native::resume(&controller, &webview)
+        crate::parking::native::resume(&controller, &webview)?;
+        self.parked.set(false);
+        Ok(())
     }
 
     fn pair(&self) -> Result<(ICoreWebView2Controller, ICoreWebView2)> {

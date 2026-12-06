@@ -1,8 +1,19 @@
 use crate::recovery::Owner;
 
 pub const RELEASE_BYTE: u8 = 0x52;
+pub const RESTART_BYTE: u8 = 0x45;
+pub const NATIVE_RESTART_BYTE: u8 = 0x4e;
+pub const DISARM_RESTART_BYTE: u8 = 0x44;
+pub const MANAGED_RESTART_BYTE: u8 = 0x4d;
 pub const READY_BYTES: usize = 40;
 const READY_MAGIC: &[u8; 8] = b"FPWD\x01\0\0\0";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartMode {
+    Site,
+    Managed,
+    Native,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParentState {
@@ -24,12 +35,62 @@ pub enum Step {
 pub struct NativeWatch {
     released: bool,
     channel_closed: bool,
+    restart_armed: bool,
+    native_restart: bool,
+    managed_restart: bool,
 }
 
 impl NativeWatch {
     pub fn receive(&mut self, bytes: &[u8]) {
-        if !self.channel_closed && bytes.contains(&RELEASE_BYTE) {
-            self.released = true;
+        if self.channel_closed {
+            return;
+        }
+        for byte in bytes {
+            if self.released {
+                break;
+            }
+            match *byte {
+                NATIVE_RESTART_BYTE => {
+                    self.native_restart = true;
+                    self.restart_armed = true;
+                }
+                RESTART_BYTE => self.restart_armed = true,
+                MANAGED_RESTART_BYTE => {
+                    self.managed_restart = true;
+                    self.restart_armed = true;
+                }
+                DISARM_RESTART_BYTE => {
+                    self.native_restart = false;
+                    self.managed_restart = false;
+                    self.restart_armed = false;
+                }
+                RELEASE_BYTE => self.released = true,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn restart_armed(&self) -> bool {
+        self.restart_armed && !self.released
+    }
+
+    pub fn native_restart(&self) -> bool {
+        self.native_restart && self.restart_armed()
+    }
+
+    pub fn managed_restart(&self) -> bool {
+        self.managed_restart && !self.native_restart && self.restart_armed()
+    }
+
+    pub fn restart_mode(&self) -> Option<RestartMode> {
+        if self.native_restart() {
+            Some(RestartMode::Native)
+        } else if self.managed_restart() {
+            Some(RestartMode::Managed)
+        } else if self.restart_armed() {
+            Some(RestartMode::Site)
+        } else {
+            None
         }
     }
 

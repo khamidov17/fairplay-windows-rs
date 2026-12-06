@@ -300,11 +300,24 @@ pub(crate) fn prepare(path: &Path) -> Result<PathBuf, StoreError> {
 }
 
 pub(crate) struct FileGate {
-    file: File,
+    _gate: SharedFileGate,
     thread_bound: PhantomData<Rc<()>>,
 }
 
 impl FileGate {
+    pub(crate) fn acquire(path: &Path) -> Result<Self, StoreError> {
+        Ok(Self {
+            _gate: SharedFileGate::acquire(path)?,
+            thread_bound: PhantomData,
+        })
+    }
+}
+
+pub(crate) struct SharedFileGate {
+    file: File,
+}
+
+impl SharedFileGate {
     pub(crate) fn acquire(path: &Path) -> Result<Self, StoreError> {
         let file = OpenOptions::new()
             .read(true)
@@ -332,14 +345,11 @@ impl FileGate {
         {
             return Err(StoreError);
         }
-        Ok(Self {
-            file,
-            thread_bound: PhantomData,
-        })
+        Ok(Self { file })
     }
 }
 
-impl Drop for FileGate {
+impl Drop for SharedFileGate {
     fn drop(&mut self) {
         let mut overlapped = OVERLAPPED::default();
         unsafe {
@@ -461,7 +471,7 @@ mod tests {
         let gate_path = prepare(&path).unwrap();
         let result = std::panic::catch_unwind(|| {
             let gate = FileGate::acquire(&gate_path).unwrap();
-            assert_private_acl(&gate.file);
+            assert_private_acl(&gate._gate.file);
             write(&path, b"fairplay-acl-test|v1", b"test plaintext").unwrap();
             let file = File::open(&path).unwrap();
             assert_private_acl(&file);

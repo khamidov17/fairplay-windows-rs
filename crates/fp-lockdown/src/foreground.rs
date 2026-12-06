@@ -134,6 +134,7 @@ pub struct ForegroundGuard {
     stop: Arc<AtomicBool>,
     wake: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    workers: crate::workers::Workers,
 }
 
 impl ForegroundGuard {
@@ -143,7 +144,13 @@ impl ForegroundGuard {
             stop: Arc::new(AtomicBool::new(false)),
             wake: None,
             thread: None,
+            workers: crate::workers::Workers::default(),
         }
+    }
+
+    pub(crate) fn with_workers(mut self, workers: crate::workers::Workers) -> Self {
+        self.workers = workers;
+        self
     }
 
     pub fn bring_to_front(&self) {
@@ -153,15 +160,19 @@ impl ForegroundGuard {
     }
 
     pub fn start(&mut self) {
-        self.stop_thread();
+        if !self.stop_thread() {
+            return;
+        }
         self.stop.store(false, Ordering::SeqCst);
         let (wake, wait): (Sender<()>, Receiver<()>) = mpsc::channel();
         let core = self.core.clone();
         let stop = self.stop.clone();
         self.wake = Some(wake);
+        let running = self.workers.begin();
         self.thread = thread::Builder::new()
             .name("FairPlay foreground guard".into())
             .spawn(move || {
+                let _running = running;
                 while !stop.load(Ordering::SeqCst) {
                     if wait.recv_timeout(TICK).is_ok() {
                         break;
@@ -174,18 +185,31 @@ impl ForegroundGuard {
             .ok();
     }
 
-    fn stop_thread(&mut self) {
+    fn stop_thread(&mut self) -> bool {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(wake) = self.wake.take() {
             let _ = wake.send(());
         }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(worker) = self.thread.as_ref() {
+            if worker.thread().id() == thread::current().id() {
+                return false;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+            while !worker.is_finished() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
         }
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
+        }
+        true
     }
 
-    pub fn stop(&mut self) {
-        self.stop_thread();
+    pub fn stop(&mut self) -> bool {
+        self.stop_thread()
     }
 }
 
@@ -345,5 +369,23 @@ mod tests {
         }
         guard.stop();
         assert!(!r.reports.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn blocked_foreground_stop_is_bounded_and_retains_completion_fence() {
+        let r = rig();
+        let workers = crate::workers::Workers::default();
+        let mut guard = ForegroundGuard::new(r.core).with_workers(workers.clone());
+        let core = guard.core.clone();
+        let held = core.lock().unwrap();
+        guard.start();
+        thread::sleep(TICK + Duration::from_millis(100));
+        let began = std::time::Instant::now();
+        assert!(!guard.stop());
+        assert!(began.elapsed() < Duration::from_secs(3));
+        assert!(workers.active());
+        drop(held);
+        assert!(guard.stop());
+        assert!(!workers.active());
     }
 }

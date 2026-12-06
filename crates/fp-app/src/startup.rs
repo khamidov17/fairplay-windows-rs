@@ -44,6 +44,10 @@ pub(crate) struct StartupState {
     first_view_ready: Option<Duration>,
     view_failed: bool,
     confirmed: bool,
+    recovery_complete: bool,
+    pending_rollback: bool,
+    pending_recovery: bool,
+    start_page_ready: bool,
     staged: Option<String>,
     checking: bool,
     asked: bool,
@@ -58,6 +62,10 @@ impl StartupState {
             first_view_ready: None,
             view_failed: false,
             confirmed: false,
+            recovery_complete: false,
+            pending_rollback: false,
+            pending_recovery: false,
+            start_page_ready: false,
             staged: None,
             checking: false,
             asked: false,
@@ -120,17 +128,12 @@ impl App {
                     self.startup.first_start_ok = failures.is_empty();
                     self.startup.first_start = Some(version);
                 }
-                StartupAction::RollbackNow => match update.begin_rollback() {
-                    Ok(()) => {
-                        self.log(
-                            "update",
-                            "the new version did not confirm itself: rolling back",
-                        );
-                        self.quit(0);
-                        return;
-                    }
-                    Err(error) => self.log("update", format!("rollback could not start: {error}")),
-                },
+                StartupAction::RollbackNow => {
+                    self.startup.pending_rollback = true;
+                }
+                StartupAction::RecoveryRequired => {
+                    self.startup.pending_recovery = true;
+                }
                 StartupAction::UpdaterBusy => {
                     self.notice("FairPlay is being updated. Please wait a moment.", false);
                     self.after(UPDATER_BUSY_RETRY, |app| app.startup_update_gate());
@@ -142,6 +145,9 @@ impl App {
     }
 
     fn startup_continue(&mut self) {
+        if self.startup.recovery_complete {
+            return;
+        }
         let report = self.p.lock.recover_on_start();
         if report.restored_something {
             self.handle(Event::GuardEvent {
@@ -153,26 +159,127 @@ impl App {
                 },
             });
         }
-        let mut resumed = self.oj_resume_saved_lock();
-        if !resumed {
-            resumed = self.server_resume_marker();
+        if !report.clean {
+            self.notice(
+                "FairPlay is still restoring this PC's settings. Please wait before starting another exam.",
+                true,
+            );
+            self.after(UPDATER_BUSY_RETRY, |app| app.startup_continue());
+            return;
         }
+        self.startup.recovery_complete = true;
+        let resumed = self.oj_resume_saved_lock();
+        self.server_resume_marker();
         self.connect_replay_pending();
         self.generic_recover();
         self.site_recover();
-        if !resumed {
-            self.site_show_start(None);
+        if self.startup_update_pending() {
+            self.startup_update_when_safe();
+        } else {
+            if !resumed {
+                self.site_show_start(None);
+            }
+            self.schedule_update_check(true);
         }
-        self.schedule_update_check(true);
+    }
+
+    pub(crate) fn startup_start_page_shown(&mut self) {
+        if self.startup.start_page_ready
+            && self.startup.recovery_complete
+            && !self.startup_update_pending()
+            && self.startup.first_view_ready.is_none()
+        {
+            self.startup.first_view_ready = Some(self.now());
+        }
+    }
+
+    fn startup_update_pending(&self) -> bool {
+        self.startup.pending_rollback || self.startup.pending_recovery
+    }
+
+    fn startup_update_when_safe(&mut self) {
+        if !self.startup_update_pending() || !self.startup.recovery_complete {
+            return;
+        }
+        let native = self
+            .p
+            .stores
+            .native_lock()
+            .ok()
+            .and_then(|mut store| store.load().ok());
+        if native.as_ref().is_some_and(Option::is_some) && !self.oj_active() && !self.lock_held() {
+            self.oj_resume_saved_lock();
+            self.server_resume_marker();
+        }
+        if self.update_context().may_install().is_err()
+            || self.p.lock.status().restore_pending
+            || self.srv.marker_recovery_pending
+            || !matches!(native, Some(None))
+        {
+            self.after(UPDATER_BUSY_RETRY, |app| app.startup_update_when_safe());
+            return;
+        }
+        let Some(update) = self.p.update.clone() else {
+            return;
+        };
+        let recovery = self.startup.pending_recovery;
+        let result = if recovery {
+            update.begin_recovery()
+        } else {
+            update.begin_rollback()
+        };
+        match result {
+            Ok(()) => {
+                self.log(
+                    "update",
+                    if recovery {
+                        "recovering the interrupted update"
+                    } else {
+                        "the new version did not confirm itself: rolling back"
+                    },
+                );
+                self.quit(0);
+            }
+            Err(error) => {
+                self.log(
+                    "update",
+                    format!("startup update recovery could not start: {error}"),
+                );
+                self.notice("FairPlay could not restore the previous version yet. Please wait while it retries.", true);
+                self.after(UPDATER_BUSY_RETRY, |app| app.startup_update_when_safe());
+            }
+        }
     }
 
     /// Fed every event first (health of the first screen, stop of a download when an exam starts).
     pub(crate) fn startup_observe(&mut self, event: &Event) {
         match event {
-            Event::ViewReady { .. } if self.startup.first_view_ready.is_none() => {
+            Event::StartPageReady => {
+                self.startup.start_page_ready = true;
+                if self.startup.recovery_complete
+                    && self.startup.first_view_ready.is_none()
+                    && !self.oj_active()
+                {
+                    self.startup.first_view_ready = Some(self.now());
+                }
+            }
+            Event::NavigationCompleted {
+                view,
+                ok: true,
+                url,
+                ..
+            } if self.startup.first_view_ready.is_none()
+                && self.startup.recovery_complete
+                && url::Url::parse(url)
+                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+                && self.views.get(view).is_some_and(|info| info.ready) =>
+            {
                 self.startup.first_view_ready = Some(self.now());
             }
-            Event::ViewFailed { .. } => self.startup.view_failed = true,
+            Event::ViewFailed { .. } | Event::ProcessFailed { .. } => {
+                self.startup.view_failed = true;
+            }
+            Event::NavigationCompleted { ok: false, .. } => self.startup.view_failed = true,
             Event::Tick => {
                 self.confirm_first_start();
                 if self.startup.checking && !self.update_context().may_check() {
@@ -190,7 +297,9 @@ impl App {
         ) else {
             return;
         };
-        if self.startup.confirmed
+        if self.startup_update_pending()
+            || self.startup.confirmed
+            || !self.startup.recovery_complete
             || !self.startup.first_start_ok
             || self.startup.view_failed
             || self.now().saturating_sub(ready) < HEALTHY_AFTER
@@ -211,6 +320,17 @@ impl App {
     }
 
     pub(crate) fn update_exam_allowed(&mut self) -> bool {
+        if self.srv.marker_recovery_pending {
+            self.notice("FairPlay is saving the recovery report from the previous exam. Please wait before starting another exam.", true);
+            return false;
+        }
+        if self.startup_update_pending() {
+            self.notice(
+                "FairPlay must finish recovering its update before another exam can start.",
+                true,
+            );
+            return false;
+        }
         let Some(update) = self.p.update.as_ref() else {
             return true;
         };
@@ -242,6 +362,7 @@ impl App {
         UpdateContext {
             installed: true,
             locked: self.lock_held()
+                || self.srv.marker_recovery_pending
                 || self.oj_active()
                 || self.connect_busy()
                 || self.external_active(),
@@ -270,6 +391,9 @@ impl App {
 
     /// The background check. Nothing is asked or downloaded while a lock, an exam or a device preview runs.
     pub(crate) fn update_check(&mut self) {
+        if self.startup_update_pending() {
+            return;
+        }
         let Some(update) = self.p.update.clone() else {
             return;
         };
@@ -334,6 +458,9 @@ impl App {
     /// Apply the staged build, or look for one first (the page's `install_update`). Refused while any lock,
     /// bound exam or device preview exists, and checked again right before the helper starts.
     pub(crate) fn update_install_now(&mut self) {
+        if self.startup_update_pending() {
+            return;
+        }
         let Some(update) = self.p.update.clone() else {
             return;
         };

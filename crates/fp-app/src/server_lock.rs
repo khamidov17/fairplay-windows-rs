@@ -10,10 +10,10 @@ use fp_core::http::ApiResponse;
 use fp_core::managed_session::{HandInResult, ReleaseReason, RequestId};
 use fp_lockdown::lockdown::LockOptions;
 use fp_session::bridge::{self, types};
-use fp_session::prelock::{self, Leftover};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use url::Url;
 
@@ -35,6 +35,8 @@ struct Marker {
     session: String,
     owner_pid: u32,
     owner_start_ticks: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lock_generation: Option<u64>,
 }
 
 fn lock_reason(reason: ReleaseReason) -> &'static str {
@@ -106,7 +108,15 @@ impl App {
         }
         self.srv.retry_next = None;
         self.release_lock("pre-exam lock left by the student");
-        if self.p.lock.is_locked() {
+        if self.lock_held() {
+            if !self.p.lock.is_locked() {
+                let generation = self.lock_generation();
+                self.after(Duration::from_secs(1), move |app| {
+                    if app.lock_generation() == generation {
+                        app.server_pre_unlock();
+                    }
+                });
+            }
             return;
         }
         self.server_clean_unlock("");
@@ -219,6 +229,10 @@ impl App {
         } else if status != "submitted" {
             return;
         }
+        if status == "submitted" && self.external_active() {
+            self.external_status_closed(false);
+            return;
+        }
         self.server_request_unlock(false);
     }
 
@@ -258,7 +272,15 @@ impl App {
             .map(|exam| exam.attempt_id.clone())
             .or_else(|| self.srv.session.binding.locked_attempt().map(str::to_owned));
         self.release_lock(reason);
-        if self.p.lock.is_locked() {
+        if self.lock_held() {
+            if !self.p.lock.is_locked() {
+                let generation = self.lock_generation();
+                self.after(Duration::from_secs(1), move |app| {
+                    if app.lock_generation() == generation {
+                        app.server_unlock_exam(reason, invigilator);
+                    }
+                });
+            }
             return;
         }
         self.srv.retry_next = None;
@@ -283,6 +305,10 @@ impl App {
         self.server_clean_unlock(attempt.as_deref().unwrap_or(""));
         self.server_remove_marker(MARKER);
         self.server_remove_marker(PRE_MARKER);
+        if self.external_active() {
+            self.generic_external_released();
+        }
+        self.canvas_clear(false);
         self.box_close();
         self.server_run(commands);
         if invigilator {
@@ -323,29 +349,44 @@ impl App {
 
     // ---- markers ----
 
-    fn server_marker(&self, with_exam: bool) -> Marker {
+    fn server_marker(&mut self, with_exam: bool) -> Option<Marker> {
+        let Some(owner) = self
+            .p
+            .system
+            .process_identity()
+            .filter(|owner| owner.pid != 0 && owner.creation_ticks > 0)
+        else {
+            self.log(
+                "lock",
+                "the managed marker could not obtain this process identity",
+            );
+            return None;
+        };
         let exam = self.srv.session.binding.current().filter(|_| with_exam);
-        Marker {
+        Some(Marker {
             server_url: self.cfg.server_url().to_string(),
             attempt_id: exam.map(|e| e.attempt_id.clone()).unwrap_or_default(),
             token: exam.map(|e| e.token.clone()).unwrap_or_default(),
             session: exam.map(|e| e.session.clone()).unwrap_or_default(),
-            owner_pid: std::process::id(),
-            owner_start_ticks: 0,
-        }
+            owner_pid: owner.pid,
+            owner_start_ticks: owner.creation_ticks,
+            lock_generation: with_exam.then_some(self.lock_generation()),
+        })
     }
 
     /// `locked.marker`: written while an exam lock is held, also for an offline start (no attempt yet), so
     /// the watchdog guards this run.
     pub(crate) fn server_write_marker(&mut self) {
-        let marker = self.server_marker(true);
-        self.server_store_marker(MARKER, &marker);
+        if let Some(marker) = self.server_marker(true) {
+            self.server_store_marker(MARKER, &marker);
+        }
     }
 
     /// `prelock.marker`: before the pre-exam lock engages. It carries no attempt, token or session.
     pub(crate) fn server_write_pre_marker(&mut self) {
-        let marker = self.server_marker(false);
-        self.server_store_marker(PRE_MARKER, &marker);
+        if let Some(marker) = self.server_marker(false) {
+            self.server_store_marker(PRE_MARKER, &marker);
+        }
     }
 
     fn server_store_marker(&mut self, name: &str, marker: &Marker) {
@@ -388,42 +429,83 @@ impl App {
     /// is never locked again here (the watchdog restored the machine; the student starts again from the
     /// exam page), so this never resumes a lock.
     pub(crate) fn server_resume_marker(&mut self) -> bool {
-        let exam = self.p.state.read(MARKER).ok().flatten();
-        let pre = self.p.state.read(PRE_MARKER).ok().flatten();
-        let leftover = prelock::classify(exam.is_some(), pre.is_some(), false);
-        if leftover == Leftover::None {
+        if let Some(timer) = self.srv.marker_recovery_timer.take() {
+            self.cancel(timer);
+        }
+        let exam = match self.p.state.read(MARKER) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.server_retry_marker_recovery();
+                return false;
+            }
+        };
+        let pre = match self.p.state.read(PRE_MARKER) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.server_retry_marker_recovery();
+                return false;
+            }
+        };
+        if exam.is_none() && pre.is_none() {
+            self.srv.marker_recovery_pending = false;
             return false;
         }
-        if leftover == Leftover::ExamLock
-            && prelock::reports_killed(leftover)
-            && let Some(marker) = exam
-                .as_deref()
-                .and_then(|bytes| serde_json::from_slice::<Marker>(bytes).ok())
-            && !marker.attempt_id.is_empty()
-            && !marker.token.is_empty()
+        if self.lock_held() || self.oj_active() {
+            self.server_retry_marker_recovery();
+            return false;
+        }
+        if let Some(bytes) = exam {
+            let Ok(marker) = serde_json::from_slice::<Marker>(&bytes) else {
+                self.log("lock", "the unreadable managed marker is retained");
+                self.server_retry_marker_recovery();
+                return false;
+            };
+            if !marker.attempt_id.is_empty() || !marker.token.is_empty() {
+                let digest = Sha256::digest(&bytes).into();
+                let event = fp_core::outbox::Event {
+                    attempt_id: marker.attempt_id,
+                    token: marker.token,
+                    session: (!marker.session.is_empty()).then_some(marker.session),
+                    kind: kinds::PREVIOUS_RUN_KILLED.to_owned(),
+                    detail: "FairPlay ended while locked last time".into(),
+                    client_time: iso(self.p.clock.server_ms()),
+                };
+                if !self.server_record_recovered_marker(digest, event) {
+                    self.server_retry_marker_recovery();
+                    return false;
+                }
+            }
+            if self.p.state.read(MARKER).ok().flatten().as_deref() != Some(bytes.as_slice())
+                || self.p.state.remove(MARKER).is_err()
+                || self.p.state.read(MARKER).ok() != Some(None)
+            {
+                self.server_retry_marker_recovery();
+                return false;
+            }
+        }
+        if pre.is_some()
+            && (self.p.state.remove(PRE_MARKER).is_err()
+                || self.p.state.read(PRE_MARKER).ok() != Some(None))
         {
-            let session = (!marker.session.is_empty()).then_some(marker.session);
-            let time = iso(self.p.clock.server_ms());
-            self.server_enqueue(
-                marker.attempt_id,
-                marker.token,
-                session,
-                kinds::PREVIOUS_RUN_KILLED,
-                "FairPlay ended while locked last time",
-                &time,
-            );
+            self.server_retry_marker_recovery();
+            return false;
         }
-        if exam.is_some() {
-            self.server_remove_marker(MARKER);
-        }
-        self.server_remove_marker(PRE_MARKER);
-        if leftover == Leftover::PreLock {
-            self.log(
-                "lock",
-                "the previous run ended in the pre-exam lock: nothing reported",
-            );
-        }
+        self.srv.marker_recovery_pending = false;
         false
+    }
+
+    fn server_retry_marker_recovery(&mut self) {
+        self.srv.marker_recovery_pending = true;
+        if self.srv.marker_recovery_timer.is_some() {
+            return;
+        }
+        let generation = self.lock_generation();
+        self.srv.marker_recovery_timer = Some(self.after(Duration::from_secs(5), move |app| {
+            app.srv.marker_recovery_timer = None;
+            if app.lock_generation() == generation {
+                app.server_resume_marker();
+            }
+        }));
     }
 
     /// The text of a time for the logs (kept here so the clock is read in one place).

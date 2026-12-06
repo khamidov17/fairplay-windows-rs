@@ -36,4 +36,5 @@ pub mod update_feed;
 pub mod uri;
 pub mod vpn;
 pub mod watchdog;
+pub mod watchdog_report;
 pub mod wts_session;

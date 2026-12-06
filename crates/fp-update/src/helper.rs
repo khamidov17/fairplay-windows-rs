@@ -7,7 +7,7 @@
 //! It returns `None` for any other command line (a normal start). The helper runs from `updater\`, a copy of the
 //! app, because `current\` is renamed while it works.
 
-use crate::apply::{Outcome, Services, run_apply, run_rollback};
+use crate::apply::{Outcome, Services, run_apply, run_recovery, run_rollback};
 use crate::error::Result;
 use crate::fsutil::unix_now;
 use crate::paths::Layout;
@@ -16,24 +16,28 @@ use crate::paths::Layout;
 pub enum Mode {
     Apply { wait_pid: u32 },
     Rollback { wait_pid: u32 },
+    Recover { wait_pid: u32 },
 }
 
 pub fn parse(args: &[String]) -> Option<Mode> {
     let mut apply = false;
     let mut rollback = false;
+    let mut recover = false;
     let mut pid = 0u32;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--apply-update" => apply = true,
             "--rollback-update" => rollback = true,
+            "--recover-update" => recover = true,
             "--wait-pid" => pid = iter.next()?.parse().ok()?,
             _ => {}
         }
     }
-    match (apply, rollback) {
-        (true, false) => Some(Mode::Apply { wait_pid: pid }),
-        (false, true) => Some(Mode::Rollback { wait_pid: pid }),
+    match (apply, rollback, recover) {
+        (true, false, false) => Some(Mode::Apply { wait_pid: pid }),
+        (false, true, false) => Some(Mode::Rollback { wait_pid: pid }),
+        (false, false, true) => Some(Mode::Recover { wait_pid: pid }),
         _ => None,
     }
 }
@@ -45,6 +49,7 @@ pub fn run(layout: &Layout, services: &Services<'_>, args: &[String]) -> Option<
     Some(match mode {
         Mode::Apply { wait_pid } => run_apply(layout, services, wait_pid, &now),
         Mode::Rollback { wait_pid } => run_rollback(layout, services, wait_pid, &now),
+        Mode::Recover { wait_pid } => run_recovery(layout, services, wait_pid, &now),
     })
 }
 
@@ -70,6 +75,16 @@ mod tests {
             parse(&a(&["--apply-update"])),
             Some(Mode::Apply { wait_pid: 0 })
         );
+    }
+
+    #[test]
+    fn recovery_is_exclusive_with_other_helper_modes() {
+        assert_eq!(
+            parse(&a(&["--recover-update", "--wait-pid", "42"])),
+            Some(Mode::Recover { wait_pid: 42 })
+        );
+        assert_eq!(parse(&a(&["--recover-update", "--rollback-update"])), None);
+        assert_eq!(parse(&a(&["--recover-update", "--apply-update"])), None);
     }
 
     #[test]

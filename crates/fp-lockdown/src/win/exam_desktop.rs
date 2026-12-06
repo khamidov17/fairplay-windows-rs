@@ -18,15 +18,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, CreateDesktopW, GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenDesktopW,
-    OpenInputDesktop, SwitchDesktop,
+    CloseDesktop, CreateDesktopW, EnumDesktopWindows, GetThreadDesktop, GetUserObjectInformationW,
+    HDESK, OpenDesktopW, OpenInputDesktop, SwitchDesktop,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Threading::{
@@ -35,6 +35,7 @@ use windows_sys::Win32::System::Threading::{
     ResetEvent, STARTUPINFOW, SetEvent, TerminateProcess, WaitForMultipleObjects,
     WaitForSingleObject,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 const GENERIC_ALL: u32 = 0x1000_0000;
 const DESKTOP_READOBJECTS: u32 = 0x0001;
@@ -276,6 +277,13 @@ fn exit_code_of(handle: HANDLE) -> i32 {
 }
 
 fn start_on_desktop(exe_path: &str, args: &[String], desktop: &str) -> Result<StartedProcess, u32> {
+    if !Path::new(exe_path).is_absolute()
+        || exe_path.contains('\0')
+        || args.iter().any(|arg| arg.contains('\0'))
+    {
+        return Err(87);
+    }
+    let application = wide(exe_path);
     let mut command = wide(&logic::build_command_line(exe_path, args));
     let desktop_path = wide(&format!(r"WinSta0\{desktop}"));
     let directory = Path::new(exe_path)
@@ -287,7 +295,7 @@ fn start_on_desktop(exe_path: &str, args: &[String], desktop: &str) -> Result<St
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe {
         CreateProcessW(
-            null(),
+            application.as_ptr(),
             command.as_mut_ptr(),
             null(),
             null(),
@@ -360,13 +368,18 @@ fn filetime_to_unix_ms(ft: &FILETIME) -> u64 {
 }
 
 fn process_start_ms(handle: HANDLE) -> Option<u64> {
+    process_creation_filetime(handle)
+        .map(|ticks| (ticks / 10_000).saturating_sub(11_644_473_600_000))
+}
+
+fn process_creation_filetime(handle: HANDLE) -> Option<u64> {
     let zero = FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
     };
     let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
     let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
-    (ok != 0).then(|| filetime_to_unix_ms(&created))
+    (ok != 0).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
 fn process_ids_named(image_name: &str) -> Vec<u32> {
@@ -397,6 +410,56 @@ fn has_child_mark(pid: u32) -> bool {
     Handle::new(unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) }).is_some()
 }
 
+fn has_exam_window(pid: u32) -> bool {
+    struct Probe {
+        pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn inspect(hwnd: HWND, context: LPARAM) -> i32 {
+        let probe = unsafe { &mut *(context as *mut Probe) };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == probe.pid {
+            probe.found = true;
+        }
+        1
+    }
+    let name = wide(DESKTOP_NAME);
+    let Some(desktop) =
+        Desktop::new(unsafe { OpenDesktopW(name.as_ptr(), 0, 0, DESKTOP_READOBJECTS | 0x0040) })
+    else {
+        return false;
+    };
+    let mut probe = Probe { pid, found: false };
+    (unsafe {
+        EnumDesktopWindows(
+            desktop.0,
+            Some(inspect),
+            (&mut probe as *mut Probe) as LPARAM,
+        )
+    }) != 0
+        && probe.found
+}
+
+fn matches_adopt_identity(config: &HostConfig, pid: u32, handle: HANDLE) -> bool {
+    let Ok(process) = fp_windows::runtime::ProcessWatch::open(pid) else {
+        return false;
+    };
+    if fp_windows::process_effects::verify_current_user_session(&process).is_err() {
+        return false;
+    }
+    let Ok(image) = process.image_path().and_then(std::fs::canonicalize) else {
+        return false;
+    };
+    let Ok(expected) = std::fs::canonicalize(&config.exe_path) else {
+        return false;
+    };
+    image == expected
+        && process_creation_filetime(handle) == Some(process.identity().creation_filetime())
+        && has_exam_window(pid)
+        && process.has_exited().is_ok_and(|exited| !exited)
+}
+
 /// Look for a fresh exam-desktop child (the watchdog's relaunch) for up to ~10 s.
 fn try_adopt(config: &HostConfig, dead_pid: u32) -> Option<StartedProcess> {
     let my_pid = unsafe { GetCurrentProcessId() };
@@ -415,7 +478,9 @@ fn try_adopt(config: &HostConfig, dead_pid: u32) -> Option<StartedProcess> {
                 started_ms: process_start_ms(handle.raw()),
                 has_child_mark: has_child_mark(pid),
             };
-            if logic::is_adoptable(my_pid, dead_pid, candidate, unix_ms_now()) {
+            if logic::is_adoptable(my_pid, dead_pid, candidate, unix_ms_now())
+                && matches_adopt_identity(config, pid, handle.raw())
+            {
                 return Some(StartedProcess { handle, pid });
             }
         }
@@ -433,7 +498,7 @@ fn supervise(config: &HostConfig, mut child: StartedProcess, exam: &Desktop) -> 
         } == WAIT_OBJECT_0;
         let observation = Observation {
             child_exit: exited.then(|| exit_code_of(child.handle.raw())),
-            marker_exists: exited && config.marker.exists(),
+            marker_exists: exited && (config.marker.exists() || locked_event_state() == Some(true)),
             input: if exited {
                 InputDesktop::Secure
             } else {
@@ -650,6 +715,74 @@ pub fn self_test(exe_path: &str, timeout: Duration) -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_arguments_round_trip_through_windows_parser() {
+        let exe = r"C:\App Dir\FairPlay.Shell.exe";
+        let args = [r"C:\trailing dir\", r#"a\"quoted"#, "学生", ""];
+        let command = wide(&logic::build_command_line(exe, &args));
+        let mut count = 0;
+        let parsed = unsafe {
+            windows_sys::Win32::UI::Shell::CommandLineToArgvW(command.as_ptr(), &mut count)
+        };
+        assert!(!parsed.is_null());
+        let actual: Vec<String> = unsafe { std::slice::from_raw_parts(parsed, count as usize) }
+            .iter()
+            .map(|argument| {
+                let mut length = 0;
+                while unsafe { *argument.add(length) } != 0 {
+                    length += 1;
+                }
+                String::from_utf16(unsafe { std::slice::from_raw_parts(*argument, length) })
+                    .unwrap()
+            })
+            .collect();
+        unsafe { windows_sys::Win32::Foundation::LocalFree(parsed.cast()) };
+        assert_eq!(
+            actual,
+            std::iter::once(exe)
+                .chain(args)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn adoption_refuses_same_name_without_matching_path_identity_and_exam_window() {
+        struct Marker;
+        impl LockMarkerProbe for Marker {
+            fn exists(&self) -> bool {
+                true
+            }
+            fn owner_alive(&self) -> bool {
+                true
+            }
+        }
+        let pid = unsafe { GetCurrentProcessId() };
+        let handle = Handle::new(unsafe {
+            OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        })
+        .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut config = HostConfig {
+            exe_path: exe.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            adopt_image_name: exe.file_name().unwrap().to_string_lossy().into_owned(),
+            marker: Arc::new(Marker),
+            log: Arc::new(|_| {}),
+        };
+        if !is_current_process_on_exam_desktop() {
+            assert!(!matches_adopt_identity(&config, pid, handle.raw()));
+        }
+        config.exe_path = exe
+            .parent()
+            .unwrap()
+            .join("unrelated.exe")
+            .to_string_lossy()
+            .into_owned();
+        assert!(!matches_adopt_identity(&config, pid, handle.raw()));
+        assert!(!matches_adopt_identity(&config, pid, null_mut()));
+    }
 
     #[test]
     fn current_thread_is_not_on_the_exam_desktop() {

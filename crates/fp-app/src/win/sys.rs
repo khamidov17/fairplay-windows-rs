@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
@@ -12,38 +12,6 @@ use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-    WM_CLOSE,
-};
-
-struct Close {
-    pid: u32,
-    posted: usize,
-}
-
-unsafe extern "system" fn close_callback(hwnd: HWND, lparam: LPARAM) -> i32 {
-    // SAFETY: `lparam` is the address of the `Close` on the stack of `post_close`, alive for the whole call.
-    let state = unsafe { &mut *(lparam as *mut Close) };
-    let mut owner = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
-    if owner == state.pid
-        && unsafe { IsWindowVisible(hwnd) } != 0
-        && unsafe { GetWindow(hwnd, GW_OWNER) }.is_null()
-        && unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0
-    {
-        state.posted += 1;
-    }
-    1
-}
-
-/// `WM_CLOSE` to every visible unowned top-level window of `pid` on this desktop. Returns how many accepted it.
-pub fn post_close(pid: u32) -> usize {
-    let mut state = Close { pid, posted: 0 };
-    unsafe { EnumWindows(Some(close_callback), &mut state as *mut Close as LPARAM) };
-    state.posted
-}
-
 pub enum Terminated {
     Gone,
     Refused,
