@@ -24,34 +24,12 @@ use fp_core::process_consent::{AppAction, ProcessId, ProcessMove};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// A politely asked app that is still alive after this long is force-closed (DKU only).
-pub const POLITE_CLOSE_GRACE_MS: u64 = 3_000;
-/// An app asked to close less than this long ago shows no blocking screen yet.
-pub const OVERLAY_GRACE_MS: u64 = 2_000;
-/// The grace belongs to the app, not to one pid: an app that relaunches itself must not start a
-/// new grace every time. Kept for this long after the last sighting.
-pub const RELAUNCH_WINDOW_MS: u64 = 10_000;
+pub use fp_core::checks::{
+    OVERLAY_GRACE_MS, POLITE_CLOSE_GRACE_MS, RELAUNCH_WINDOW_MS, grace_start, past_overlay_grace,
+};
 /// How soon the guard wants to run again while an app is being closed (an exit must clear the
 /// blocking screen now, not on the next 3 s tick).
 pub const EXIT_POLL_MS: u64 = 250;
-
-/// `grace_start`: a relaunched app continues the grace of the earlier process.
-pub fn grace_start(prior: Option<(u64, u64)>, now_ms: u64) -> u64 {
-    prior
-        .filter(|(first, last)| {
-            first <= last
-                && now_ms
-                    .checked_sub(*last)
-                    .is_some_and(|d| d < RELAUNCH_WINDOW_MS)
-        })
-        .map_or(now_ms, |(first, _)| first)
-}
-
-pub fn past_overlay_grace(first_seen_ms: u64, now_ms: u64) -> bool {
-    now_ms
-        .checked_sub(first_seen_ms)
-        .is_some_and(|elapsed| elapsed >= OVERLAY_GRACE_MS)
-}
 
 /// The result of one sweep.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -2,8 +2,8 @@
 //! `ProcessGuard` window helpers and `ForegroundGuard.ForceForeground`).
 
 use super::screen::{self, hwnd};
-use crate::geometry::PxRect;
 use crate::ports::{DesktopHost, ForegroundInfo, Hwnd, WindowEntry};
+use fp_core::screen::Rect;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -454,15 +454,15 @@ impl DesktopHost for WindowsDesktopHost {
         }
     }
 
-    fn cover_target(&self, window: Hwnd) -> PxRect {
+    fn cover_target(&self, window: Hwnd) -> Rect {
         screen::cover_target(window)
     }
 
-    fn window_rect(&self, window: Hwnd) -> Option<PxRect> {
+    fn window_rect(&self, window: Hwnd) -> Option<Rect> {
         screen::window_rect(window)
     }
 
-    fn place_topmost(&self, window: Hwnd, rect: PxRect) -> bool {
+    fn place_topmost(&self, window: Hwnd, rect: Rect) -> bool {
         if window == 0 || rect.is_empty() {
             return false;
         }
@@ -470,10 +470,10 @@ impl DesktopHost for WindowsDesktopHost {
             SetWindowPos(
                 hwnd(window),
                 HWND_TOPMOST,
-                rect.left,
-                rect.top,
-                rect.width,
-                rect.height,
+                rect.left(),
+                rect.top(),
+                rect.width(),
+                rect.height(),
                 SWP_SHOWWINDOW | SWP_NOACTIVATE,
             ) != 0
         }
@@ -603,7 +603,7 @@ mod tests {
         let host = WindowsDesktopHost::new(false);
         assert!(!host.is_window(0));
         assert!(!host.is_app_window(0));
-        assert!(!host.place_topmost(0, PxRect::new(0, 0, 10, 10)));
+        assert!(!host.place_topmost(0, Rect::new(0, 0, 10, 10).unwrap()));
         assert!(host.follow_current_virtual_desktop(0).is_none());
         host.hide(0);
         host.show(0);

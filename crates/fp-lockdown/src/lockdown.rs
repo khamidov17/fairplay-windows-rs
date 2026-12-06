@@ -11,7 +11,7 @@
 //!    300 ms by the foreground guard.
 //! 5. The shell guard (taskbar, overlays, virtual desktops, foreign windows).
 //! 6. At lock and every 3 s: VM, extra/mirrored displays, remote session, hook health, input
-//!    method, input desktop and blocked processes. The pure decision is [`CheckEngine`].
+//!    method, input desktop and blocked processes. The pure decision is `fp_core::checks::evaluate`.
 //!
 //! Threads: the keyboard pump (20 ms), the clipboard poll (200 ms) and the check loop (3 s, or
 //! sooner when a closing app exits) run only while locked. Every callback the lock calls
@@ -27,6 +27,7 @@ use crate::ports::*;
 use crate::process_guard::ProcessGuard;
 use crate::restore::{RestoreOutcome, Restorer};
 use crate::shell_guard::{ShellGuard, ShellGuardMode, ShellGuardParts};
+use fp_core::checks::{self, CheckFacts};
 use fp_core::input::{AccessibilityTool, Modifiers, Reload};
 use fp_core::input_session::{HookPolicy, KeyboardEvent};
 use std::collections::HashSet;
@@ -121,7 +122,6 @@ pub struct Ports {
     pub rules: Arc<dyn ProcessRules>,
     pub clock: Arc<dyn Clock>,
     pub probe: Arc<dyn SystemProbe>,
-    pub checks: Arc<dyn CheckEngine>,
     pub keyboard: Arc<dyn KeyboardFactory>,
     pub mouse: Arc<dyn MouseFactory>,
     pub clipboard: Arc<dyn ClipboardHost>,
@@ -1079,23 +1079,25 @@ impl Shared {
         self.next_wake_ms
             .store(finding.next_wake_ms.unwrap_or(0), Ordering::SeqCst);
 
+        let ime_detail = ime.unwrap_or_default();
         let facts = CheckFacts {
             vm,
-            vm_detail,
+            vm_detail: &vm_detail,
             display_count: displays.count,
             mirrored: displays.mirrored,
             on_console,
             hook_healthy: hook_ok,
             input_ok,
-            input_detail: ime.unwrap_or_default(),
-            blocked_processes: finding.still_running,
-            pending_processes: finding.pending,
+            input_detail: &ime_detail,
+            blocked_processes: &finding.still_running,
+            pending_processes: &finding.pending,
             input_desktop_ours,
             separate_desktop: self.on_separate_desktop.load(Ordering::SeqCst),
             separate_desktop_required: self.cfg.require_separate_desktop,
             elevated: self.machine_policy.load(Ordering::SeqCst),
         };
-        let outcome = self.ports.checks.evaluate(&facts);
+        let outcome = checks::evaluate(&facts);
+        let blocking_text = outcome.blocking_text();
 
         // Report once per lock (de-duplicated under the lock), plus new synthetic-input events:
         // keyboard and injected-mouse counts folded into one signal. Keys the shell guard sent
@@ -1104,7 +1106,7 @@ impl Shared {
             let mut state = self.state();
             for report in &outcome.reports {
                 if state.reported.insert(report.key.clone()) {
-                    self.event(&report.event_type, &report.detail);
+                    self.event(report.event_type, &report.detail);
                 }
             }
             let mouse = self
@@ -1121,20 +1123,20 @@ impl Shared {
                 );
             }
             state.summary = outcome.summary.clone();
-            state.blocking = outcome.blocking_text.clone();
+            state.blocking = blocking_text.clone();
         }
 
         if !self.locked.load(Ordering::SeqCst) {
             return;
         }
-        match &outcome.blocking_text {
+        match &blocking_text {
             None => self.ports.surface.hide_blocking(),
             // Polite never offers "close these apps" (nothing is ever forced); the blocking
             // screen itself only appears for a real problem the engine reports.
             Some(text) => self
                 .ports
                 .surface
-                .show_blocking(text, outcome.can_close && !self.polite.is_polite()),
+                .show_blocking(text, outcome.can_close() && !self.polite.is_polite()),
         }
     }
 }
@@ -1142,7 +1144,6 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::PxRect;
     use crate::testkit::{
         Events, FakeClipboard, FakeClock, FakeDesktop, FakeProcesses, FakeRules, entry, temp_dir,
     };
@@ -1288,44 +1289,6 @@ mod tests {
         }
     }
 
-    /// A small stand-in for `fp_core::checks::evaluate`.
-    struct Engine;
-    impl CheckEngine for Engine {
-        fn evaluate(&self, f: &CheckFacts) -> CheckOutcome {
-            let mut problems: Vec<String> = Vec::new();
-            let mut reports = Vec::new();
-            if f.vm {
-                problems.push("vm".into());
-                reports.push(CheckReport {
-                    key: "vm".into(),
-                    event_type: "vm_detected".into(),
-                    detail: f.vm_detail.clone(),
-                });
-            }
-            if !f.hook_healthy {
-                problems.push("tap".into());
-            }
-            if !f.blocked_processes.is_empty() {
-                problems.push("proc".into());
-            }
-            CheckOutcome {
-                summary: format!(
-                    "vm={},tap={},proc={},pend={},desk={}",
-                    u8::from(f.vm),
-                    u8::from(f.hook_healthy),
-                    f.blocked_processes.len(),
-                    f.pending_processes.len(),
-                    u8::from(f.input_desktop_ours)
-                ),
-                reports,
-                blocking_text: (!problems.is_empty()).then(|| problems.join(",")),
-                can_close: f.blocked_processes.len()
-                    + problems.iter().filter(|p| *p == "proc").count()
-                    > 0,
-            }
-        }
-    }
-
     struct Capture(Log);
     impl CaptureHost for Capture {
         fn exclude(&self, _: Hwnd) -> bool {
@@ -1463,8 +1426,8 @@ mod tests {
         }));
         let desktop = Arc::new(FakeDesktop::new());
         desktop.with(|s| {
-            s.cover = PxRect::new(0, 0, 1920, 1080);
-            s.own_rect = Some(PxRect::new(0, 0, 1920, 1080));
+            s.cover = crate::testkit::rect(0, 0, 1920, 1080);
+            s.own_rect = Some(crate::testkit::rect(0, 0, 1920, 1080));
             s.taskbars = vec![(500, true)];
         });
         let clock = Arc::new(FakeClock::default());
@@ -1483,7 +1446,6 @@ mod tests {
             rules: Arc::new(FakeRules),
             clock: clock.clone(),
             probe: Arc::new(Probe(facts.clone())),
-            checks: Arc::new(Engine),
             keyboard: Arc::new(KbFactory(kb.clone(), log.clone(), kb_refuse.clone())),
             mouse: Arc::new(MouseF(mouse.clone(), log.clone())),
             clipboard: Arc::new(FakeClipboard::new()),

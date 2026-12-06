@@ -1,6 +1,6 @@
 use crate::{
     protected_file::{self, FileGate, wide},
-    runtime::{ApplicationLease, ProcessWatch},
+    runtime::{ApplicationLease, LeaseIdentity, ProcessWatch},
 };
 use fp_core::recovery::{
     self, ApplyReport, Journal, MAX_VALUE_BYTES, Owner, OwnerState, Policy, RecoveryBackend,
@@ -25,21 +25,26 @@ use zeroize::Zeroizing;
 
 const ENTROPY: &[u8] = b"fairplay-policy-recovery|v1";
 
-pub struct WindowsPolicyJournal<'a> {
+pub struct WindowsPolicyJournal {
     path: PathBuf,
     coordination: PathBuf,
-    lease: &'a ApplicationLease,
+    lease: LeaseIdentity,
     #[cfg(test)]
     test_root: Option<String>,
 }
 
-impl<'a> WindowsPolicyJournal<'a> {
+impl WindowsPolicyJournal {
     #[cfg(test)]
     pub(crate) fn set_test_root(&mut self, root: String) {
         self.test_root = Some(root);
     }
 
-    pub fn open(path: PathBuf, lease: &'a ApplicationLease) -> Result<Self, RecoveryError> {
+    pub fn open(path: PathBuf, lease: &ApplicationLease) -> Result<Self, RecoveryError> {
+        Self::open_with_identity(path, lease.identity())
+    }
+
+    /// Like [`Self::open`] with the lease identity taken earlier (it may come from another thread).
+    pub fn open_with_identity(path: PathBuf, lease: LeaseIdentity) -> Result<Self, RecoveryError> {
         let coordination =
             protected_file::prepare(&path).map_err(|_| RecoveryError::Unavailable)?;
         Ok(Self {
@@ -51,7 +56,7 @@ impl<'a> WindowsPolicyJournal<'a> {
         })
     }
 
-    fn transaction(&self) -> Result<Transaction<'_, 'a>, RecoveryError> {
+    fn transaction(&self) -> Result<Transaction<'_>, RecoveryError> {
         let gate = FileGate::acquire(&self.coordination).map_err(|_| RecoveryError::Unavailable)?;
         Ok(Transaction {
             store: self,
@@ -98,12 +103,12 @@ impl<'a> WindowsPolicyJournal<'a> {
     }
 }
 
-struct Transaction<'a, 'lease> {
-    store: &'a WindowsPolicyJournal<'lease>,
+struct Transaction<'a> {
+    store: &'a WindowsPolicyJournal,
     _gate: FileGate,
 }
 
-impl RecoveryBackend for Transaction<'_, '_> {
+impl RecoveryBackend for Transaction<'_> {
     fn load(&mut self) -> Result<Option<Journal>, RecoveryError> {
         protected_file::read(&self.store.path, ENTROPY)
             .map_err(|_| RecoveryError::Unavailable)?
@@ -287,7 +292,7 @@ mod tests {
                 registry: format!("Software\\FairPlayRustTests\\Recovery\\{id}"),
             }
         }
-        fn store<'a>(&self, lease: &'a ApplicationLease) -> WindowsPolicyJournal<'a> {
+        fn store(&self, lease: &ApplicationLease) -> WindowsPolicyJournal {
             let mut store =
                 WindowsPolicyJournal::open(self.directory.join("journal.dat"), lease).unwrap();
             store.test_root = Some(self.registry.clone());

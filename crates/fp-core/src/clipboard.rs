@@ -152,15 +152,31 @@ pub enum PollResult {
     Failed { report: bool },
 }
 
+/// What the wipe guard needs from a clipboard: the change counter and an atomic wipe. Every
+/// [`ClipboardStore`] is one; a guard thread that has no owner window can implement just this.
+pub trait ClipboardWiper {
+    fn current_sequence(&mut self) -> Result<u32, ClipboardError>;
+    fn wipe_and_sequence(&mut self) -> Result<u32, ClipboardError>;
+}
+
+impl<T: ClipboardStore> ClipboardWiper for T {
+    fn current_sequence(&mut self) -> Result<u32, ClipboardError> {
+        self.sequence()
+    }
+    fn wipe_and_sequence(&mut self) -> Result<u32, ClipboardError> {
+        self.clear_and_sequence()
+    }
+}
+
 #[derive(Default)]
 pub struct ClipboardGuard {
     sequence: Option<u32>,
-    last_report_ms: u64,
+    last_report_ms: Option<u64>,
 }
 
 impl ClipboardGuard {
-    pub fn clear_now(&mut self, store: &mut impl ClipboardStore, now_ms: u64) -> PollResult {
-        if let Ok(sequence) = store.clear_and_sequence() {
+    pub fn clear_now(&mut self, store: &mut impl ClipboardWiper, now_ms: u64) -> PollResult {
+        if let Ok(sequence) = store.wipe_and_sequence() {
             self.sequence = Some(sequence);
             return PollResult::Cleared;
         }
@@ -169,11 +185,11 @@ impl ClipboardGuard {
 
     pub fn poll(
         &mut self,
-        store: &mut impl ClipboardStore,
+        store: &mut impl ClipboardWiper,
         allow_copy_paste: bool,
         now_ms: u64,
     ) -> PollResult {
-        let Ok(sequence) = store.sequence() else {
+        let Ok(sequence) = store.current_sequence() else {
             return self.failed(now_ms);
         };
         if self.sequence == Some(sequence) {
@@ -188,11 +204,13 @@ impl ClipboardGuard {
 
     fn failed(&mut self, now_ms: u64) -> PollResult {
         self.sequence = None;
-        let report = now_ms
-            .checked_sub(self.last_report_ms)
-            .is_some_and(|elapsed| elapsed >= FAILURE_REPORT_MS);
+        let report = self.last_report_ms.is_none_or(|last| {
+            now_ms
+                .checked_sub(last)
+                .is_some_and(|elapsed| elapsed >= FAILURE_REPORT_MS)
+        });
         if report {
-            self.last_report_ms = now_ms;
+            self.last_report_ms = Some(now_ms);
         }
         PollResult::Failed { report }
     }

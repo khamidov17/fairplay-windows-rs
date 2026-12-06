@@ -31,8 +31,26 @@ impl WindowsClipboard {
         })
     }
 
+    /// The clipboard with no owner window (`OpenClipboard(NULL)`), as the exam lock's guard
+    /// thread uses it: it has no window of its own. Clearing it makes the clipboard ownerless,
+    /// exactly like the C# `ClipboardGuard.Empty`. Create it on the thread that uses it.
+    pub fn unowned() -> Self {
+        Self {
+            owner: null_mut(),
+            thread_bound: PhantomData,
+        }
+    }
+
+    fn check_owner(&self) -> Result<(), ClipboardError> {
+        if self.owner.is_null() {
+            Ok(())
+        } else {
+            valid_owner(self.owner)
+        }
+    }
+
     fn open(&self) -> Result<OpenedClipboard, ClipboardError> {
-        valid_owner(self.owner)?;
+        self.check_owner()?;
         for attempt in 0..5 {
             if unsafe { OpenClipboard(self.owner) } != 0 {
                 return Ok(OpenedClipboard(true));
@@ -308,7 +326,7 @@ impl ClipboardStore for WindowsClipboard {
     }
 
     fn sequence(&mut self) -> Result<u32, ClipboardError> {
-        valid_owner(self.owner)?;
+        self.check_owner()?;
         let value = unsafe { GetClipboardSequenceNumber() };
         if value == 0 {
             self.open()?.close()?;

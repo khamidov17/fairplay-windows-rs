@@ -226,3 +226,66 @@ pub fn covers_with(window: Rect, target: Rect, tolerance: u32, gap_tolerance: u3
 pub fn fills(client: Rect, view: Rect) -> bool {
     !client.is_empty() && !view.is_empty() && gaps(view, client).into_iter().all(|gap| gap <= 1)
 }
+
+/// Maximum length of one log line (C# `EventLog.MaxLine`).
+pub const MAX_LOG_LINE: usize = 400;
+
+/// One line, at most [`MAX_LOG_LINE`] characters (C# `EventLog.Clean`). The key fields go first in
+/// every message: only the tail is ever cut.
+pub fn clean_log_line(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    if flat.chars().count() > MAX_LOG_LINE {
+        let mut cut: String = flat.chars().take(MAX_LOG_LINE).collect();
+        cut.push('\u{2026}');
+        cut
+    } else {
+        flat
+    }
+}
+
+/// The log line of one placement decision. The key fields come first and every rectangle is
+/// compact, so the line stays well under [`MAX_LOG_LINE`] characters.
+#[allow(clippy::too_many_arguments)]
+pub fn placement_line(
+    why: &str,
+    covers: bool,
+    target: Rect,
+    before: Rect,
+    final_rect: Rect,
+    virtual_screen: Rect,
+    monitor: Option<Rect>,
+    work: Option<Rect>,
+    dpi: u32,
+    awareness: i32,
+    extra: Option<&str>,
+) -> String {
+    let short = |r: Option<Rect>| r.map_or_else(|| "?".to_owned(), Rect::short);
+    let mut line = format!(
+        "placement covers={} why={} target={} final={} before={} virtual={} monitor={} work={} dpi={} scale={} awareness={}",
+        if covers { "True" } else { "False" },
+        why,
+        target.short(),
+        final_rect.short(),
+        before.short(),
+        virtual_screen.short(),
+        short(monitor),
+        short(work),
+        dpi,
+        format_scale(scale(dpi)),
+        awareness
+    );
+    if let Some(extra) = extra {
+        line.push(' ');
+        line.push_str(extra);
+    }
+    line
+}
+
+/// C# `{scale:0.##}`.
+pub fn format_scale(value: f64) -> String {
+    let text = format!("{:.2}", (value * 100.0).round() / 100.0);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}

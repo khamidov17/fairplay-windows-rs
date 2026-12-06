@@ -306,7 +306,40 @@ impl ApplicationLease {
     pub fn directory(&self) -> &Path {
         &self.directory
     }
+
+    /// The plain-data identity of this lease. It carries no file gate, so it can be cloned and
+    /// handed to any thread (the lease itself must stay on the thread that acquired it).
+    pub fn identity(&self) -> LeaseIdentity {
+        LeaseIdentity {
+            owner: self.owner.identity(),
+            directory: self.directory.clone(),
+        }
+    }
 }
+
+/// Who owns the application directory: the owning process identity and the canonical directory.
+/// Taken from a held [`ApplicationLease`], so holding one proves the lease was acquired by this
+/// process; it grants no exclusion by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseIdentity {
+    owner: ProcessIdentity,
+    directory: PathBuf,
+}
+
+impl LeaseIdentity {
+    pub fn owner(&self) -> ProcessIdentity {
+        self.owner
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+}
+
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<LeaseIdentity>();
+};
 
 #[cfg(test)]
 mod tests {

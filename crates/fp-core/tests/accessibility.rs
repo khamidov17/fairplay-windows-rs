@@ -259,3 +259,20 @@ fn initial_read_failure_and_final_tombstone_failure_do_not_erase_recovery() {
     assert!(store.record.is_none());
     assert_eq!(backend.sets, before);
 }
+
+#[test]
+fn csharp_journal_is_read_as_the_original_hotkey_bits_and_anything_else_is_refused() {
+    assert_eq!(
+        legacy_hotkeys(br#"{"Sticky":5,"Filter":2,"Toggle":4}"#),
+        Some([true, false, true])
+    );
+    for bad in [
+        &b"{ nope"[..],
+        br#"{"Sticky":1}"#,
+        br#"{"Sticky":-1,"Filter":0,"Toggle":0}"#,
+        br#"null"#,
+        &[b' '; 5000][..],
+    ] {
+        assert_eq!(legacy_hotkeys(bad), None);
+    }
+}

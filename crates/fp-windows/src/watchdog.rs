@@ -202,7 +202,7 @@ impl ParentMonitor {
 fn recover_all(
     owner: Owner,
     directory: &Path,
-    configure: impl FnOnce(&mut WindowsPolicyJournal<'_>),
+    configure: impl FnOnce(&mut WindowsPolicyJournal),
     accessibility: impl FnOnce(&ApplicationLease) -> Result<(), RecoveryError>,
 ) -> Result<RestoreReport, RecoveryError> {
     let lease = ApplicationLease::acquire(directory).map_err(|_| RecoveryError::Unavailable)?;
@@ -222,7 +222,7 @@ fn recover_all(
 fn recover(
     owner: Owner,
     directory: &Path,
-    configure: impl FnOnce(&mut WindowsPolicyJournal<'_>),
+    configure: impl FnOnce(&mut WindowsPolicyJournal),
 ) -> Result<RestoreReport, RecoveryError> {
     recover_all(owner, directory, configure, |_| Ok(()))
 }

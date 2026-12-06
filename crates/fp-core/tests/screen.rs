@@ -151,3 +151,61 @@ fn overflow_and_nonfinite_input_cannot_wrap_into_false_coverage() {
     assert!(bounding_box(&vec![Rect::default(); 1025]).is_err());
     assert_eq!(r(-1, 2, 3, 4).short(), "-1,2 3x4");
 }
+
+#[test]
+fn cover_tolerances_hold_on_a_negative_origin_with_mixed_sizes() {
+    let vs = r(-1920, 0, 4800, 1800);
+    let main = r(0, 0, 2880, 1800);
+    let ok = |w: Rect| covers(w, vs);
+    assert!(covers_with(vs, vs, 0, 1));
+    assert!(!covers(main, vs));
+    assert!(ok(r(-1920, 0, 4799, 1800)));
+    assert!(!ok(r(-1920, 0, 4798, 1800)));
+    assert!(ok(r(-1920, 0, 4800, 1799)));
+    assert!(!ok(r(-1920, 0, 4800, 1798)));
+    assert!(ok(r(-1919, 0, 4799, 1800)));
+    assert!(!ok(r(-1918, 0, 4798, 1800)));
+    assert!(ok(r(-1920, 1, 4800, 1799)));
+    assert!(!ok(r(-1920, 2, 4800, 1798)));
+    assert!(ok(r(-1919, 1, 4798, 1798)));
+    assert!(!ok(r(-1918, 2, 4796, 1796)));
+    assert!(ok(r(-1921, -1, 4802, 1802)));
+    assert!(!ok(r(-1923, 0, 4803, 1800)));
+    assert!(!covers(r(0, 0, 2880, 1752), main));
+    assert!(!covers(Rect::default(), vs) && !covers(vs, Rect::default()));
+    assert_eq!(gaps(r(-1918, 5, 4790, 1790), vs), [2, 5, 8, 5]);
+    assert_eq!(gaps(r(-1930, -2, 4900, 1900), vs), [0, 0, 0, 0]);
+}
+
+#[test]
+fn placement_line_keeps_key_fields_first_and_log_lines_are_cut_at_the_tail() {
+    let huge = r(-12345, -12345, 123456, 123456);
+    let line = placement_line(
+        "preview start, after layout",
+        false,
+        huge,
+        huge,
+        huge,
+        huge,
+        Some(huge),
+        Some(huge),
+        192,
+        2,
+        Some("content(px)=123456x123456 min=900x600"),
+    );
+    assert!(line.chars().count() < MAX_LOG_LINE);
+    let cut = clean_log_line(&format!("{line}{}", "x".repeat(500)));
+    assert!(cut.starts_with(
+        "placement covers=False why=preview start, after layout target=-12345,-12345 123456x123456 final="
+    ));
+    assert!(cut.contains(" dpi=192 ") && cut.contains("awareness=2"));
+    assert!(line.contains("scale=2 "));
+    assert!(!clean_log_line("a\r\nb").contains('\n'));
+    assert_eq!(
+        clean_log_line(&"y".repeat(900)).chars().count(),
+        MAX_LOG_LINE + 1
+    );
+    assert_eq!(format_scale(1.25), "1.25");
+    assert_eq!(format_scale(1.5), "1.5");
+    assert_eq!(format_scale(1.0), "1");
+}

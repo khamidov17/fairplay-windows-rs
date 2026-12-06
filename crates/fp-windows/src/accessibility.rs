@@ -1,26 +1,83 @@
 use crate::protected_file::{self, FileGate};
-use crate::runtime::{ApplicationLease, ProcessWatch};
+use crate::runtime::{ApplicationLease, LeaseIdentity, ProcessWatch};
 use fp_core::accessibility::{self, Binding, Error, Feature, Hotkeys, Snapshot, Store};
 use std::path::PathBuf;
 use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
 
 const ENTROPY: &[u8] = b"fairplay-accessibility-hotkeys|v1";
 
-pub struct WindowsAccessibility<'a> {
+/// The C# app's journal file (`AccessibilityKeys`): plain JSON `{"Sticky":n,"Filter":n,"Toggle":n}`.
+pub const LEGACY_JOURNAL: &str = "accessibility-keys.json";
+
+/// The hotkey journal of one application directory. It owns no thread-bound state (every call
+/// takes its own short-lived file gate), so it can be used from any thread.
+pub struct WindowsAccessibility {
     path: PathBuf,
     gate: PathBuf,
-    lease: &'a ApplicationLease,
+    legacy: PathBuf,
+    lease: LeaseIdentity,
 }
 
-impl<'a> WindowsAccessibility<'a> {
-    pub fn open(folder: PathBuf, lease: &'a ApplicationLease) -> Result<Self, Error> {
+impl WindowsAccessibility {
+    pub fn open(folder: PathBuf, lease: &ApplicationLease) -> Result<Self, Error> {
+        Self::open_with_identity(folder, lease.identity())
+    }
+
+    /// Like [`Self::open`] with the lease identity taken earlier (it may come from another thread).
+    pub fn open_with_identity(folder: PathBuf, lease: LeaseIdentity) -> Result<Self, Error> {
         let folder = std::fs::canonicalize(folder).map_err(|_| Error::Unavailable)?;
         if folder != lease.directory() {
             return Err(Error::Conflict);
         }
         let path = folder.join("accessibility-state");
         let gate = protected_file::prepare(&path).map_err(|_| Error::Unavailable)?;
-        Ok(Self { path, gate, lease })
+        Ok(Self {
+            path,
+            gate,
+            legacy: folder.join(LEGACY_JOURNAL),
+            lease,
+        })
+    }
+
+    /// Put back the hotkeys of a journal that an EARLIER run of this application left. Holding
+    /// the application lease proves that run is gone, so its binding is honoured as it is. Does
+    /// nothing when there is no journal.
+    pub fn recover_stale(&self) -> Result<(), Error> {
+        self.recover_stale_with(&mut NativeHotkeys)
+    }
+
+    /// Restore a journal of the C# app (`accessibility-keys.json`), then delete it. Only the
+    /// hotkey bit is put back, exactly as the C# `AccessibilityKeys.Restore` does. A file that
+    /// cannot be read as that journal is deleted. `Ok(true)` when a journal was found.
+    pub fn restore_legacy(&self) -> Result<bool, Error> {
+        self.restore_legacy_with(&mut NativeHotkeys)
+    }
+
+    fn recover_stale_with(&self, backend: &mut impl Hotkeys) -> Result<(), Error> {
+        let _gate = FileGate::acquire(&self.gate).map_err(|_| Error::Unavailable)?;
+        let Some(record) = Journal(&self.path).load()? else {
+            return Ok(());
+        };
+        accessibility::restore(&mut Journal(&self.path), backend, record.binding())
+    }
+
+    fn restore_legacy_with(&self, backend: &mut impl Hotkeys) -> Result<bool, Error> {
+        let bytes = match std::fs::read(&self.legacy) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(Error::Unavailable),
+        };
+        if let Some(saved) = accessibility::legacy_hotkeys(&bytes) {
+            for feature in Feature::ALL {
+                let original = saved[feature as usize];
+                if backend.set(feature, original).is_err() || backend.read(feature) != Ok(original)
+                {
+                    return Err(Error::Effect);
+                }
+            }
+        }
+        std::fs::remove_file(&self.legacy).map_err(|_| Error::NotDurable)?;
+        Ok(true)
     }
 
     pub fn disable(&self, generation: u64) -> Result<(), Error> {
@@ -323,6 +380,46 @@ mod tests {
         assert_eq!(store.disable_with(1, &mut backend), Err(Error::Unavailable));
         assert_eq!(backend.sets, sets);
         assert_eq!(std::fs::read(&store.path).unwrap(), b"corrupted-journal");
+    }
+
+    #[test]
+    fn a_stale_journal_of_an_earlier_run_is_restored_with_its_own_binding() {
+        let fixture = Fixture::new();
+        let lease = ApplicationLease::acquire(&fixture.0).unwrap();
+        let store = WindowsAccessibility::open(fixture.0.clone(), &lease).unwrap();
+        let mut backend = fake();
+        assert_eq!(store.recover_stale_with(&mut backend), Ok(()), "no journal");
+        store.disable_with(7, &mut backend).unwrap();
+        assert_eq!(backend.values, [false; 3]);
+        // the next lock uses another generation: the strict path refuses, the stale one restores
+        assert_eq!(store.restore_with(8, &mut backend), Err(Error::Conflict));
+        store.recover_stale_with(&mut backend).unwrap();
+        assert_eq!(backend.values, [true, false, true]);
+        assert!(store.pending().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_csharp_journal_restores_only_the_hotkey_bits_and_is_deleted() {
+        let fixture = Fixture::new();
+        let lease = ApplicationLease::acquire(&fixture.0).unwrap();
+        let store = WindowsAccessibility::open(fixture.0.clone(), &lease).unwrap();
+        let mut backend = fake();
+        assert_eq!(store.restore_legacy_with(&mut backend), Ok(false));
+        std::fs::write(&store.legacy, br#"{"Sticky":5,"Filter":0,"Toggle":4}"#).unwrap();
+        assert_eq!(store.restore_legacy_with(&mut backend), Ok(true));
+        assert_eq!(backend.values, [true, false, true]);
+        assert!(!store.legacy.exists());
+        // a file that is not that journal is dropped without touching the settings
+        std::fs::write(&store.legacy, b"{ nope").unwrap();
+        let sets = backend.sets;
+        assert_eq!(store.restore_legacy_with(&mut backend), Ok(true));
+        assert_eq!(backend.sets, sets);
+        assert!(!store.legacy.exists());
+        // a refused setting keeps the file for the next try
+        std::fs::write(&store.legacy, br#"{"Sticky":4,"Filter":4,"Toggle":4}"#).unwrap();
+        backend.fail = Some(Feature::Toggle);
+        assert_eq!(store.restore_legacy_with(&mut backend), Err(Error::Effect));
+        assert!(store.legacy.exists());
     }
 
     #[test]

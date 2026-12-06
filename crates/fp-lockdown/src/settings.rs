@@ -13,112 +13,84 @@
 use crate::events::LogSink;
 use crate::machine_policy::MachinePolicy;
 use crate::ports::SystemSettings;
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use fp_core::accessibility::Error;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `SKF_/FKF_/TKF_HOTKEYACTIVE`.
-pub const HOTKEY_ACTIVE: u32 = 0x0000_0004;
-pub const FILE_NAME: &str = "accessibility-keys.json";
-
-/// The flag words of the three features (`dwFlags` of STICKYKEYS / FILTERKEYS / TOGGLEKEYS).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HotkeyFlags {
-    #[serde(rename = "Sticky")]
-    pub sticky: u32,
-    #[serde(rename = "Filter")]
-    pub filter: u32,
-    #[serde(rename = "Toggle")]
-    pub toggle: u32,
+/// The journaled hotkey state of one application directory. The decisions (what is the true
+/// original, what is restored, owner binding, per-feature progress) are
+/// `fp_core::accessibility`; the real one is `fp_windows::accessibility::WindowsAccessibility`.
+pub trait HotkeyJournal: Send + Sync {
+    /// Journal the original state, then clear the three hotkeys.
+    fn disable(&self, generation: u64) -> Result<(), Error>;
+    /// Put back the hotkeys of a journal left by an earlier run. The application lease is held,
+    /// so that run is gone.
+    fn recover_stale(&self) -> Result<(), Error>;
+    /// Restore and delete a journal of the C# app (`accessibility-keys.json`).
+    fn restore_legacy(&self) -> Result<bool, Error>;
+    /// A journal is still on disk (or unreadable).
+    fn has_pending(&self) -> bool;
 }
 
-impl HotkeyFlags {
-    /// The same flags with the hotkey bit cleared.
-    pub fn without_hotkeys(self) -> Self {
-        Self {
-            sticky: self.sticky & !HOTKEY_ACTIVE,
-            filter: self.filter & !HOTKEY_ACTIVE,
-            toggle: self.toggle & !HOTKEY_ACTIVE,
-        }
-    }
-
-    /// Put the saved hotkey bits back on top of the current flags: only the hotkey bit is
-    /// restored; anything the user changed meanwhile is left alone.
-    pub fn with_hotkeys_from(self, saved: Self) -> Self {
-        let merge = |now: u32, was: u32| (now & !HOTKEY_ACTIVE) | (was & HOTKEY_ACTIVE);
-        Self {
-            sticky: merge(self.sticky, saved.sticky),
-            filter: merge(self.filter, saved.filter),
-            toggle: merge(self.toggle, saved.toggle),
-        }
-    }
-}
-
-/// `SystemParametersInfo` for the three features.
-pub trait HotkeyBackend: Send + Sync {
-    fn get(&self) -> Option<HotkeyFlags>;
-    /// Set all three (session only). False if Windows refused any of them.
-    fn set(&self, flags: HotkeyFlags) -> bool;
-}
-
+/// Turns off the Sticky Keys / Filter Keys / Toggle Keys hotkeys while locked and puts them back.
 pub struct AccessibilityKeys {
-    dir: PathBuf,
-    backend: Arc<dyn HotkeyBackend>,
+    journal: Arc<dyn HotkeyJournal>,
+    /// The generation the shell told the watchdog about (shared with the registry policy); the
+    /// journal is bound to it so the watchdog can restore after a crash.
+    generation: Arc<AtomicU64>,
     log: LogSink,
 }
 
 impl AccessibilityKeys {
-    pub fn new(dir: PathBuf, backend: Arc<dyn HotkeyBackend>, log: LogSink) -> Self {
-        Self { dir, backend, log }
-    }
-
-    fn path(&self) -> PathBuf {
-        self.dir.join(FILE_NAME)
-    }
-
-    /// Clear the three hotkeys. Returns false if Windows refused.
-    pub fn disable_hotkeys(&self) -> bool {
-        let Some(current) = self.backend.get() else {
-            return false;
-        };
-        let path = self.path();
-        if !path.exists() {
-            // Keep the TRUE original across re-locks: a journal that exists holds it.
-            let _ = std::fs::create_dir_all(&self.dir);
-            let written =
-                serde_json::to_vec(&current).is_ok_and(|json| std::fs::write(&path, json).is_ok());
-            if !written {
-                // Without a journal the change could not be undone after a crash.
-                return false;
-            }
+    pub fn new(journal: Arc<dyn HotkeyJournal>, generation: Arc<AtomicU64>, log: LogSink) -> Self {
+        Self {
+            journal,
+            generation,
+            log,
         }
-        let ok = self.backend.set(current.without_hotkeys());
+    }
+
+    /// Clear the three hotkeys. Returns false if Windows refused or the journal could not be
+    /// written (without a journal the change could not be undone after a crash).
+    pub fn disable_hotkeys(&self) -> bool {
+        // A C# leftover holds the true original: put it back first so it is what gets journaled.
+        if let Err(error) = self.journal.restore_legacy() {
+            (self.log)("lock", &format!("accessibility legacy journal: {error:?}"));
+        }
+        let generation = self.generation.load(Ordering::SeqCst).max(1);
+        let mut result = self.journal.disable(generation);
+        if result == Err(Error::Conflict) {
+            // A journal of an earlier generation of THIS run (or of a dead run) that could not
+            // be restored then: restore it with its own binding, then lock again.
+            result = self
+                .journal
+                .recover_stale()
+                .and_then(|()| self.journal.disable(generation));
+        }
+        let ok = result.is_ok();
         (self.log)("lock", &format!("accessibility hotkeys disabled ok={ok}"));
         ok
     }
 
-    /// Put the journaled flags back. Safe to call any time, from any process. A journal that
-    /// could not be applied stays for the next attempt; an unreadable one is dropped.
+    /// Put the journaled hotkeys back. Safe to call any time. A journal that could not be
+    /// applied stays for the next attempt.
     pub fn restore(&self) {
-        let path = self.path();
-        let Ok(bytes) = std::fs::read(&path) else {
-            return;
-        };
-        if let Ok(saved) = serde_json::from_slice::<HotkeyFlags>(&bytes) {
-            let Some(current) = self.backend.get() else {
-                return;
-            };
-            if !self.backend.set(current.with_hotkeys_from(saved)) {
-                return;
-            }
+        if let Err(error) = self.journal.restore_legacy() {
+            (self.log)("lock", &format!("accessibility legacy journal: {error:?}"));
         }
-        if std::fs::remove_file(&path).is_ok() {
-            (self.log)("lock", "accessibility hotkeys restored");
+        let had = self.journal.has_pending();
+        match self.journal.recover_stale() {
+            Ok(()) if had => (self.log)("lock", "accessibility hotkeys restored"),
+            Ok(()) => {}
+            Err(error) => (self.log)(
+                "lock",
+                &format!("accessibility hotkeys not restored yet: {error:?}"),
+            ),
         }
     }
 
     pub fn has_leftover(&self) -> bool {
-        self.path().exists()
+        self.journal.has_pending()
     }
 }
 
@@ -149,105 +121,127 @@ impl SystemSettings for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::temp_dir;
+    use fp_core::accessibility::{self, Binding, Feature, Hotkeys, Snapshot, Store};
     use std::sync::Mutex;
 
-    #[derive(Default)]
+    /// The real decision core (`fp_core::accessibility`) over in-memory effects.
     struct Fake {
-        flags: Mutex<Option<HotkeyFlags>>,
+        snapshot: Mutex<Option<Snapshot>>,
+        keys: Mutex<[bool; 3]>,
         refuse_set: Mutex<bool>,
+        legacy: Mutex<Option<[bool; 3]>>,
+        /// The process identity the journal is bound to (pid, creation time).
+        owner: (u32, u64),
     }
-    impl HotkeyBackend for Fake {
-        fn get(&self) -> Option<HotkeyFlags> {
-            *self.flags.lock().unwrap()
+
+    struct Journal<'a>(&'a Fake);
+    struct Keys<'a>(&'a Fake);
+
+    impl Store for Journal<'_> {
+        fn load(&mut self) -> Result<Option<Snapshot>, Error> {
+            Ok(self.0.snapshot.lock().unwrap().clone())
         }
-        fn set(&self, flags: HotkeyFlags) -> bool {
-            if *self.refuse_set.lock().unwrap() {
-                return false;
+        fn compare_and_store(
+            &mut self,
+            expected: Option<&Snapshot>,
+            replacement: Option<&Snapshot>,
+        ) -> Result<(), Error> {
+            let mut snapshot = self.0.snapshot.lock().unwrap();
+            if snapshot.as_ref() != expected {
+                return Err(Error::Conflict);
             }
-            *self.flags.lock().unwrap() = Some(flags);
-            true
+            *snapshot = replacement.cloned();
+            Ok(())
         }
     }
 
-    fn rig(sticky: u32, filter: u32, toggle: u32) -> (Arc<Fake>, AccessibilityKeys, PathBuf) {
-        let fake = Arc::new(Fake::default());
-        *fake.flags.lock().unwrap() = Some(HotkeyFlags {
-            sticky,
-            filter,
-            toggle,
-        });
-        let dir = temp_dir("a11y");
-        let keys = AccessibilityKeys::new(dir.clone(), fake.clone(), crate::events::null_log());
-        (fake, keys, dir)
+    impl Hotkeys for Keys<'_> {
+        fn read(&mut self, feature: Feature) -> Result<bool, Error> {
+            Ok(self.0.keys.lock().unwrap()[feature as usize])
+        }
+        fn set(&mut self, feature: Feature, active: bool) -> Result<(), Error> {
+            if *self.0.refuse_set.lock().unwrap() {
+                return Err(Error::Effect);
+            }
+            self.0.keys.lock().unwrap()[feature as usize] = active;
+            Ok(())
+        }
+    }
+
+    impl Fake {
+        fn with(keys: [bool; 3]) -> Arc<Self> {
+            Arc::new(Self {
+                snapshot: Mutex::new(None),
+                keys: Mutex::new(keys),
+                refuse_set: Mutex::new(false),
+                legacy: Mutex::new(None),
+                owner: (10, 20),
+            })
+        }
+        fn keys(&self) -> [bool; 3] {
+            *self.keys.lock().unwrap()
+        }
+    }
+
+    impl HotkeyJournal for Fake {
+        fn disable(&self, generation: u64) -> Result<(), Error> {
+            let binding = Binding::new(self.owner.0, self.owner.1, generation)?;
+            accessibility::disable(&mut Journal(self), &mut Keys(self), binding)
+        }
+        fn recover_stale(&self) -> Result<(), Error> {
+            let record = self.snapshot.lock().unwrap().clone();
+            match record {
+                None => Ok(()),
+                Some(record) => {
+                    accessibility::restore(&mut Journal(self), &mut Keys(self), record.binding())
+                }
+            }
+        }
+        fn restore_legacy(&self) -> Result<bool, Error> {
+            let Some(saved) = self.legacy.lock().unwrap().take() else {
+                return Ok(false);
+            };
+            for feature in Feature::ALL {
+                Keys(self).set(feature, saved[feature as usize])?;
+            }
+            Ok(true)
+        }
+        fn has_pending(&self) -> bool {
+            self.snapshot.lock().unwrap().is_some()
+        }
+    }
+
+    fn rig(keys: [bool; 3]) -> (Arc<Fake>, AccessibilityKeys, Arc<AtomicU64>) {
+        let fake = Fake::with(keys);
+        let generation = Arc::new(AtomicU64::new(1));
+        let access =
+            AccessibilityKeys::new(fake.clone(), generation.clone(), crate::events::null_log());
+        (fake, access, generation)
     }
 
     #[test]
-    fn only_the_hotkey_bit_is_cleared_and_put_back() {
-        // Sticky Keys is ON (bit 1) with the hotkey (bit 4); the other two have the hotkey only.
-        let (fake, keys, dir) = rig(0x1 | 0x4, 0x4, 0x4 | 0x2);
+    fn the_hotkeys_are_cleared_and_put_back_exactly() {
+        let (fake, keys, _) = rig([true, false, true]);
         assert!(keys.disable_hotkeys());
-        assert_eq!(
-            fake.get(),
-            Some(HotkeyFlags {
-                sticky: 0x1,
-                filter: 0,
-                toggle: 0x2
-            })
-        );
-        assert!(dir.join(FILE_NAME).exists());
+        assert_eq!(fake.keys(), [false; 3]);
+        assert!(keys.has_leftover(), "journaled before the change");
         keys.restore();
-        assert_eq!(
-            fake.get(),
-            Some(HotkeyFlags {
-                sticky: 0x5,
-                filter: 0x4,
-                toggle: 0x6
-            })
-        );
-        assert!(!dir.join(FILE_NAME).exists());
-    }
-
-    #[test]
-    fn restore_leaves_what_the_user_changed_meanwhile() {
-        let (fake, keys, _) = rig(0x4, 0x4, 0x4);
-        assert!(keys.disable_hotkeys());
-        // the user switched Sticky Keys on during the exam (bit 1)
-        let mut now = fake.get().unwrap();
-        now.sticky |= 0x1;
-        fake.set(now);
-        keys.restore();
-        assert_eq!(fake.get().unwrap().sticky, 0x1 | 0x4);
+        assert_eq!(fake.keys(), [true, false, true]);
+        assert!(!keys.has_leftover());
     }
 
     #[test]
     fn a_relock_keeps_the_true_original() {
-        let (fake, keys, _) = rig(0x4, 0x4, 0x4);
+        let (fake, keys, _) = rig([true, true, true]);
         assert!(keys.disable_hotkeys());
         assert!(keys.disable_hotkeys()); // the second lock sees the disabled flags
         keys.restore();
-        assert_eq!(
-            fake.get(),
-            Some(HotkeyFlags {
-                sticky: 4,
-                filter: 4,
-                toggle: 4
-            })
-        );
+        assert_eq!(fake.keys(), [true; 3]);
     }
 
     #[test]
-    fn a_failed_read_or_set_is_reported_and_a_failed_restore_is_retried() {
-        let fake = Arc::new(Fake::default());
-        let dir = temp_dir("a11y-fail");
-        let keys = AccessibilityKeys::new(dir.clone(), fake.clone(), crate::events::null_log());
-        assert!(!keys.disable_hotkeys(), "Windows would not tell the flags");
-        assert!(!dir.join(FILE_NAME).exists());
-        *fake.flags.lock().unwrap() = Some(HotkeyFlags {
-            sticky: 4,
-            filter: 4,
-            toggle: 4,
-        });
+    fn a_failed_set_is_reported_and_a_failed_restore_is_retried() {
+        let (fake, keys, _) = rig([true; 3]);
         *fake.refuse_set.lock().unwrap() = true;
         assert!(!keys.disable_hotkeys());
         assert!(keys.has_leftover(), "journaled before the attempt");
@@ -256,22 +250,31 @@ mod tests {
         *fake.refuse_set.lock().unwrap() = false;
         keys.restore();
         assert!(!keys.has_leftover());
-        assert_eq!(fake.get().unwrap().sticky, 4);
+        assert_eq!(fake.keys(), [true; 3]);
     }
 
     #[test]
-    fn the_journal_uses_the_c_sharp_field_names_and_an_unreadable_one_is_dropped() {
-        let (fake, keys, dir) = rig(1, 2, 3);
+    fn a_journal_of_an_earlier_generation_is_restored_before_the_next_lock() {
+        let (fake, keys, generation) = rig([true, false, true]);
         assert!(keys.disable_hotkeys());
-        let text = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
-        assert!(
-            text.contains("\"Sticky\"")
-                && text.contains("\"Filter\"")
-                && text.contains("\"Toggle\"")
-        );
-        std::fs::write(dir.join(FILE_NAME), "{ nope").unwrap();
+        // the unlock never ran; the next lock has a new generation
+        generation.store(2, Ordering::SeqCst);
+        assert!(keys.disable_hotkeys());
+        assert_eq!(fake.keys(), [false; 3]);
         keys.restore();
-        assert!(!keys.has_leftover());
-        let _ = fake;
+        assert_eq!(
+            fake.keys(),
+            [true, false, true],
+            "the TRUE original survived"
+        );
+    }
+
+    #[test]
+    fn a_csharp_leftover_is_restored_before_the_lock_journals_the_original() {
+        let (fake, keys, _) = rig([false; 3]);
+        *fake.legacy.lock().unwrap() = Some([true, true, false]);
+        assert!(keys.disable_hotkeys());
+        keys.restore();
+        assert_eq!(fake.keys(), [true, true, false]);
     }
 }
