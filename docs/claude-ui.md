@@ -131,5 +131,6 @@ the leave marker and `GentleLeave`.
   other crates that this branch does not touch: `fp-shell profile::tests::cleanup_unlinks_hard_link_without_overwriting_sibling_data`
   (os error 32) and four `fp-windows transport::tests::*` (`transport.rs:484` unwrap on None). The same
   workflow is red on the claude/modes, claude/lockdown and claude/update branches for the same reason.
-* The follow-up push (token-redacting `Debug` for `InMessage`, `StudentSession`, `MemoryRememberStore`, one more
-  test, this doc) is recorded in the final report; the 228 Mac tests include it.
+* Run 47623404918 (second push: token-redacting `Debug`, one more test, this doc): Check formatting, Windows
+  type-check and clippy passed; all 228 fp-session tests passed on windows-latest. The workflow stays red only for
+  the same fp-shell / fp-windows tests named above, which are outside this crate.
