@@ -1,0 +1,121 @@
+name: Windows release candidate
+
+# Builds the size-tuned release exes, packages them (Setup, zip, Velopack nupkg + releases.win.json, WebView2
+# bootstrapper), measures size and idle memory, and tests install / update / rollback / uninstall and the migration
+# from the public C# install on real Windows runners. Nothing is published; only the default read token is used.
+
+on:
+  push:
+    branches: ["team/*", "main"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version (must be newer than the C# 0.9.0 for the migration test)"
+        default: "0.10.0"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PACKAGE_VERSION: ${{ github.event.inputs.version || '0.10.0' }}
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare stable Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rc-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            rc-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Choose the app exe (fp-app when the crate exists, else the fp-shell host)
+        id: app
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $app = $meta.packages | Where-Object { $_.name -eq "fp-app" }
+          if ($app) {
+              $bins = @($app.targets | Where-Object { $_.kind -contains "bin" })
+              $bin = ($bins | Where-Object { $_.name -like "*fairplay*" } | Select-Object -First 1)
+              if (-not $bin) { $bin = $bins | Select-Object -First 1 }
+              "package=fp-app" | Add-Content $env:GITHUB_OUTPUT
+              "bin=$($bin.name)" | Add-Content $env:GITHUB_OUTPUT
+          } else {
+              "package=fp-shell" | Add-Content $env:GITHUB_OUTPUT
+              "bin=fairplay-shell-development" | Add-Content $env:GITHUB_OUTPUT
+          }
+          "watchdog_bin=fairplay-watchdog-development" | Add-Content $env:GITHUB_OUTPUT
+      - name: Build and package (profile dist, build.ps1)
+        shell: pwsh
+        run: >
+          ./packaging/build.ps1 -Version $env:PACKAGE_VERSION
+          -ShellPackage "${{ steps.app.outputs.package }}" -ShellBin "${{ steps.app.outputs.bin }}"
+          -WatchdogPackage fp-watchdog -WatchdogBin "${{ steps.app.outputs.watchdog_bin }}"
+      - name: Size report (fails over 20 MiB)
+        shell: pwsh
+        run: ./packaging/size-report.ps1
+      - name: Upload the package
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fairplay-rust-windows-package
+          path: out/packaging/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Idle memory of the host process
+        id: memory
+        continue-on-error: true
+        shell: pwsh
+        run: ./packaging/measure-memory.ps1 -Exe out/packaging/app/FairPlay.Shell.exe -Arguments "--measure-idle" -Name rust-shell
+      - name: Idle memory without the headless flag (fallback)
+        if: steps.memory.outcome == 'failure'
+        continue-on-error: true
+        shell: pwsh
+        run: ./packaging/measure-memory.ps1 -Exe out/packaging/app/FairPlay.Shell.exe -Name rust-shell-plain -ReadyMarker "" -ReadyTimeoutSeconds 10 -WarmupSeconds 10 -Kill
+      - name: Install, update, rollback, uninstall
+        shell: pwsh
+        run: ./packaging/test-update-path.ps1
+      - name: Preserve test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fairplay-rust-package-evidence
+          path: out/validation/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  migration:
+    needs: package
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fairplay-rust-windows-package
+          path: out/packaging
+      - name: Migrate from the public C# install
+        shell: pwsh
+        run: ./packaging/test-migration.ps1
+      - name: Preserve migration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fairplay-rust-migration-evidence
+          path: out/validation/
+          if-no-files-found: ignore
+          retention-days: 14

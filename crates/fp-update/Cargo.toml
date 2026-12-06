@@ -13,6 +13,12 @@ path = "src/bin/fp-pack.rs"
 name = "fp-setup"
 path = "src/bin/fp-setup.rs"
 
+# Test-only stand-in for the app exe: drives the updater (check, stage, apply, health, rollback) on a real Windows
+# runner (packaging/test-update-path.ps1). It is never part of a shipped package.
+[[bin]]
+name = "fp-update-probe"
+path = "src/bin/fp-update-probe.rs"
+
 [dependencies]
 fp-core = { path = "../fp-core" }
 serde.workspace = true

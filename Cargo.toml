@@ -33,6 +33,16 @@ lto = true
 codegen-units = 1
 strip = true
 
+# Shipped Windows build (packaging/build.ps1): smallest size. panic stays "unwind" on purpose: the keyboard hook,
+# process-effects, device-preview and native-dialog code use catch_unwind to fail closed and restore state, which
+# panic = "abort" would turn into a process kill with the policy still applied.
+[profile.dist]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+
 [profile.dev]
 debug = 0
 incremental = false
