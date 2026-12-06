@@ -196,11 +196,7 @@ impl Deletion {
             profile.add_Deleted(
                 &ProfileDeletedEventHandler::create(Box::new(move |_, _| {
                     if let Some(deletion) = weak.upgrade() {
-                        let retired = deletion.ledger.retire(&deletion.name);
-                        if let Err(error) = &retired {
-                            crate::diagnostics::write("webview", &format!("private profile deletion acknowledged but ledger retirement failed: {:?}, OS code {:?}", error.kind(), error.raw_os_error()));
-                        }
-                        deletion.finish(retired.is_ok());
+                        deletion.acknowledge();
                     }
                     Ok(())
                 })),
@@ -262,6 +258,24 @@ impl Deletion {
             }
             None => self.finish(false),
         }
+    }
+
+    fn acknowledge(&self) {
+        if self.result.get().is_some() || !self.delete_requested.get() {
+            return;
+        }
+        let retired = self.ledger.retire(&self.name);
+        if let Err(error) = &retired {
+            crate::diagnostics::write(
+                "webview",
+                &format!(
+                    "private profile deletion acknowledged but ledger retirement failed: {:?}, OS code {:?}",
+                    error.kind(),
+                    error.raw_os_error()
+                ),
+            );
+        }
+        self.finish(retired.is_ok());
     }
 
     fn finish(&self, ok: bool) {
@@ -462,6 +476,124 @@ mod tests {
             std::fs::read(&previous).unwrap(),
             serde_json::to_vec(&[NAME]).unwrap()
         );
+        drop(ledger);
+        root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn unsolicited_and_late_deletion_acknowledgements_preserve_evidence() {
+        let mut root = crate::profile::Profile::new().unwrap();
+        let ledger = Ledger::open(root.path().to_owned()).unwrap();
+        ledger.add(NAME).unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let done = calls.clone();
+        let deletion = Deletion {
+            profile: RefCell::new(None),
+            token: Cell::new(0),
+            name: NAME.into(),
+            ledger: ledger.clone(),
+            completion: RefCell::new(Some(Box::new(move |ok| {
+                assert!(!ok);
+                done.set(done.get() + 1);
+            }))),
+            result: Cell::new(None),
+            delete_requested: Cell::new(false),
+            deadline: Instant::now(),
+        };
+        deletion.acknowledge();
+        assert!(!deletion.finished());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            Ledger::open(root.path().to_owned()).unwrap().names(),
+            [NAME]
+        );
+        deletion.delete_requested.set(true);
+        assert!(deletion.poll());
+        deletion.acknowledge();
+        deletion.acknowledge();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            Ledger::open(root.path().to_owned()).unwrap().names(),
+            [NAME]
+        );
+        drop(deletion);
+        drop(ledger);
+        root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn requested_deletion_acknowledgement_retires_once_after_durable_write() {
+        let mut root = crate::profile::Profile::new().unwrap();
+        let ledger = Ledger::open(root.path().to_owned()).unwrap();
+        ledger.add(NAME).unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let done = calls.clone();
+        let checked_ledger = ledger.clone();
+        let deletion = Deletion {
+            profile: RefCell::new(None),
+            token: Cell::new(0),
+            name: NAME.into(),
+            ledger: ledger.clone(),
+            completion: RefCell::new(Some(Box::new(move |ok| {
+                assert!(ok);
+                assert!(checked_ledger.names().is_empty());
+                done.set(done.get() + 1);
+            }))),
+            result: Cell::new(None),
+            delete_requested: Cell::new(true),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        deletion.acknowledge();
+        assert!(deletion.finished());
+        assert!(
+            Ledger::open(root.path().to_owned())
+                .unwrap()
+                .names()
+                .is_empty()
+        );
+        deletion.acknowledge();
+        drop(deletion);
+        assert_eq!(calls.get(), 1);
+        drop(ledger);
+        root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn failed_acknowledgement_write_cannot_be_retried_by_a_late_callback() {
+        let mut root = crate::profile::Profile::new().unwrap();
+        let ledger = Ledger::open(root.path().to_owned()).unwrap();
+        ledger.add(NAME).unwrap();
+        let path = root.path().join(FILE);
+        let backup = root.path().join("retained-ledger.json");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let done = calls.clone();
+        let deletion = Deletion {
+            profile: RefCell::new(None),
+            token: Cell::new(0),
+            name: NAME.into(),
+            ledger: ledger.clone(),
+            completion: RefCell::new(Some(Box::new(move |ok| {
+                assert!(!ok);
+                done.set(done.get() + 1);
+            }))),
+            result: Cell::new(None),
+            delete_requested: Cell::new(true),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        deletion.acknowledge();
+        assert!(deletion.finished());
+        assert_eq!(ledger.names(), [NAME]);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        deletion.acknowledge();
+        assert_eq!(
+            Ledger::open(root.path().to_owned()).unwrap().names(),
+            [NAME]
+        );
+        assert_eq!(calls.get(), 1);
+        drop(deletion);
         drop(ledger);
         root.cleanup(true).unwrap();
     }

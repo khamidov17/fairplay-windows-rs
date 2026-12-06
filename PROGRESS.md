@@ -2,6 +2,25 @@
 
 STATUS: IN PROGRESS
 
+## Round 17 checkpoint
+
+Inherited round-16 work was preserved and externally checkpointed as `7afc9af`. Four available runtime slots covered integration/server validation, installer investigation, shell lifecycle and independent review, with follow-up reviews of directory ownership and shutdown ordering. This team made no Git mutations, pushes, remote-service calls or source-sibling writes.
+
+Startup CI reported package failure `47686470114` at `1dda67d`. A late reread advanced to **`47687770906` at `7afc9af`**, where Setup exits 1 with `setup protect installation root: Access is denied (os error 5)`. This narrows the initial failure to root presence/protection before extraction/registration; the exact native call remains unlocated. This round separates presence from protection and supplies directory/SID/descriptor context. No fresh Windows success is claimed.
+
+Implemented and independently reviewed: private-profile Deleted acknowledgements now require a live requested deletion before retiring durable evidence; late/unsolicited/repeated callbacks preserve terminal ownership. Setup Windows fixtures now use a flat unique mutex name instead of embedding a registry path with an invalid extra separator. Entry-stage and directory-operation errors retain original IO kind/native text and identify the operation. The first installer CI acceptance step now prints a bounded setup-log tail and archives the log on failure, preserving its original failure. Four updater Windows regressions cover directory diagnostics, actual guarded placement/cleanup, mutex lifecycle and missing executable context; three shell Windows regressions cover acknowledgement authority/durable failure. Two PowerShell diagnostic cases cover bounded output and missing logs.
+
+Validation: **1,440 native workspace tests pass, zero failed/ignored; host and Windows all-target Clippy pass with warnings denied and optional App driver enabled; final Windows all-target check, formatting and diff checks pass.** A final focused updater rerun passes **201 tests** after the late phase split. Python tools pass **69 cases**. Copied-real-server HTTP/verified HTTPS suites pass **731 assertions** (493 coordinator/managed, 119 actual-App per transport); browser/OS/storage are simulated. All **943 inventoried source paths** match initial/final hashes. Disk stayed above 2 GiB, about 3.8 GiB at handoff. Exact evidence and limits: `docs/validation-round-17.md`.
+
+Component evidence (not full feature acceptance):
+
+- [ ] Execute new private-profile acknowledgement regressions on Windows and confirm actual COM deletion/sweep; cross-compilation and independent review pass.
+- [ ] Execute corrected setup fixture and guarded-directory lifecycle tests on Windows; cross-compilation and independent review pass.
+- [ ] Run installer diagnostic mocks and actual install/update/health/rollback acceptance with retained phase logs; PowerShell/native execution unavailable locally.
+- [ ] Locate the exact setup root-protection error-5 call and hidden-screen/preview/private-profile runtime failures using fresh native diagnostics. Shutdown review found no proven additional cause; no lifetime or protection behavior was relaxed speculatively.
+
+Remaining gates include physical lockdown/device/restoration, crash/relaunch and legacy migration, institutional browser/SSO/clipboard/Exit UX, corrected package/download measurements and comparable production RAM. STATUS remains IN PROGRESS.
+
 ## Round 16 checkpoint
 
 Inherited round-15 edits were preserved and externally checkpointed as `1dda67d`. Four available runtime slots covered CI/packaging and directory ownership, App/shell flows, independent updater review, and integration/server validation. This team made no Git mutations, pushes, remote service calls or source-sibling writes.
@@ -369,11 +388,12 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md` and full Windows logs. Handoff report is failed package run `47686470114` at `1dda67d`, with Setup exit 1 and Windows error 5. Current phase diagnostics must locate the exact failing operation before changing ACL/sharing semantics. A separate current workspace result is required; the previous workspace run had five failed targets and 27 omitted failures.
-2. Preserve round-16 edits; read `docs/validation-round-16.md` and `docs/round-16-{app,ci,review}.md`. Coordinator owns commits/pushes. Check disk/source hashes, serialize heavy builds, and use four runtime slots with distinct ownership and independent review.
-3. Run the strengthened Windows directory-sharing/rename tests, updater path-preservation and parent-wait tests, literal-percent self-cleanup and PowerShell acceptance regressions. Verify actual installation, feed download, apply, health and rollback. Do not infer Windows execution from cross-compilation.
-4. Inspect private-profile deletion phase/HRESULT/ledger diagnostics and per-hook preview health. Hidden-screen failure codes are 20 engine setup, 21 lifecycle wait, 22 fallback-profile cleanup, 23 private-profile cleanup; other existing refusals remain distinct. Fix actual failing stages while retaining zero-only success and strict ownership/acknowledgment checks.
-5. Complete physical lockdown/restoration/device, cross-process crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Remeasure corrected downloads and comparable production host RAM.
-6. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and fresh Windows CI pass.
+1. Read `ci/LAST-RUN.md` and full Windows logs. Handoff reports failed package run `47687770906` at `7afc9af`: `setup protect installation root` returns Windows error 5. This includes round-16 diagnostics but predates round-17 finer contexts. Require a current workspace result and package result. Do not infer Windows runtime success from cross-compilation.
+2. Preserve round-17 changes; read `docs/validation-round-17.md` and `docs/round-17-{shell,update,review}.md`. Coordinator owns commits/pushes. Check disk and source hashes; serialize heavy builds and use the four available slots with distinct ownership and independent review.
+3. Inspect setup entry/installation phase plus directory operation/path diagnostics. The first installer acceptance step now preserves `install-ci-setup.log`; updater acceptance preserves its own setup log. Fix the identified error-5 operation without relaxing sharing, ACL or ownership checks. Verify actual installation, feed download, apply, health and rollback.
+4. Run corrected setup fixture mutex tests, guarded staging/placement/cleanup and prior round-16 sharing/path-preservation tests on Windows. The fixture namespace correction is separate from the real package error.
+5. Inspect private-profile clear/Delete/Deleted/ledger phases, per-hook preview diagnostics and selftest failure codes (20 engine, 21 lifecycle wait, 22 fallback-profile cleanup, 23 private-profile cleanup). Start is a private named profile. Controllers currently close before profile clear/Delete; source review and cached bindings did not prove a lifetime cause. Preserve strict acknowledgement and zero-only selftest success gates; execute new late-callback regressions.
+6. Complete physical lockdown/restoration/device, cross-process crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Remeasure corrected downloads and comparable production host RAM.
+7. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and fresh Windows CI pass.
 
-Suggested checkpoint groups: Windows sharing/fixture fixes; updater lifecycle and path ownership; setup acceptance and diagnostics; Connect countdown and validation records.
+Suggested checkpoint groups: private-profile acknowledgement ownership; setup diagnostics and native fixture correction; installer CI failure evidence; validation/handoff records.

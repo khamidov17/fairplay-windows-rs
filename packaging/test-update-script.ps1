@@ -138,4 +138,22 @@ foreach ($root in @('C:\Users\runner\AppData\Local\FairPlay.Exam', 'C:\Users\run
         if ($process.Killed -ne $process.Expected) { throw "Incorrect cleanup decision for '$($process.Path)' with root '$root'." }
     }
 }
+$installDiagnostics = @($installAst.FindAll({ param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Show-SetupDiagnostic"
+}, $true))
+if ($installDiagnostics.Count -ne 1) { throw "Expected exactly one installer diagnostic function." }
+. ([scriptblock]::Create($installDiagnostics[0].Extent.Text))
+$script:diagnosticReadFails = $false
+$script:diagnosticOutput.Clear()
+Show-SetupDiagnostic "synthetic install setup log"
+if ($script:diagnosticOutput.Count -ne 41 -or $script:diagnosticOutput[-1] -ne "failed: synthetic install error") {
+    throw "Installer setup diagnostic did not preserve the bounded failure tail."
+}
+if (@($script:diagnosticOutput | Where-Object Length -gt 1000).Count -ne 0) { throw "Installer diagnostic character limit was not enforced." }
+$script:diagnosticReadFails = $true
+$script:diagnosticOutput.Clear()
+Show-SetupDiagnostic "synthetic missing install log"
+if ($script:diagnosticOutput.Count -ne 1 -or $script:diagnosticOutput[0] -notmatch "original test failure is retained") {
+    throw "Missing installer setup log obscured the original failure."
+}
 Write-Output "Native acceptance installs are quiet and cleanup only terminates processes beneath its installation directory."

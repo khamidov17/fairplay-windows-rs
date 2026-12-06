@@ -163,9 +163,27 @@ fn friendly(error: &UpdateError) -> String {
 }
 
 fn install_flow(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
+    let mut phase = "open setup executable";
+    install_flow_inner(env, parsed, &mut phase).map_err(|error| match error {
+        UpdateError::Io(error) => UpdateError::Io(std::io::Error::new(
+            error.kind(),
+            format!("setup entry {phase}: {error}"),
+        )),
+        other => other,
+    })
+}
+
+fn install_flow_inner(
+    env: &mut SetupEnv,
+    parsed: &SetupArgs,
+    phase: &mut &'static str,
+) -> Result<()> {
     let mut file = fs::File::open(&env.me)?;
+    *phase = "read setup footer";
     let split = payload::read_split(&mut file)?;
+    *phase = "read setup payload";
     let payload_bytes = payload::read_payload(&mut file, &split)?;
+    *phase = "read setup stub";
     let stub = payload::read_stub(&mut file, &split)?;
     drop(file);
     let activity = MarkerActivity {
@@ -173,8 +191,11 @@ fn install_flow(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
     };
     let now = unix_now();
     let installed = {
+        *phase = "exclude running shell";
         let _instance = ShellExclusion::acquire(&env.instance_mutex)?;
+        *phase = "acquire exam/update gate";
         let _gate = fp_windows::lock_marker::OperationGuard::acquire(&env.layout.data_dir())?;
+        *phase = "install payload";
         let mut services = InstallServices {
             registry: &mut env.registry,
             shortcuts: env.shortcuts.as_ref(),
@@ -454,11 +475,12 @@ mod tests {
         hives: Box<dyn HiveReader>,
         messages: Recorder,
     ) -> SetupEnv {
-        let reg_prefix = format!(
-            "Software\\FairPlayUpdateTest-setup-{}-{}",
+        let instance_name = format!(
+            "FairPlayUpdateTest-setup-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         );
+        let reg_prefix = format!(r"Software\{instance_name}");
         SetupEnv {
             layout: Layout::new(KnownFolders {
                 local_app_data: base.join("Local"),
@@ -473,7 +495,7 @@ mod tests {
             temp: base.join("Temp"),
             launch: false,
             run_bootstrapper: false,
-            instance_mutex: format!(r"Local\{reg_prefix}"),
+            instance_mutex: format!(r"Local\{instance_name}"),
         }
     }
 
@@ -507,6 +529,63 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    #[test]
+    fn setup_fixture_uses_a_flat_unique_local_mutex_name() {
+        let base = scratch("fixture-mutex");
+        let first = env_in(
+            &base,
+            base.join("missing"),
+            Box::new(HasWebView),
+            Recorder::default(),
+        );
+        let second = env_in(
+            &base,
+            base.join("missing"),
+            Box::new(HasWebView),
+            Recorder::default(),
+        );
+        assert_ne!(first.instance_mutex, second.instance_mutex);
+        for env in [&first, &second] {
+            let name = env.instance_mutex.strip_prefix(r"Local\").unwrap();
+            assert!(!name.is_empty() && !name.contains('\\'));
+            let guard = ShellExclusion::acquire(&env.instance_mutex).unwrap();
+            assert_eq!(
+                ShellExclusion::acquire(&env.instance_mutex)
+                    .err()
+                    .unwrap()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            drop(guard);
+            assert!(ShellExclusion::acquire(&env.instance_mutex).is_ok());
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn setup_entry_identifies_missing_executable_without_mutating_installation() {
+        let base = scratch("entry-context");
+        let mut env = env_in(
+            &base,
+            base.join("missing"),
+            Box::new(HasWebView),
+            Recorder::default(),
+        );
+        let result = install_flow(&mut env, &setup_args::parse(&[]));
+        let Err(UpdateError::Io(error)) = result else {
+            panic!("expected setup file failure")
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            error
+                .to_string()
+                .contains("setup entry open setup executable")
+        );
+        assert!(!env.layout.root().exists());
+        assert!(!env.layout.data_dir().exists());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

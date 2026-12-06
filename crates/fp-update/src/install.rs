@@ -248,8 +248,9 @@ fn install_inner(
         .context()
         .may_install()
         .map_err(UpdateError::Refused)?;
-    *phase = "protect installation root";
+    *phase = "inspect installation root presence";
     let root_existed = apply::directory_present(&layout.root())?;
+    *phase = "protect installation root";
     #[cfg(windows)]
     let _root = crate::win::secure_dir::InstallRootGuard::acquire(&layout.root())?;
     *phase = "recover prior setup";

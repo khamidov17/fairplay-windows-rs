@@ -78,6 +78,13 @@ pub(crate) fn validate_single_file_handle(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+fn directory_error(path: &Path, operation: &str, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("{operation} [{}]: {error}", path.display()),
+    )
+}
+
 fn hold_plain(path: &Path, protect: bool) -> io::Result<File> {
     let handle = OpenOptions::new()
         .read(true)
@@ -86,11 +93,16 @@ fn hold_plain(path: &Path, protect: bool) -> io::Result<File> {
         )
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let metadata = handle.metadata()?;
+        .open(path)
+        .map_err(|error| directory_error(path, "open directory guard", error))?;
+    let metadata = handle
+        .metadata()
+        .map_err(|error| directory_error(path, "inspect directory guard", error))?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other(
-            "update directory is not a plain directory",
+        return Err(directory_error(
+            path,
+            "validate directory guard",
+            io::Error::other("update directory is not a plain directory"),
         ));
     }
     Ok(handle)
@@ -112,8 +124,11 @@ fn hold_parents(path: &Path) -> io::Result<Vec<File>> {
     for parent in parents.into_iter().rev() {
         match std::fs::symlink_metadata(parent) {
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => std::fs::create_dir(parent)?,
-            Err(error) => return Err(error),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir(parent)
+                    .map_err(|error| directory_error(parent, "create guard ancestor", error))?;
+            }
+            Err(error) => return Err(directory_error(parent, "inspect guard ancestor", error)),
         }
         handles.push(hold_plain(parent, false)?);
     }
@@ -180,10 +195,9 @@ pub fn sddl_for(user_sid: &str) -> String {
 impl SecureDirs for ProtectedDirs {
     fn create_private(&self, path: &Path) -> io::Result<()> {
         let _parents = hold_parents(path)?;
-        let sddl: Vec<u16> = sddl_for(&user_sid_string()?)
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let sid = user_sid_string()
+            .map_err(|error| directory_error(path, "query protected directory owner", error))?;
+        let sddl: Vec<u16> = sddl_for(&sid).encode_utf16().chain(Some(0)).collect();
         let mut descriptor: *mut c_void = null_mut();
         // SAFETY: valid NUL-terminated SDDL; the descriptor is freed with LocalFree below.
         if unsafe {
@@ -195,7 +209,11 @@ impl SecureDirs for ProtectedDirs {
             )
         } == 0
         {
-            return Err(io::Error::last_os_error());
+            return Err(directory_error(
+                path,
+                "convert protected directory descriptor",
+                io::Error::last_os_error(),
+            ));
         }
         let result = (|| {
             let name = wide(path)?;
@@ -206,7 +224,11 @@ impl SecureDirs for ProtectedDirs {
             };
             let created = unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } != 0;
             if !created && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-                return Err(io::Error::last_os_error());
+                return Err(directory_error(
+                    path,
+                    "create protected directory",
+                    io::Error::last_os_error(),
+                ));
             }
             let target = hold_plain(path, true)?;
             // The folder exists (an earlier run, possibly from before this was protected): protect it now.
@@ -232,7 +254,11 @@ impl SecureDirs for ProtectedDirs {
                 )
             };
             if code != 0 {
-                return Err(io::Error::from_raw_os_error(code as i32));
+                return Err(directory_error(
+                    path,
+                    "set protected directory DACL",
+                    io::Error::from_raw_os_error(code as i32),
+                ));
             }
             Ok(())
         })();
@@ -253,6 +279,28 @@ mod tests {
     }
 
     #[test]
+    fn directory_failure_retains_kind_operation_path_and_native_error() {
+        let path = Path::new(r"C:\FairPlay\staging");
+        let error = directory_error(
+            path,
+            "set protected directory DACL",
+            io::Error::from_raw_os_error(5),
+        );
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let detail = error.to_string();
+        assert!(detail.contains("set protected directory DACL"));
+        assert!(detail.contains(&path.display().to_string()));
+        assert!(detail.contains("os error 5"));
+        let base = crate::testutil::TempDir::new("missing-directory-guard");
+        let missing = base.path().join("missing");
+        let error = hold_plain(&missing, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("open directory guard"));
+        assert!(error.to_string().contains(&missing.display().to_string()));
+        assert!(!missing.exists());
+    }
+
+    #[test]
     fn install_guard_blocks_root_rename_but_allows_normal_contents() {
         let base = crate::testutil::TempDir::new("held-install-root");
         let root = base.path().join("install");
@@ -264,6 +312,44 @@ mod tests {
         assert_eq!(fs::read(root.join("second")).unwrap(), b"payload");
         drop(guard);
         fs::rename(&root, base.path().join("moved")).unwrap();
+    }
+
+    #[test]
+    fn install_guard_allows_directory_placement_and_nested_recovery_cleanup() {
+        let base = crate::testutil::TempDir::new("guarded-install-lifecycle");
+        let root = base.path().join("install");
+        let guard = InstallRootGuard::acquire(&root).expect("protect fresh root");
+        let staging = root.join("staging");
+        ProtectedDirs
+            .create_private(&staging)
+            .expect("protect staging");
+        let app = staging.join("1.0.0").join("app");
+        fs::create_dir_all(&app).expect("create payload directory");
+        fs::write(app.join("app.exe"), b"new payload").expect("write staged payload");
+        ProtectedDirs
+            .create_private(&root)
+            .expect("reprotect populated root");
+        let current = root.join("current");
+        let previous = root.join("previous");
+        fs::create_dir(&current).expect("create prior current");
+        fs::write(current.join("app.exe"), b"old payload").expect("write prior payload");
+        let journal = root.join("setup-transaction.json");
+        crate::fsutil::write_atomic(&journal, b"pending").expect("write transaction");
+        fs::rename(&current, &previous).expect("rename current to previous");
+        fs::rename(&app, &current).expect("place staged directory");
+        crate::fsutil::write_atomic(&journal, b"committed").expect("replace transaction");
+        {
+            let _recovery =
+                InstallRootGuard::acquire(&root).expect("acquire nested recovery guard");
+            assert_eq!(fs::read(current.join("app.exe")).unwrap(), b"new payload");
+            fs::remove_dir_all(&previous).expect("remove previous directory");
+            fs::remove_dir_all(&staging).expect("remove staging directory");
+            fs::remove_file(&journal).expect("remove transaction");
+        }
+        assert!(fs::rename(&root, base.path().join("moved")).is_err());
+        fs::remove_dir_all(&current).expect("remove current while root held");
+        drop(guard);
+        fs::remove_dir(&root).expect("remove released empty root");
     }
 
     #[test]

@@ -142,6 +142,7 @@ jobs:
             out/packaging/package-report.json
             out/packaging/size-report.*
             out/validation/install-ci.json
+            out/validation/install-ci-setup.log
           if-no-files-found: error
           retention-days: 14
       - name: Package development artifact

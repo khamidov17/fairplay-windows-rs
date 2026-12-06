@@ -1,0 +1,29 @@
+# Round 17 updater investigation
+
+The supplied report remains package run `47686470114` at `1dda67d`, failing native Setup with Access is denied (Windows error 5). It predates the inherited installation-phase diagnostics. The installer, directory guards, payload extraction, atomic writes, setup transaction recovery, registration, operation gate and migration inventory were reviewed. No exact failing native operation is established from this report, and no Windows repair or successful acceptance is claimed.
+
+The inherited phase labels now have finer directory-operation context: guard open and metadata reads, ancestor inspection and creation, protected-directory creation, and DACL assignment identify both the operation and affected pathname. The original `ErrorKind` and native error text remain available. ACLs, requested access, sharing modes, rename protection, reparse rejection and failure outcomes are unchanged. The setup acceptance scripts independently bound printed diagnostics; the stored error itself retains the complete path.
+
+A new Windows regression checks that an Access denied error retains its kind, operation, path and native error number, and exercises an actual missing-directory guard to require the precise open context, NotFound kind and no directory creation. This test requires Windows execution. The independent reviewer found no blocker in the diagnostic change. The coordinator owns formatting, cross-compilation and test results; no Cargo invocation was run by this workstream.
+
+The independent reviewer also examined migration inventory versus the operation gate's byte lock. A nonempty preexisting gate can cause inventory reads to fail; that fail-closed outcome is not evidence for the current fresh-install error. No lock bypass or inventory exclusion was introduced. Fresh Windows output must establish the actual phase before changing filesystem protection behavior.
+
+No remote services, Git operations, source-sibling writes or prohibited paths were used. Existing round-16 updater changes were preserved.
+
+## Directory-lifetime follow-up
+
+The extraction loop drops each output file before the next entry and the completed extraction function returns before placement. Hash-verification reads also return before rename. Temporary guards used by `ProtectedDirs.create_private` drop on return. The long-lived install and nested recovery guards hold the installation root and its ancestors, not `current`, `previous` or `staging`. No proven self-held handle on those child directories was found. The attempted fresh-root removal after a placement failure does run while its root guard is held, but its error is ignored after an earlier failure, so it cannot establish the reported initial failure.
+
+A focused Windows regression now isolates the exact normal lifecycle under those guards: create protected staging, populate a nested payload, re-protect the populated root, write the transaction, rename current to previous, place staging as current, atomically replace the transaction, acquire a nested recovery guard, delete previous/staging/transaction, and remove the released root. Each filesystem step labels its assertion. Root rename must still be denied while its outer guard is alive. This test does not relax sharing or infer Windows behavior from macOS; it makes the next Windows result distinguish directory-lifetime failures from unrelated setup effects.
+
+## Setup fixture and entry-stage correction
+
+Independent review found a concrete fixture error: the registry test prefix (`Software\FairPlayUpdateTest-setup-...`) was also used as the named mutex suffix, producing an extra backslash after `Local\`. The fixture now generates one unique flat name and applies the registry and mutex namespace prefixes separately. Production uses its unchanged flat `Local\FairPlay.Shell.SingleInstance` name. A Windows regression checks fixture uniqueness, successful mutex acquisition, exclusion while held, and successful reacquisition after release. Existing setup end-to-end tests keep their original assertions. This addresses the fixture namespace defect; it is not a claimed explanation for the packaged application's error 5.
+
+The outer setup entry now tags IO errors before `install::install` runs: opening its own executable, reading footer/payload/stub, obtaining shell exclusion, and acquiring the exam/update gate. The inner installation phase labels remain nested under `install payload`. Diagnostics contain operation names and native errors, not payload bytes or credentials. Non-IO refusal variants are preserved. A Windows regression uses a missing setup executable and requires NotFound with the opening-stage label and no installation/data directory creation.
+
+## New phase-tagged Windows report
+
+During follow-up, the coordinator supplied package run `47687770906` at `7afc9af`. It now fails with `setup protect installation root: Access is denied. (os error 5)`, before extraction, transactions or registration. That phase originally included both the prior-root metadata probe and guard acquisition. Those now have separate phase labels. The remaining SID-query and security-descriptor conversion failures also receive directory-operation context, complementing the guard/create/DACL details above.
+
+The setup log successfully appends through `hold_parents(data/logs/setup.log)`, which traverses the same LocalAppData ancestors as installation. Both updater and independent review therefore consider a persistent inability to open those shared ancestors less likely, but this does not prove any individual root operation succeeded. There is still no native operation result for the new fine-grained diagnostics, so ACL/access/sharing semantics remain unchanged. The observed phase rules out the suspected child rename and nested cleanup paths as this run's initial failure.

@@ -33,6 +33,20 @@ function Check([string]$name, [bool]$passed) {
     if (-not $passed) { throw "Install validation failed: $name" }
 }
 
+function Show-SetupDiagnostic([string]$path) {
+    try {
+        $lines = @(Get-Content -LiteralPath $path -Tail 40 -ErrorAction Stop)
+        Write-Host "Native setup log tail (at most 40 lines, 1000 characters per line):"
+        foreach ($line in $lines | Select-Object -Last 40) {
+            $text = [string]$line
+            if ($text.Length -gt 1000) { $text = $text.Substring(0, 1000) }
+            Write-Host $text
+        }
+    } catch {
+        Write-Host "Native setup log unavailable; original test failure is retained."
+    }
+}
+
 function Run-Setup([string[]]$flags) {
     $process = Start-Process -FilePath $setup -ArgumentList $flags -PassThru
     try {
@@ -64,6 +78,13 @@ try {
     Check "URL protocol removed" (-not (Test-Path -LiteralPath "$protocol/shell/open/command"))
     Check "Start menu shortcut removed" (-not (Test-Path -LiteralPath $shortcut))
     Check "Exam data preserved" ((Get-Content -LiteralPath $sentinel -Raw).Trim() -eq $payload)
+} catch {
+    $failure = $_
+    Show-SetupDiagnostic (Join-Path $data "logs/setup.log")
+    try {
+        Copy-Item -LiteralPath (Join-Path $data "logs/setup.log") -Destination (Join-Path (Split-Path -Parent $evidence) "install-ci-setup.log") -ErrorAction Stop
+    } catch {}
+    throw $failure
 } finally {
     [ordered]@{
         scope = "Packaged installer and uninstaller on a disposable Windows runner; application launch, exam flows and updater feed are not tested"
