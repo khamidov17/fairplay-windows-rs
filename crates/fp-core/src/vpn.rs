@@ -127,7 +127,12 @@ impl LoadRetry {
         connected: bool,
         host_answered_recently: bool,
     ) -> bool {
-        if !installed || connected || host_answered_recently || self.prompted || self.failures < Self::PROMPT_AFTER {
+        if !installed
+            || connected
+            || host_answered_recently
+            || self.prompted
+            || self.failures < Self::PROMPT_AFTER
+        {
             return false;
         }
         self.prompted = true;

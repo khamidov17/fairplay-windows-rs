@@ -324,10 +324,7 @@ fn bare_refusals_and_reachability() {
 fn retry_and_prompt() {
     let mut r = LoadRetry::default();
     let got: Vec<u64> = (0..6).map(|_| r.failed()).collect();
-    check(
-        "2, 4, 8, 15 then every 30 s",
-        got == [2, 4, 8, 15, 30, 30],
-    );
+    check("2, 4, 8, 15 then every 30 s", got == [2, 4, 8, 15, 30, 30]);
     r.clear();
     check("a success starts the ladder again", r.failed() == 2);
     let mut p = LoadRetry::default();

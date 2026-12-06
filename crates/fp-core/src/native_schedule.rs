@@ -208,6 +208,16 @@ impl PollPlan {
             Pace::Watch
         }
     }
+
+    /// The light state GET between renews is the session itself.
+    pub fn state_path(session: &str) -> String {
+        format!("session/{session}")
+    }
+
+    pub fn is_state_path(path: &str) -> bool {
+        path.strip_prefix("session/")
+            .is_some_and(|rest| !rest.contains('/'))
+    }
 }
 
 #[cfg(test)]

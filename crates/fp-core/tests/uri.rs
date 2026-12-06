@@ -17,7 +17,10 @@ fn unicode_entries_become_punycode_like_idn_mapping() {
         normalized_entry("пример.рф").as_deref(),
         Some("xn--e1afmkfd.xn--p1ai")
     );
-    assert_eq!(normalized_entry("python.org").as_deref(), Some("python.org"));
+    assert_eq!(
+        normalized_entry("python.org").as_deref(),
+        Some("python.org")
+    );
 }
 
 #[test]
@@ -39,7 +42,14 @@ fn unicode_entries_with_separators_or_shared_bases_are_refused() {
 
 #[test]
 fn server_suffix_rule_matches_the_server_list() {
-    for suffix in ["com", "co.uk", "com.sg", "blogspot.co.uk", "github.io", "uz"] {
+    for suffix in [
+        "com",
+        "co.uk",
+        "com.sg",
+        "blogspot.co.uk",
+        "github.io",
+        "uz",
+    ] {
         assert!(is_server_shared_suffix(suffix), "{suffix}");
     }
     assert!(!is_server_shared_suffix("duosecurity.com"));

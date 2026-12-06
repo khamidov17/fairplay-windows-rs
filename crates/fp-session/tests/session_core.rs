@@ -13,7 +13,7 @@ use fp_session::release::*;
 use fp_session::{battery, device_test};
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 // ---------------- PreLock ----------------
 
@@ -503,44 +503,56 @@ fn claim_retry_forgets_refusals_but_never_a_saved_binding() {
     assert!(bound.binding().is_some() && r3.retry().is_none());
 }
 
-// ---------------- poll plan / schedule ----------------
+// ---------------- poll plan / schedule (fp_core::native_schedule) ----------------
+
+fn secs(s: f64) -> Duration {
+    Duration::from_secs_f64(s)
+}
+
+fn close(d: Duration, expected: f64) -> bool {
+    (d.as_secs_f64() - expected).abs() < 1e-9
+}
+
+fn next(s: &mut RenewSchedule, outcome: Outcome, pace: Pace) -> Duration {
+    s.next(outcome, pace, 0.5).unwrap()
+}
 
 #[test]
 fn poll_plan_renews_every_twenty_seconds() {
-    let mut plan = NativePollPlan::new();
-    assert_eq!(plan.next(100.0), PollKind::Renew);
-    plan.renew_succeeded(100.0);
-    assert_eq!(plan.next(105.0), PollKind::State);
-    assert_eq!(plan.next(119.9), PollKind::State);
-    assert_eq!(plan.next(120.0), PollKind::Renew);
+    let mut plan = PollPlan::default();
+    assert_eq!(plan.next(secs(100.0)), Kind::Renew);
+    plan.renew_succeeded(secs(100.0));
+    assert_eq!(plan.next(secs(105.0)), Kind::State);
+    assert_eq!(plan.next(secs(119.9)), Kind::State);
+    assert_eq!(plan.next(secs(120.0)), Kind::Renew);
     assert_eq!(
-        plan.next(50.0),
-        PollKind::Renew,
+        plan.next(secs(50.0)),
+        Kind::Renew,
         "a clock that went back renews"
     );
     assert!(!plan.state_failed(Some(503)) && !plan.state_failed(None));
-    assert_eq!(plan.next(105.0), PollKind::State);
+    assert_eq!(plan.next(secs(105.0)), Kind::State);
     assert_eq!(plan.bound_pace(), Pace::Watch);
     assert!(plan.state_failed(Some(405)));
-    assert_eq!(plan.next(101.0), PollKind::Renew);
+    assert_eq!(plan.next(secs(101.0)), Kind::Renew);
     assert_eq!(plan.bound_pace(), Pace::Renew);
-    assert!(NativePollPlan::new().state_failed(Some(501)));
+    assert!(PollPlan::default().state_failed(Some(501)));
 }
 
 #[test]
 fn poll_plan_three_404s() {
-    let mut p = NativePollPlan::new();
-    p.renew_succeeded(0.0);
+    let mut p = PollPlan::default();
+    p.renew_succeeded(secs(0.0));
     assert!(!p.state_failed(Some(404)) && !p.state_failed(Some(404)));
-    assert_eq!(p.next(5.0), PollKind::State);
+    assert_eq!(p.next(secs(5.0)), Kind::State);
     assert!(p.state_failed(Some(404)));
-    assert_eq!(p.next(5.0), PollKind::Renew);
-    let mut q = NativePollPlan::new();
+    assert_eq!(p.next(secs(5.0)), Kind::Renew);
+    let mut q = PollPlan::default();
     q.state_failed(Some(404));
     q.state_failed(Some(404));
     q.state_succeeded();
     assert!(!q.state_failed(Some(404)) && !q.state_failed(Some(404)) && q.state_failed(Some(404)));
-    let mut r = NativePollPlan::new();
+    let mut r = PollPlan::default();
     r.state_failed(Some(404));
     r.state_failed(Some(404));
     r.state_failed(Some(503));
@@ -549,143 +561,124 @@ fn poll_plan_three_404s() {
 
 #[test]
 fn state_path_is_the_session_itself() {
-    assert_eq!(NativePollPlan::state_path("abc"), "session/abc");
-    assert!(NativePollPlan::is_state_path("session/abc"));
-    assert!(!NativePollPlan::is_state_path("session/abc/renew"));
-    assert!(!NativePollPlan::is_state_path("claim/x"));
+    assert_eq!(PollPlan::state_path("abc"), "session/abc");
+    assert!(PollPlan::is_state_path("session/abc"));
+    assert!(!PollPlan::is_state_path("session/abc/renew"));
+    assert!(!PollPlan::is_state_path("claim/x"));
 }
 
 #[test]
 fn a_failed_renew_stays_due_until_a_verified_one() {
-    let mut lease = NativePollPlan::new();
-    lease.renew_succeeded(0.0);
-    assert_eq!(lease.next(10.0), PollKind::State);
-    assert_eq!(lease.next(20.0), PollKind::Renew);
+    let mut lease = PollPlan::default();
+    lease.renew_succeeded(secs(0.0));
+    assert_eq!(lease.next(secs(10.0)), Kind::State);
+    assert_eq!(lease.next(secs(20.0)), Kind::Renew);
     lease.renew_failed();
-    assert_eq!(lease.next(21.0), PollKind::Renew);
-    assert_eq!(lease.next(22.5), PollKind::Renew);
+    assert_eq!(lease.next(secs(21.0)), Kind::Renew);
+    assert_eq!(lease.next(secs(22.5)), Kind::Renew);
     lease.renew_failed();
-    assert_eq!(lease.next(25.0), PollKind::Renew);
-    lease.renew_succeeded(26.0);
-    assert_eq!(lease.next(30.0), PollKind::State);
-    assert_eq!(lease.next(46.0), PollKind::Renew);
-    assert_eq!(NativePollPlan::new().next(5.0), PollKind::Renew);
+    assert_eq!(lease.next(secs(25.0)), Kind::Renew);
+    lease.renew_succeeded(secs(26.0));
+    assert_eq!(lease.next(secs(30.0)), Kind::State);
+    assert_eq!(lease.next(secs(46.0)), Kind::Renew);
+    assert_eq!(PollPlan::default().next(secs(5.0)), Kind::Renew);
 }
 
 #[test]
 fn backoff_ignores_state_successes() {
-    let mut bo = NativeRenewSchedule::new(|| 0.5);
+    let mut bo = RenewSchedule::default();
     let busy = Outcome::Overloaded(None);
-    bo.next(
-        NativePollPlan::schedule_outcome(PollKind::Renew, busy),
+    next(
+        &mut bo,
+        PollPlan::schedule_outcome(Kind::Renew, busy),
         Pace::Watch,
     );
-    bo.next(
-        NativePollPlan::schedule_outcome(PollKind::Renew, busy),
+    next(
+        &mut bo,
+        PollPlan::schedule_outcome(Kind::Renew, busy),
         Pace::Watch,
     );
-    bo.next(
-        NativePollPlan::schedule_outcome(PollKind::State, Outcome::Success),
+    next(
+        &mut bo,
+        PollPlan::schedule_outcome(Kind::State, Outcome::Success),
         Pace::Watch,
     );
     assert_eq!(bo.failures(), 2);
-    bo.next(
-        NativePollPlan::schedule_outcome(PollKind::State, busy),
+    next(
+        &mut bo,
+        PollPlan::schedule_outcome(Kind::State, busy),
         Pace::Watch,
     );
     assert_eq!(bo.failures(), 3);
-    bo.next(
-        NativePollPlan::schedule_outcome(PollKind::Renew, Outcome::Success),
+    next(
+        &mut bo,
+        PollPlan::schedule_outcome(Kind::Renew, Outcome::Success),
         Pace::Watch,
     );
     assert_eq!(bo.failures(), 0);
-    assert_eq!(
-        NativePollPlan::schedule_outcome(PollKind::State, busy),
-        busy
-    );
+    assert_eq!(PollPlan::schedule_outcome(Kind::State, busy), busy);
 }
 
 #[test]
 fn schedule_intervals_and_jitter() {
-    let r = Cell::new(0.5);
-    let mut sch = NativeRenewSchedule::new(|| r.get());
-    assert_eq!(sch.interval(Pace::Renew), 20.0);
-    assert_eq!(sch.interval(Pace::Hold), 10.0);
-    assert_eq!(sch.interval(Pace::Watch), 5.0);
-    r.set(0.0);
-    let low = sch.interval(Pace::Renew);
-    assert_eq!(NativeRenewSchedule::new(|| 0.0).interval(Pace::Watch), 4.0);
-    r.set(1.0);
-    let high = sch.interval(Pace::Renew);
-    assert_eq!(NativeRenewSchedule::new(|| 1.0).interval(Pace::Watch), 6.0);
-    assert!((low - 16.0).abs() < 1e-9 && (high - 24.0).abs() < 1e-9);
+    assert!(close(interval(Pace::Renew, 0.5).unwrap(), 20.0));
+    assert!(close(interval(Pace::Hold, 0.5).unwrap(), 10.0));
+    assert!(close(interval(Pace::Watch, 0.5).unwrap(), 5.0));
+    assert!(close(interval(Pace::Renew, 0.0).unwrap(), 16.0));
+    assert!(close(interval(Pace::Watch, 0.0).unwrap(), 4.0));
+    assert!(close(interval(Pace::Renew, 1.0).unwrap(), 24.0));
+    assert!(close(interval(Pace::Watch, 1.0).unwrap(), 6.0));
     // 300 students: 60 questions a second, 15 of them renews, 45 read-only
-    assert_eq!(300.0 / WATCH_INTERVAL, 60.0);
-    assert_eq!(300.0 / RENEW_INTERVAL, 15.0);
+    assert_eq!(300.0 / WATCH_INTERVAL.as_secs_f64(), 60.0);
+    assert_eq!(300.0 / RENEW_INTERVAL.as_secs_f64(), 15.0);
 }
 
 #[test]
 fn schedule_backoff_sequence() {
-    let mut sch = NativeRenewSchedule::new(|| 0.5);
+    let mut sch = RenewSchedule::default();
     let over = Outcome::Overloaded(None);
-    let waits: Vec<f64> = (0..6).map(|_| sch.next(over, Pace::Renew)).collect();
+    let waits: Vec<f64> = (0..6)
+        .map(|_| next(&mut sch, over, Pace::Renew).as_secs_f64())
+        .collect();
     assert_eq!(waits, [1.5, 3.0, 6.0, 12.0, 22.5, 22.5]);
-    assert_eq!(sch.next(Outcome::Other, Pace::Renew), 20.0);
+    assert!(close(next(&mut sch, Outcome::Other, Pace::Renew), 20.0));
     assert_eq!(sch.failures(), 6);
-    assert_eq!(sch.next(Outcome::Success, Pace::Renew), 20.0);
+    assert!(close(next(&mut sch, Outcome::Success, Pace::Renew), 20.0));
     assert_eq!(sch.failures(), 0);
-    assert_eq!(sch.next(Outcome::Overloaded(Some(25.0)), Pace::Renew), 25.0);
-    assert_eq!(
-        sch.next(Outcome::Overloaded(Some(600.0)), Pace::Renew),
-        30.0
-    );
-    assert!(sch.next(Outcome::Overloaded(Some(0.5)), Pace::Renew) >= 3.0);
+    let retry = |s: &str| Outcome::Overloaded(RetryAfter::parse(s));
+    assert!(close(next(&mut sch, retry("25"), Pace::Renew), 25.0));
+    assert!(close(next(&mut sch, retry("600"), Pace::Renew), 30.0));
+    assert!(next(&mut sch, retry("0.5"), Pace::Renew) >= secs(3.0));
 }
 
 #[test]
 fn overload_classification_and_retry_after() {
-    assert!(NativeRenewSchedule::<fn() -> f64>::is_overloaded(
-        Some(429),
-        false
-    ));
-    assert!(NativeRenewSchedule::<fn() -> f64>::is_overloaded(
-        Some(503),
-        false
-    ));
-    assert!(NativeRenewSchedule::<fn() -> f64>::is_overloaded(
-        None, false
-    ));
-    assert!(NativeRenewSchedule::<fn() -> f64>::is_overloaded(
-        Some(200),
-        true
-    ));
-    assert!(!NativeRenewSchedule::<fn() -> f64>::is_overloaded(
-        Some(403),
-        false
-    ));
-    assert!(!NativeRenewSchedule::<fn() -> f64>::is_overloaded(
-        Some(409),
-        false
-    ));
-    type S = NativeRenewSchedule<fn() -> f64>;
-    assert_eq!(S::parse_retry_after(Some(" 12 ")), Some(12.0));
-    assert_eq!(S::parse_retry_after(Some("-1")), None);
-    assert_eq!(
-        S::parse_retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")),
-        None
-    );
-    assert_eq!(S::parse_retry_after(Some("NaN")), None);
-    assert_eq!(S::parse_retry_after(Some("inf")), None);
-    assert_eq!(S::parse_retry_after(None), None);
-    assert_eq!(S::policy_expiry(130, 100), 190);
-    assert_eq!(S::policy_expiry(300, 100), 300);
+    assert!(is_overloaded(Some(429), false));
+    assert!(is_overloaded(Some(503), false));
+    assert!(is_overloaded(None, false));
+    assert!(is_overloaded(Some(200), true));
+    assert!(!is_overloaded(Some(403), false));
+    assert!(!is_overloaded(Some(409), false));
+    assert_eq!(RetryAfter::parse(" 12 ").map(|r| r.seconds()), Some(12.0));
+    assert_eq!(RetryAfter::parse("-1"), None);
+    assert_eq!(RetryAfter::parse("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+    assert_eq!(RetryAfter::parse("NaN"), None);
+    assert_eq!(RetryAfter::parse("inf"), None);
+    let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
+    assert_eq!(policy_expiry(at(130), at(100)).unwrap(), at(190));
+    assert_eq!(policy_expiry(at(300), at(100)).unwrap(), at(300));
 }
 
 #[test]
 fn twenty_refused_requests_are_spread_over_four_minutes() {
-    let mut flood = NativeRenewSchedule::new(|| 0.0);
+    let mut flood = RenewSchedule::default();
     let total: f64 = (0..20)
-        .map(|_| flood.next(Outcome::Overloaded(None), Pace::Renew))
+        .map(|_| {
+            flood
+                .next(Outcome::Overloaded(None), Pace::Renew, 0.0)
+                .unwrap()
+                .as_secs_f64()
+        })
         .sum();
     assert!(total >= 240.0, "{total}");
 }
