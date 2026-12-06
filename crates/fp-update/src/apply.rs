@@ -1,0 +1,1200 @@
+//! Applying a staged update, the first-start health check and the rollback.
+//!
+//! ```text
+//! Staged --helper swaps--> Swapping --> Swapped --new app confirms--> Confirmed
+//!                                          |  (no confirmation within the timeout, the new app died,
+//!                                          |   or it was started too often without confirming)
+//!                                          +--------------------------------------> RolledBack
+//! ```
+//! The swap is two directory renames inside one volume (`current` -> `previous`, `staged\app` -> `current`), done by a
+//! copy of the app in `updater\` because a running app's own folder cannot be renamed. The journal makes every
+//! half-finished state recoverable; `previous` is deleted only after the new version confirmed itself healthy.
+
+use crate::cache;
+use crate::download::Sleeper;
+use crate::error::{Result, UpdateError};
+use crate::extract::{Manifest, verify_tree};
+use crate::fsutil::{
+    read_limited, remove_dir_all_if_exists, remove_file_if_exists, unix_now, write_atomic,
+};
+use crate::paths::{Layout, MAIN_EXE, WATCHDOG_EXE};
+use fp_core::update::{UpdateContext, is_newer};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The new version must confirm within this many polls of 500 ms (60 s).
+pub const HEALTH_POLLS: u32 = 120;
+pub const HEALTH_POLL: Duration = Duration::from_millis(500);
+pub const PARENT_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Starts of an unconfirmed new version before the next start rolls back instead.
+pub const MAX_UNCONFIRMED_STARTS: u32 = 2;
+/// An in-progress journal state younger than this means "the updater is working": do not start another app.
+pub const BUSY_SECONDS: u64 = 120;
+const RENAME_TRIES: u32 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Staged,
+    Swapping,
+    Swapped,
+    Confirmed,
+    #[serde(rename = "rolledback")]
+    RolledBack,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Journal {
+    pub state: State,
+    pub from: String,
+    pub to: String,
+    pub starts: u32,
+    pub updated: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Journal {
+    pub fn read(layout: &Layout) -> Option<Journal> {
+        let bytes = read_limited(&layout.journal(), 16 * 1024).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn write(&self, layout: &Layout) -> Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(|_| UpdateError::Journal("cannot encode"))?;
+        write_atomic(&layout.journal(), &bytes)?;
+        Ok(())
+    }
+
+    fn at(state: State, from: &str, to: &str, now: u64) -> Self {
+        Self {
+            state,
+            from: from.to_owned(),
+            to: to.to_owned(),
+            starts: 0,
+            updated: now,
+            reason: None,
+        }
+    }
+}
+
+/// Is an exam (or anything that forbids replacing the app) going on? The shell implements it from its own state; the
+/// helper process uses [`MarkerActivity`].
+pub trait ExamActivity {
+    fn context(&self) -> UpdateContext;
+}
+
+/// The lock markers written by the lock code (`locked.marker`, `prelock.marker` in the data folder). A marker means
+/// "locked": a stale one left by a crash blocks updating until the app has recovered it, which is the safe side.
+pub struct MarkerActivity {
+    pub data_dir: PathBuf,
+}
+
+impl ExamActivity for MarkerActivity {
+    fn context(&self) -> UpdateContext {
+        let locked = self.data_dir.join(crate::paths::LOCK_MARKER).exists()
+            || self.data_dir.join(crate::paths::PRELOCK_MARKER).exists();
+        UpdateContext {
+            installed: true,
+            locked,
+            exam_bound: false,
+            device_preview: false,
+        }
+    }
+}
+
+pub trait AppProcess {
+    fn has_exited(&mut self) -> bool;
+    fn kill(&mut self);
+}
+
+pub trait Launcher {
+    fn start_app(&self, exe: &Path, args: &[&str]) -> io::Result<Box<dyn AppProcess>>;
+    fn spawn_helper(&self, exe: &Path, args: &[String]) -> io::Result<()>;
+}
+
+pub trait ParentWaiter {
+    /// True when the process is gone (or never existed), false on timeout.
+    fn wait_exit(&self, pid: u32, timeout: Duration) -> bool;
+}
+
+fn rename_retry(from: &Path, to: &Path, sleeper: &dyn Sleeper) -> io::Result<()> {
+    let mut last = None;
+    for attempt in 0..RENAME_TRIES {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                if attempt + 1 < RENAME_TRIES {
+                    sleeper.sleep(Duration::from_millis(250));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::other("rename failed")))
+}
+
+fn copy_flat(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn staged_app_dir(layout: &Layout, version: &str) -> PathBuf {
+    layout.staged(version).join("app")
+}
+
+pub fn load_manifest(layout: &Layout, version: &str) -> Result<Manifest> {
+    let bytes = read_limited(
+        &layout.staged(version).join("manifest.json"),
+        4 * 1024 * 1024,
+    )
+    .map_err(|_| UpdateError::BadPackage("no staged manifest"))?;
+    let manifest: Manifest =
+        serde_json::from_slice(&bytes).map_err(|_| UpdateError::BadPackage("bad manifest"))?;
+    if manifest.version != version {
+        return Err(UpdateError::BadPackage("manifest version differs"));
+    }
+    Ok(manifest)
+}
+
+/// Shell side: check every gate, re-verify the staged files, journal the intent and start the helper. The caller
+/// exits right after `Ok` (with `fp_core::update::APPLY_ON_HOST_EXIT_CODE` when it runs on the exam desktop).
+pub fn begin_apply(
+    layout: &Layout,
+    staged_version: &str,
+    current_version: &str,
+    activity: &dyn ExamActivity,
+    launcher: &dyn Launcher,
+    own_pid: u32,
+    now: u64,
+) -> Result<()> {
+    activity
+        .context()
+        .may_install()
+        .map_err(UpdateError::Refused)?;
+    if !is_newer(staged_version, current_version) {
+        return Err(UpdateError::NotNewer);
+    }
+    let manifest = load_manifest(layout, staged_version)?;
+    verify_tree(&staged_app_dir(layout, staged_version), &manifest)?;
+    let helper_dir = layout.helper_dir();
+    remove_dir_all_if_exists(&helper_dir)?;
+    copy_flat(&layout.current(), &helper_dir)?;
+    Journal::at(State::Staged, current_version, staged_version, now).write(layout)?;
+    launcher.spawn_helper(
+        &helper_dir.join(MAIN_EXE),
+        &[
+            "--apply-update".to_owned(),
+            "--wait-pid".to_owned(),
+            own_pid.to_string(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Shell side, after [`startup_check`] said `RollbackNow`: start the helper in rollback mode, then exit.
+pub fn begin_rollback(layout: &Layout, launcher: &dyn Launcher, own_pid: u32) -> Result<()> {
+    let helper_dir = layout.helper_dir();
+    remove_dir_all_if_exists(&helper_dir)?;
+    // The helper must not run from `current\` (it is about to be renamed away): use the preserved copy of the app.
+    copy_flat(&layout.current(), &helper_dir)?;
+    launcher.spawn_helper(
+        &helper_dir.join(MAIN_EXE),
+        &[
+            "--rollback-update".to_owned(),
+            "--wait-pid".to_owned(),
+            own_pid.to_string(),
+        ],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupAction {
+    /// Normal start.
+    Proceed,
+    /// First start of a new version: run the health checks and call [`confirm_healthy`] when they pass.
+    ProceedFirstStart { version: String, attempt: u32 },
+    /// The new version failed to confirm in too many starts: call [`begin_rollback`] and exit.
+    RollbackNow,
+    /// The updater is working right now: do not start; try again in a few seconds.
+    UpdaterBusy,
+}
+
+/// Called by the app at the very start (before any window, before the lock code).
+pub fn startup_check(layout: &Layout, running_version: &str, now: u64) -> StartupAction {
+    let Some(mut journal) = Journal::read(layout) else {
+        return StartupAction::Proceed;
+    };
+    let fresh = now.saturating_sub(journal.updated) < BUSY_SECONDS;
+    match journal.state {
+        State::Confirmed | State::RolledBack => StartupAction::Proceed,
+        State::Staged | State::Swapping if fresh => StartupAction::UpdaterBusy,
+        State::Staged => StartupAction::Proceed,
+        State::Swapping => {
+            // The helper died in the middle of the swap long ago: put the folders back in a consistent state.
+            let _ = recover_interrupted(layout, now);
+            StartupAction::Proceed
+        }
+        State::Swapped => {
+            if running_version != journal.to {
+                return StartupAction::Proceed;
+            }
+            journal.starts += 1;
+            journal.updated = now;
+            if journal.starts > MAX_UNCONFIRMED_STARTS {
+                let _ = journal.write(layout);
+                return StartupAction::RollbackNow;
+            }
+            let attempt = journal.starts;
+            let _ = journal.write(layout);
+            StartupAction::ProceedFirstStart {
+                version: journal.to,
+                attempt,
+            }
+        }
+    }
+}
+
+/// What the first-start health check looks at. `webview2_present` comes from [`crate::webview2`].
+pub fn first_start_failures(layout: &Layout, webview2_present: bool) -> Vec<&'static str> {
+    let mut failures = Vec::new();
+    for exe in [MAIN_EXE, WATCHDOG_EXE] {
+        if !layout.current().join(exe).is_file() {
+            failures.push(if exe == MAIN_EXE {
+                "main exe missing"
+            } else {
+                "watchdog exe missing"
+            });
+        }
+    }
+    let probe = layout
+        .data_dir()
+        .join(format!(".health-{}", std::process::id()));
+    let writable = fs::create_dir_all(layout.data_dir())
+        .and_then(|()| fs::write(&probe, b"ok"))
+        .and_then(|()| fs::remove_file(&probe))
+        .is_ok();
+    if !writable {
+        failures.push("data folder not writable");
+    }
+    if !webview2_present {
+        failures.push("WebView2 runtime missing");
+    }
+    failures
+}
+
+/// The new version reports itself healthy. The helper (waiting for `health.ok`) then finishes; if the helper is gone,
+/// this removes `previous` itself.
+pub fn confirm_healthy(layout: &Layout, version: &str, now: u64) -> Result<()> {
+    let Some(mut journal) = Journal::read(layout) else {
+        return Ok(());
+    };
+    if journal.state != State::Swapped || journal.to != version {
+        return Ok(());
+    }
+    write_atomic(&layout.health_file(), version.as_bytes())?;
+    journal.state = State::Confirmed;
+    journal.updated = now;
+    journal.write(layout)?;
+    let _ = remove_dir_all_if_exists(&layout.previous());
+    let _ = remove_dir_all_if_exists(&layout.staging());
+    Ok(())
+}
+
+/// Restore folders after a helper that died between its two renames. Idempotent.
+pub fn recover_interrupted(layout: &Layout, now: u64) -> Result<()> {
+    let Some(journal) = Journal::read(layout) else {
+        return Ok(());
+    };
+    if journal.state != State::Swapping {
+        return Ok(());
+    }
+    let (current, previous) = (layout.current(), layout.previous());
+    let staged_app = staged_app_dir(layout, &journal.to);
+    if !current.exists() && previous.exists() {
+        // between the two renames: the old version is in `previous`
+        fs::rename(&previous, &current)?;
+        Journal {
+            state: State::Staged,
+            updated: now,
+            ..journal
+        }
+        .write(layout)?;
+    } else if current.exists() && previous.exists() && !staged_app.exists() {
+        // both renames happened: the new version is in place and still unconfirmed
+        Journal {
+            state: State::Swapped,
+            starts: 0,
+            updated: now,
+            ..journal
+        }
+        .write(layout)?;
+    } else {
+        Journal {
+            state: State::Staged,
+            updated: now,
+            ..journal
+        }
+        .write(layout)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Swapped and the new version confirmed itself.
+    Applied { version: String },
+    /// Rolled back to the old version (reason for the log).
+    RolledBack {
+        version: String,
+        reason: &'static str,
+    },
+    /// The app that spawned the helper did not exit in time; nothing was changed.
+    ParentStillRunning,
+    /// An exam started meanwhile: nothing was changed, the old app was started again.
+    RefusedLocked,
+    /// No pending update.
+    Nothing,
+}
+
+pub struct Services<'a> {
+    pub launcher: &'a dyn Launcher,
+    pub waiter: &'a dyn ParentWaiter,
+    pub activity: &'a dyn ExamActivity,
+    pub sleeper: &'a dyn Sleeper,
+}
+
+fn restore_after_failed_swap(layout: &Layout, sleeper: &dyn Sleeper) {
+    // `previous` exists and `current` does not: put the old version back.
+    if layout.previous().exists() && !layout.current().exists() {
+        let _ = rename_retry(&layout.previous(), &layout.current(), sleeper);
+    }
+}
+
+/// `current` -> `previous`, staged `app` -> `current`. On failure of the second rename the first is undone.
+pub fn swap(layout: &Layout, to: &str, sleeper: &dyn Sleeper) -> Result<()> {
+    let (current, previous) = (layout.current(), layout.previous());
+    let staged_app = staged_app_dir(layout, to);
+    remove_dir_all_if_exists(&previous)?;
+    rename_retry(&current, &previous, sleeper)?;
+    if let Err(error) = rename_retry(&staged_app, &current, sleeper) {
+        restore_after_failed_swap(layout, sleeper);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// `current` (the failed new version) is thrown away and `previous` comes back.
+pub fn swap_back(layout: &Layout, sleeper: &dyn Sleeper) -> Result<()> {
+    let current = layout.current();
+    let previous = layout.previous();
+    if !previous.exists() {
+        return Err(UpdateError::Journal("nothing to roll back to"));
+    }
+    if current.exists() {
+        let failed = layout.root().join("failed");
+        remove_dir_all_if_exists(&failed)?;
+        rename_retry(&current, &failed, sleeper)?;
+        if let Err(error) = rename_retry(&previous, &current, sleeper) {
+            let _ = rename_retry(&failed, &current, sleeper);
+            return Err(error.into());
+        }
+        let _ = remove_dir_all_if_exists(&failed);
+    } else {
+        rename_retry(&previous, &current, sleeper)?;
+    }
+    Ok(())
+}
+
+fn roll_back(
+    layout: &Layout,
+    services: &Services<'_>,
+    mut journal: Journal,
+    reason: &'static str,
+    child: Option<&mut Box<dyn AppProcess>>,
+    now: u64,
+) -> Result<Outcome> {
+    if let Some(child) = child {
+        child.kill();
+    }
+    swap_back(layout, services.sleeper)?;
+    cache::add_rejected(&layout.update_state(), &journal.to);
+    journal.state = State::RolledBack;
+    journal.updated = now;
+    journal.reason = Some(reason.to_owned());
+    journal.write(layout)?;
+    let _ = remove_dir_all_if_exists(&layout.staging());
+    let _ = remove_file_if_exists(&layout.health_file());
+    let _ = services
+        .launcher
+        .start_app(&layout.main_exe(), &["--after-rollback"]);
+    Ok(Outcome::RolledBack {
+        version: journal.to,
+        reason,
+    })
+}
+
+/// Nothing was changed: forget the pending update (the staged files stay for a later try) and start the installed
+/// version again, which must not find a "the updater is busy" journal.
+fn abandon(layout: &Layout, services: &Services<'_>) {
+    let _ = remove_file_if_exists(&layout.journal());
+    let _ = services.launcher.start_app(&layout.main_exe(), &[]);
+}
+
+/// The helper process: swap, start the new version, wait for its health confirmation, roll back when it does not come.
+pub fn run_apply(
+    layout: &Layout,
+    services: &Services<'_>,
+    wait_pid: u32,
+    now: &dyn Fn() -> u64,
+) -> Result<Outcome> {
+    let _ = recover_interrupted(layout, now());
+    let Some(mut journal) = Journal::read(layout) else {
+        return Ok(Outcome::Nothing);
+    };
+    if journal.state != State::Staged {
+        return Ok(Outcome::Nothing);
+    }
+    if wait_pid != 0 && !services.waiter.wait_exit(wait_pid, PARENT_EXIT_TIMEOUT) {
+        return Ok(Outcome::ParentStillRunning);
+    }
+    if services.activity.context().may_install().is_err() {
+        abandon(layout, services);
+        return Ok(Outcome::RefusedLocked);
+    }
+    let verified = load_manifest(layout, &journal.to)
+        .and_then(|m| verify_tree(&staged_app_dir(layout, &journal.to), &m));
+    if let Err(error) = verified {
+        let _ = remove_dir_all_if_exists(&layout.staged(&journal.to));
+        abandon(layout, services);
+        return Err(error);
+    }
+    journal.state = State::Swapping;
+    journal.updated = now();
+    journal.write(layout)?;
+    let _ = remove_file_if_exists(&layout.health_file());
+    if let Err(error) = swap(layout, &journal.to, services.sleeper) {
+        abandon(layout, services);
+        return Err(error);
+    }
+    journal.state = State::Swapped;
+    journal.starts = 0;
+    journal.updated = now();
+    journal.write(layout)?;
+    let mut child = match services
+        .launcher
+        .start_app(&layout.main_exe(), &["--first-start", &journal.to])
+    {
+        Ok(child) => child,
+        Err(_) => {
+            return roll_back(
+                layout,
+                services,
+                journal,
+                "new version did not start",
+                None,
+                now(),
+            );
+        }
+    };
+    for _ in 0..HEALTH_POLLS {
+        let confirmed = read_limited(&layout.health_file(), 256)
+            .is_ok_and(|b| String::from_utf8_lossy(&b).trim() == journal.to);
+        if confirmed {
+            let _ = remove_dir_all_if_exists(&layout.previous());
+            let _ = remove_dir_all_if_exists(&layout.staging());
+            if let Some(mut j) = Journal::read(layout)
+                && j.state != State::Confirmed
+            {
+                j.state = State::Confirmed;
+                j.updated = now();
+                j.write(layout)?;
+            }
+            return Ok(Outcome::Applied {
+                version: journal.to,
+            });
+        }
+        if child.has_exited() {
+            // it may have confirmed and then been closed by the student
+            let confirmed = Journal::read(layout).is_some_and(|j| j.state == State::Confirmed);
+            if confirmed {
+                return Ok(Outcome::Applied {
+                    version: journal.to,
+                });
+            }
+            return roll_back(
+                layout,
+                services,
+                journal,
+                "new version exited before confirming",
+                Some(&mut child),
+                now(),
+            );
+        }
+        services.sleeper.sleep(HEALTH_POLL);
+    }
+    roll_back(
+        layout,
+        services,
+        journal,
+        "no health confirmation in time",
+        Some(&mut child),
+        now(),
+    )
+}
+
+/// The helper in rollback mode (the app asked for it after too many unconfirmed starts).
+pub fn run_rollback(
+    layout: &Layout,
+    services: &Services<'_>,
+    wait_pid: u32,
+    now: &dyn Fn() -> u64,
+) -> Result<Outcome> {
+    let Some(journal) = Journal::read(layout) else {
+        return Ok(Outcome::Nothing);
+    };
+    if journal.state != State::Swapped {
+        return Ok(Outcome::Nothing);
+    }
+    if wait_pid != 0 && !services.waiter.wait_exit(wait_pid, PARENT_EXIT_TIMEOUT) {
+        return Ok(Outcome::ParentStillRunning);
+    }
+    roll_back(
+        layout,
+        services,
+        journal,
+        "new version failed to confirm in repeated starts",
+        None,
+        now(),
+    )
+}
+
+pub fn current_unix() -> u64 {
+    unix_now()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::download::mock::NoSleep;
+    use crate::extract::{Expected, Source, extract};
+    use crate::paths::test_layout;
+    use crate::testutil::TempDir;
+    use std::cell::{Cell, RefCell};
+    use std::io::Cursor;
+    use std::rc::Rc;
+
+    struct Fx {
+        _t: TempDir,
+        layout: Layout,
+    }
+
+    /// An installed 1.0.0 with `current\` and a staged 1.1.0.
+    fn fixture() -> Fx {
+        let t = TempDir::new("apply");
+        let layout = test_layout(t.path());
+        fs::create_dir_all(layout.current()).unwrap();
+        fs::write(layout.main_exe(), b"old shell").unwrap();
+        fs::write(layout.current().join(WATCHDOG_EXE), b"old dog").unwrap();
+        stage_version(&layout, "1.1.0");
+        Fx { _t: t, layout }
+    }
+
+    fn stage_version(layout: &Layout, v: &str) {
+        let bytes = crate::extract::fixtures::nupkg(
+            v,
+            &[
+                (
+                    "lib/app/FairPlay.Shell.exe",
+                    format!("new shell {v}").as_bytes(),
+                ),
+                ("lib/app/FairPlay.Watchdog.exe", b"new dog"),
+            ],
+        );
+        let app = staged_app_dir(layout, v);
+        let manifest = extract(
+            Cursor::new(bytes),
+            Source::Nupkg,
+            &Expected {
+                version: v,
+                main_exe: MAIN_EXE,
+            },
+            &app,
+        )
+        .unwrap();
+        write_atomic(
+            &layout.staged(v).join("manifest.json"),
+            &serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    struct Free;
+    impl ExamActivity for Free {
+        fn context(&self) -> UpdateContext {
+            UpdateContext {
+                installed: true,
+                ..Default::default()
+            }
+        }
+    }
+    struct Busy(UpdateContext);
+    impl ExamActivity for Busy {
+        fn context(&self) -> UpdateContext {
+            self.0
+        }
+    }
+
+    struct Gone;
+    impl ParentWaiter for Gone {
+        fn wait_exit(&self, _: u32, _: Duration) -> bool {
+            true
+        }
+    }
+    struct Stuck;
+    impl ParentWaiter for Stuck {
+        fn wait_exit(&self, _: u32, _: Duration) -> bool {
+            false
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Behavior {
+        Confirms,
+        Silent,
+        Dies,
+        WontStart,
+    }
+
+    struct FakeProc {
+        exited: Rc<Cell<bool>>,
+        killed: Rc<Cell<bool>>,
+        dies: bool,
+    }
+    impl AppProcess for FakeProc {
+        fn has_exited(&mut self) -> bool {
+            self.dies || self.exited.get()
+        }
+        fn kill(&mut self) {
+            self.killed.set(true);
+        }
+    }
+
+    struct FakeLauncher {
+        layout: Layout,
+        behavior: Behavior,
+        started: RefCell<Vec<(String, Vec<String>)>>,
+        helpers: RefCell<Vec<Vec<String>>>,
+        killed: Rc<Cell<bool>>,
+    }
+    impl FakeLauncher {
+        fn new(layout: &Layout, behavior: Behavior) -> Self {
+            Self {
+                layout: layout.clone(),
+                behavior,
+                started: Default::default(),
+                helpers: Default::default(),
+                killed: Default::default(),
+            }
+        }
+    }
+    impl Launcher for FakeLauncher {
+        fn start_app(&self, exe: &Path, args: &[&str]) -> io::Result<Box<dyn AppProcess>> {
+            let content = fs::read_to_string(exe).unwrap_or_default();
+            self.started
+                .borrow_mut()
+                .push((content, args.iter().map(|s| s.to_string()).collect()));
+            if self.behavior == Behavior::WontStart && args.first() == Some(&"--first-start") {
+                return Err(io::Error::other("cannot start"));
+            }
+            if self.behavior == Behavior::Confirms && args.first() == Some(&"--first-start") {
+                // the new app confirms through the real API, like the shell would
+                confirm_healthy(&self.layout, args[1], 1000).unwrap();
+            }
+            Ok(Box::new(FakeProc {
+                exited: Rc::new(Cell::new(false)),
+                killed: self.killed.clone(),
+                dies: self.behavior == Behavior::Dies && args.first() == Some(&"--first-start"),
+            }))
+        }
+        fn spawn_helper(&self, exe: &Path, args: &[String]) -> io::Result<()> {
+            assert!(exe.starts_with(self.layout.helper_dir()));
+            self.helpers.borrow_mut().push(args.to_vec());
+            Ok(())
+        }
+    }
+
+    fn services<'a>(
+        l: &'a FakeLauncher,
+        w: &'a dyn ParentWaiter,
+        a: &'a dyn ExamActivity,
+    ) -> Services<'a> {
+        Services {
+            launcher: l,
+            waiter: w,
+            activity: a,
+            sleeper: &NoSleep,
+        }
+    }
+
+    fn begin(fx: &Fx, activity: &dyn ExamActivity) -> (Result<()>, FakeLauncher) {
+        let l = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+        let r = begin_apply(&fx.layout, "1.1.0", "1.0.0", activity, &l, 4242, 100);
+        (r, l)
+    }
+
+    fn read(p: PathBuf) -> String {
+        fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn begin_apply_journals_copies_the_helper_and_spawns_it() {
+        let fx = fixture();
+        let (r, l) = begin(&fx, &Free);
+        r.unwrap();
+        let j = Journal::read(&fx.layout).unwrap();
+        assert_eq!(
+            (j.state, j.from.as_str(), j.to.as_str()),
+            (State::Staged, "1.0.0", "1.1.0")
+        );
+        assert_eq!(read(fx.layout.helper_dir().join(MAIN_EXE)), "old shell");
+        assert_eq!(
+            l.helpers.borrow()[0],
+            ["--apply-update", "--wait-pid", "4242"]
+        );
+        // nothing is swapped yet
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+    }
+
+    #[test]
+    fn begin_apply_is_refused_while_locked_bound_or_previewing() {
+        let fx = fixture();
+        for ctx in [
+            UpdateContext {
+                installed: true,
+                locked: true,
+                ..Default::default()
+            },
+            UpdateContext {
+                installed: true,
+                exam_bound: true,
+                ..Default::default()
+            },
+            UpdateContext {
+                installed: true,
+                device_preview: true,
+                ..Default::default()
+            },
+        ] {
+            let (r, l) = begin(&fx, &Busy(ctx));
+            assert!(matches!(
+                r,
+                Err(UpdateError::Refused(fp_core::update::Refusal::Locked))
+            ));
+            assert!(l.helpers.borrow().is_empty());
+        }
+        let (r, _) = begin(&fx, &Busy(UpdateContext::default()));
+        assert!(matches!(
+            r,
+            Err(UpdateError::Refused(fp_core::update::Refusal::NotInstalled))
+        ));
+        assert!(Journal::read(&fx.layout).is_none());
+    }
+
+    #[test]
+    fn begin_apply_refuses_downgrades_and_tampered_staging() {
+        let fx = fixture();
+        let l = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+        assert!(matches!(
+            begin_apply(&fx.layout, "1.1.0", "1.1.0", &Free, &l, 1, 0),
+            Err(UpdateError::NotNewer)
+        ));
+        assert!(matches!(
+            begin_apply(&fx.layout, "1.1.0", "2.0.0", &Free, &l, 1, 0),
+            Err(UpdateError::NotNewer)
+        ));
+        fs::write(staged_app_dir(&fx.layout, "1.1.0").join(MAIN_EXE), b"evil").unwrap();
+        assert!(matches!(
+            begin_apply(&fx.layout, "1.1.0", "1.0.0", &Free, &l, 1, 0),
+            Err(UpdateError::BadPackage(_))
+        ));
+        assert!(l.helpers.borrow().is_empty());
+    }
+
+    #[test]
+    fn helper_swaps_starts_the_new_app_and_confirms() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        let l = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+        let out = run_apply(&fx.layout, &services(&l, &Gone, &Free), 4242, &|| 200).unwrap();
+        assert_eq!(
+            out,
+            Outcome::Applied {
+                version: "1.1.0".into()
+            }
+        );
+        assert_eq!(read(fx.layout.main_exe()), "new shell 1.1.0");
+        assert!(!fx.layout.previous().exists());
+        assert!(!fx.layout.staging().exists());
+        assert_eq!(Journal::read(&fx.layout).unwrap().state, State::Confirmed);
+        assert_eq!(l.started.borrow()[0].1, ["--first-start", "1.1.0"]);
+    }
+
+    #[test]
+    fn silent_new_version_is_rolled_back_killed_and_remembered() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        let l = FakeLauncher::new(&fx.layout, Behavior::Silent);
+        let out = run_apply(&fx.layout, &services(&l, &Gone, &Free), 4242, &|| 200).unwrap();
+        assert!(matches!(
+            out,
+            Outcome::RolledBack {
+                reason: "no health confirmation in time",
+                ..
+            }
+        ));
+        assert!(l.killed.get());
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert!(!fx.layout.previous().exists());
+        assert_eq!(Journal::read(&fx.layout).unwrap().state, State::RolledBack);
+        assert_eq!(cache::read_rejected(&fx.layout.update_state()), ["1.1.0"]);
+        // the old app was relaunched
+        assert_eq!(l.started.borrow().last().unwrap().1, ["--after-rollback"]);
+    }
+
+    #[test]
+    fn a_new_version_that_dies_at_once_is_rolled_back_without_waiting_the_full_timeout() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        let l = FakeLauncher::new(&fx.layout, Behavior::Dies);
+        let slept = Cell::new(0u32);
+        struct Count<'a>(&'a Cell<u32>);
+        impl Sleeper for Count<'_> {
+            fn sleep(&self, _: Duration) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let c = Count(&slept);
+        let s = Services {
+            launcher: &l,
+            waiter: &Gone,
+            activity: &Free,
+            sleeper: &c,
+        };
+        let out = run_apply(&fx.layout, &s, 4242, &|| 200).unwrap();
+        assert!(matches!(
+            out,
+            Outcome::RolledBack {
+                reason: "new version exited before confirming",
+                ..
+            }
+        ));
+        assert!(slept.get() < 5);
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+    }
+
+    #[test]
+    fn a_new_version_that_cannot_start_is_rolled_back() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        let l = FakeLauncher::new(&fx.layout, Behavior::WontStart);
+        let out = run_apply(&fx.layout, &services(&l, &Gone, &Free), 4242, &|| 200).unwrap();
+        assert!(matches!(
+            out,
+            Outcome::RolledBack {
+                reason: "new version did not start",
+                ..
+            }
+        ));
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+    }
+
+    #[test]
+    fn nothing_changes_when_the_parent_stays_or_an_exam_started() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        let l = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+        assert_eq!(
+            run_apply(&fx.layout, &services(&l, &Stuck, &Free), 4242, &|| 200).unwrap(),
+            Outcome::ParentStillRunning
+        );
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        let locked = Busy(UpdateContext {
+            installed: true,
+            locked: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            run_apply(&fx.layout, &services(&l, &Gone, &locked), 4242, &|| 200).unwrap(),
+            Outcome::RefusedLocked
+        );
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        // the old app is started again and does not find a "busy" journal
+        assert!(Journal::read(&fx.layout).is_none());
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 201),
+            StartupAction::Proceed
+        );
+        assert!(
+            l.started
+                .borrow()
+                .iter()
+                .any(|(c, a)| c == "old shell" && a.is_empty())
+        );
+    }
+
+    #[test]
+    fn marker_files_count_as_locked() {
+        let t = TempDir::new("marker");
+        let probe = MarkerActivity {
+            data_dir: t.path().to_path_buf(),
+        };
+        assert!(probe.context().may_install().is_ok());
+        fs::write(t.path().join("locked.marker"), b"{}").unwrap();
+        assert!(probe.context().may_install().is_err());
+        fs::remove_file(t.path().join("locked.marker")).unwrap();
+        fs::write(t.path().join("prelock.marker"), b"{}").unwrap();
+        assert!(probe.context().may_install().is_err());
+    }
+
+    #[test]
+    fn tampering_after_begin_is_caught_by_the_helper() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        fs::write(
+            staged_app_dir(&fx.layout, "1.1.0").join(WATCHDOG_EXE),
+            b"swapped by malware",
+        )
+        .unwrap();
+        let l = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+        assert!(run_apply(&fx.layout, &services(&l, &Gone, &Free), 1, &|| 200).is_err());
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert!(!fx.layout.staged("1.1.0").exists());
+    }
+
+    #[test]
+    fn startup_check_counts_unconfirmed_starts_then_demands_a_rollback() {
+        let fx = fixture();
+        Journal {
+            state: State::Swapped,
+            from: "1.0.0".into(),
+            to: "1.1.0".into(),
+            starts: 0,
+            updated: 0,
+            reason: None,
+        }
+        .write(&fx.layout)
+        .unwrap();
+        assert_eq!(
+            startup_check(&fx.layout, "1.1.0", 10),
+            StartupAction::ProceedFirstStart {
+                version: "1.1.0".into(),
+                attempt: 1
+            }
+        );
+        assert_eq!(
+            startup_check(&fx.layout, "1.1.0", 11),
+            StartupAction::ProceedFirstStart {
+                version: "1.1.0".into(),
+                attempt: 2
+            }
+        );
+        assert_eq!(
+            startup_check(&fx.layout, "1.1.0", 12),
+            StartupAction::RollbackNow
+        );
+        // a different running version (a dev build) is left alone
+        assert_eq!(
+            startup_check(&fx.layout, "9.9.9", 13),
+            StartupAction::Proceed
+        );
+    }
+
+    #[test]
+    fn confirming_ends_the_first_start_and_removes_previous() {
+        let fx = fixture();
+        fs::create_dir_all(fx.layout.previous()).unwrap();
+        Journal {
+            state: State::Swapped,
+            from: "1.0.0".into(),
+            to: "1.1.0".into(),
+            starts: 1,
+            updated: 0,
+            reason: None,
+        }
+        .write(&fx.layout)
+        .unwrap();
+        confirm_healthy(&fx.layout, "1.0.5", 5).unwrap(); // wrong version: ignored
+        assert_eq!(Journal::read(&fx.layout).unwrap().state, State::Swapped);
+        confirm_healthy(&fx.layout, "1.1.0", 5).unwrap();
+        assert_eq!(Journal::read(&fx.layout).unwrap().state, State::Confirmed);
+        assert!(!fx.layout.previous().exists());
+        assert_eq!(
+            startup_check(&fx.layout, "1.1.0", 6),
+            StartupAction::Proceed
+        );
+    }
+
+    #[test]
+    fn repeated_failed_starts_roll_back_through_the_helper() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        let l = FakeLauncher::new(&fx.layout, Behavior::Silent);
+        // swap manually then make the new version crash on every start
+        let out = run_apply(&fx.layout, &services(&l, &Gone, &Free), 1, &|| 200).unwrap();
+        assert!(matches!(out, Outcome::RolledBack { .. }));
+        // set up the other path: Swapped journal + previous present, helper in rollback mode
+        let fx = fixture();
+        fs::create_dir_all(fx.layout.previous()).unwrap();
+        fs::write(fx.layout.previous().join(MAIN_EXE), b"old shell").unwrap();
+        fs::write(fx.layout.main_exe(), b"broken new").unwrap();
+        Journal {
+            state: State::Swapped,
+            from: "1.0.0".into(),
+            to: "1.1.0".into(),
+            starts: 3,
+            updated: 0,
+            reason: None,
+        }
+        .write(&fx.layout)
+        .unwrap();
+        let l = FakeLauncher::new(&fx.layout, Behavior::Silent);
+        begin_rollback(&fx.layout, &l, 77).unwrap();
+        assert_eq!(
+            l.helpers.borrow()[0],
+            ["--rollback-update", "--wait-pid", "77"]
+        );
+        let out = run_rollback(&fx.layout, &services(&l, &Gone, &Free), 77, &|| 300).unwrap();
+        assert!(matches!(out, Outcome::RolledBack { .. }));
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert_eq!(cache::read_rejected(&fx.layout.update_state()), ["1.1.0"]);
+    }
+
+    #[test]
+    fn a_failed_second_rename_puts_the_old_version_back() {
+        let fx = fixture();
+        fs::remove_dir_all(staged_app_dir(&fx.layout, "1.1.0")).unwrap(); // second rename will fail
+        assert!(swap(&fx.layout, "1.1.0", &NoSleep).is_err());
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert!(!fx.layout.previous().exists());
+    }
+
+    #[test]
+    fn interrupted_swaps_recover() {
+        // between the renames: current missing, previous holds the old version
+        let fx = fixture();
+        Journal {
+            state: State::Swapping,
+            from: "1.0.0".into(),
+            to: "1.1.0".into(),
+            starts: 0,
+            updated: 0,
+            reason: None,
+        }
+        .write(&fx.layout)
+        .unwrap();
+        fs::rename(fx.layout.current(), fx.layout.previous()).unwrap();
+        recover_interrupted(&fx.layout, 9).unwrap();
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert_eq!(Journal::read(&fx.layout).unwrap().state, State::Staged);
+        // after both renames: new version is in current, still unconfirmed
+        let fx = fixture();
+        Journal {
+            state: State::Swapping,
+            from: "1.0.0".into(),
+            to: "1.1.0".into(),
+            starts: 0,
+            updated: 0,
+            reason: None,
+        }
+        .write(&fx.layout)
+        .unwrap();
+        swap(&fx.layout, "1.1.0", &NoSleep).unwrap();
+        recover_interrupted(&fx.layout, 9).unwrap();
+        assert_eq!(Journal::read(&fx.layout).unwrap().state, State::Swapped);
+        // before the first rename
+        let fx = fixture();
+        Journal {
+            state: State::Swapping,
+            from: "1.0.0".into(),
+            to: "1.1.0".into(),
+            starts: 0,
+            updated: 0,
+            reason: None,
+        }
+        .write(&fx.layout)
+        .unwrap();
+        recover_interrupted(&fx.layout, 9).unwrap();
+        assert_eq!(Journal::read(&fx.layout).unwrap().state, State::Staged);
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+    }
+
+    #[test]
+    fn startup_waits_for_a_fresh_updater_and_recovers_a_stale_one() {
+        let fx = fixture();
+        Journal {
+            state: State::Swapping,
+            from: "1.0.0".into(),
+            to: "1.1.0".into(),
+            starts: 0,
+            updated: 1000,
+            reason: None,
+        }
+        .write(&fx.layout)
+        .unwrap();
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 1010),
+            StartupAction::UpdaterBusy
+        );
+        fs::rename(fx.layout.current(), fx.layout.previous()).unwrap();
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 1000 + BUSY_SECONDS + 1),
+            StartupAction::Proceed
+        );
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        // a stale Staged journal does not block the app forever
+        Journal {
+            state: State::Staged,
+            from: "1.0.0".into(),
+            to: "1.1.0".into(),
+            starts: 0,
+            updated: 1000,
+            reason: None,
+        }
+        .write(&fx.layout)
+        .unwrap();
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 1010),
+            StartupAction::UpdaterBusy
+        );
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 5000),
+            StartupAction::Proceed
+        );
+    }
+
+    #[test]
+    fn first_start_failures_name_what_is_wrong() {
+        let fx = fixture();
+        assert!(first_start_failures(&fx.layout, true).is_empty());
+        assert_eq!(
+            first_start_failures(&fx.layout, false),
+            ["WebView2 runtime missing"]
+        );
+        fs::remove_file(fx.layout.current().join(WATCHDOG_EXE)).unwrap();
+        assert_eq!(
+            first_start_failures(&fx.layout, true),
+            ["watchdog exe missing"]
+        );
+    }
+}
