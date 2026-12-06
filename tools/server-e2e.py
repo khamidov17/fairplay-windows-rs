@@ -118,7 +118,7 @@ class Driver:
 
 
 class Fixture:
-    def __init__(self, source, harness, folder, scheme, students=()):
+    def __init__(self, source, harness, folder, scheme, students=(), env_extra=None):
         if not isinstance(students, (tuple, list)) or len(students) > 16:
             raise ValueError("invalid fixture student list")
         seen = {"owner"}
@@ -148,6 +148,7 @@ class Fixture:
         self.base = f"{scheme}://127.0.0.1:{port}"
         env = {
             "PATH": os.defpath,
+            **({"SYSTEMROOT": os.environ["SYSTEMROOT"]} if "SYSTEMROOT" in os.environ else {}),
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",
             "DATABASE_URL": f"sqlite+aiosqlite:///{folder / 'test.db'}",
@@ -174,6 +175,7 @@ class Fixture:
             "FAIRPLAY_APP_UPDATE_PACKAGES_WINDOWS": json.dumps({"FairPlay.Exam-0.9.0-full.nupkg": "cd" * 32}),
             "FP_TEST_PORT": str(port),
         }
+        env.update(env_extra or {})
         context = None
         if scheme == "https":
             key, cert = tls_files(folder)

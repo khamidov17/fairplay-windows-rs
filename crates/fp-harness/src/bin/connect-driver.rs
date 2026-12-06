@@ -114,6 +114,9 @@ enum Command {
     StoreFailure {
         enabled: bool,
     },
+    /// The pending leave records exactly as the coordinator holds them, for a harness that persists them across a
+    /// simulated restart and hands them back through `init`.
+    ExportPending,
     Abandon {
         wall_seconds: i64,
         now_ms: u64,
@@ -337,6 +340,16 @@ impl Driver {
                 Ok(
                     json!({"phase":format!("{:?}",session.phase()),"generation":session.generation(),"decision":decision,"allowed":session.allowed(),"reentry":session.reentry(),"pending_count":count}),
                 )
+            }
+            Command::ExportPending => {
+                let pending = self
+                    .store
+                    .0
+                    .lock()
+                    .map_err(|_| SessionError::Store(StoreError::Unavailable))?
+                    .pending
+                    .clone();
+                Ok(json!({"pending":pending}))
             }
             Command::StoreFailure { enabled } => {
                 self.store
