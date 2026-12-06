@@ -107,16 +107,38 @@ struct IdleStream {
 
 impl Read for IdleStream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.stop.is_stopped() {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "stopped"));
+        // Wait in short slices: a shutdown from another thread does not reliably wake a blocked read on Windows,
+        // so the stop flag is polled between slices. The idle limit applies to the whole wait.
+        let started = std::time::Instant::now();
+        loop {
+            if self.stop.is_stopped() {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "stopped"));
+            }
+            let left = IDLE_TIMEOUT.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "idle timeout"));
+            }
+            self.socket
+                .set_read_timeout(Some(left.min(Duration::from_millis(100))))?;
+            match self.socket.read(out) {
+                Ok(n) => {
+                    // A shutdown by the stop handle can surface as a clean end of stream.
+                    if self.stop.is_stopped() {
+                        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "stopped"));
+                    }
+                    return Ok(n);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        self.socket.set_read_timeout(Some(IDLE_TIMEOUT))?;
-        let got = self.socket.read(out);
-        // A shutdown by the stop handle can surface as a clean end of stream; report it as an interruption.
-        if self.stop.is_stopped() {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "stopped"));
-        }
-        got
     }
 }
 
