@@ -413,7 +413,12 @@ mod tests {
         assert_eq!(store.restore_legacy_with(&mut backend), Ok(true));
         assert_eq!(backend.values, [true, false, true]);
         assert!(!store.legacy.exists());
-        for bytes in [b"{ nope".as_slice(), b"null", b"{}", br#"{"Sticky":true,"Filter":0,"Toggle":0}"#] {
+        for bytes in [
+            b"{ nope".as_slice(),
+            b"null",
+            b"{}",
+            br#"{"Sticky":true,"Filter":0,"Toggle":0}"#,
+        ] {
             std::fs::write(&store.legacy, bytes).unwrap();
             let sets = backend.sets;
             assert_eq!(store.restore_legacy_with(&mut backend), Err(Error::Invalid));

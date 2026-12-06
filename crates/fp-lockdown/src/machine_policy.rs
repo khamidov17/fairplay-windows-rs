@@ -244,10 +244,12 @@ mod tests {
         let path = directory.join(FILE_NAME);
         let status = std::process::Command::new("cmd.exe")
             .args(["/D", "/C", "mklink", "/J"])
-            .arg(&path).arg(&target)
+            .arg(&path)
+            .arg(&target)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status().unwrap();
+            .status()
+            .unwrap();
         assert!(status.success());
         std::fs::remove_dir(&target).unwrap();
         assert!(!path.exists());
