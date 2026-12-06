@@ -56,6 +56,7 @@ class AppDriver(shared.Driver):
         self.requests = []
         self.tamper = None
         self.toolbar = None
+        self.navigation_targets = {}
 
     def call(self, command, **fields):
         self.process.stdin.write(json.dumps({"command": command, "wall_ms": self.fixture.ts(), **fields}) + "\n")
@@ -72,6 +73,11 @@ class AppDriver(shared.Driver):
                 for command in answer.get("commands", []):
                     if command["kind"] == "toolbar":
                         self.toolbar = command.copy()
+                    elif command["kind"] == "navigate":
+                        self.navigation_targets[command["view"]] = command["url"]
+                    elif command["kind"] == "close":
+                        self.navigation_targets.pop(command["view"], None)
+                answer["navigation_targets"] = self.navigation_targets.copy()
                 answer["toolbar_state"] = self.toolbar
                 return answer
             if answer.get("kind") != "http":
@@ -268,6 +274,12 @@ class AppFixture(managed.ManagedFixture):
         self.app()
         key, page = "/site-exam/app_student", "/student/participation"
         start, end = int(time.time()) - 60, int(time.time()) + 600
+        times = {"key": key, "starts_at": datetime.fromtimestamp(start, timezone.utc).isoformat(), "ends_at": datetime.fromtimestamp(end, timezone.utc).isoformat(), "source": "site", "allow": ["docs.python.org", "duke.box.com"]}
+        self.check("site ping declares per-exam reference websites for App", self.site_call("ping", {"times": [times]})[0] == 200)
+
+        def reference_sources(result):
+            targets = result["navigation_targets"]
+            return {targets[view["id"]] for view in result["views"] if view["kind"] == "ConnectExam" and targets.get(view["id"], "").startswith("https://") and not targets[view["id"]].startswith(self.origin + "/")}
 
         def begin(until):
             challenge = declared_challenge(self.kid, self.secret, self.origin, key, page, start, until)
@@ -290,24 +302,29 @@ class AppFixture(managed.ManagedFixture):
         locked = begin(end)
         first = created()
         self.check("site-declared App attempt starts without a teacher switch and locks", first["status"] == 201 and first["body"]["deadline"] == end and locked["locked"] and locked["owner"] == "Some(Connect)")
+        print("REFERENCE EVIDENCE " + json.dumps({"allowed": first["body"].get("allowed"), "views": [{"id": v["id"], "kind": v["kind"], "ready": v["ready"]} for v in locked["views"]], "references": sorted(reference_sources(locked)), "opens": [c for c in locked["commands"] if c["kind"] == "open"]}), flush=True)
+        self.check("signed allowed websites open separate App reference views", {"https://docs.python.org/", "https://duke.app.box.com/"}.issubset(reference_sources(locked)))
         session = redeem(locked)
         self.check("site-declared connector records App attempt progress", self.site_call("progress", session)[0] == 200)
         progressed = self.driver.call("tick", millis=6000)
-        self.check("App consumes signed site-declared progress with its personal clock", progressed["locked"] and self.driver.response("/state")["body"]["state"] == "progress" and 0 < connect_clock(progressed) <= 600)
+        self.check("App consumes signed site-declared progress and shows elapsed lock time", progressed["locked"] and self.driver.response("/state")["body"]["state"] == "progress" and connect_clock(progressed) == 6 and progressed["connect_deadline"] == end)
         later = end + 1800
         status, extended = self.site_call("extend", {**session, "end": datetime.fromtimestamp(later, timezone.utc).isoformat()})
         self.check("site-declared connector grants additional time to the open App attempt", status == 200 and extended["extended"])
+        self.check("site ping changes the signed App reference list", self.site_call("ping", {"times": [{**times, "allow": ["reference.example.org"]}]})[0] == 200)
         self.driver.tamper = "/state"
         refused = self.driver.call("tick", millis=6000)
-        self.check("App refuses tampered deadline-extension proof and retains the earlier clock", refused["locked"] and self.driver.tamper is None and 0 < connect_clock(refused) <= 600)
+        self.check("App refuses tampered deadline-extension proof while elapsed time advances", refused["locked"] and self.driver.tamper is None and connect_clock(refused) == 12 and refused["connect_deadline"] == end)
+        self.check("tampered signed allowed list cannot replace App reference tabs", {"https://docs.python.org/", "https://duke.app.box.com/"}.issubset(reference_sources(refused)) and "https://reference.example.org/" not in reference_sources(refused))
         updated = self.driver.call("tick", millis=6000)
         state = self.driver.response("/state")["body"]
         updated = self.driver.call("tick", millis=1)
-        self.check("App accepts the signed extended deadline into its actual toolbar clock", updated["locked"] and state["deadline"] == later and state["state"] == "progress" and 2300 < connect_clock(updated) <= 2400)
+        self.check("App accepts signed extended deadline without changing elapsed lock time", updated["locked"] and state["deadline"] == later and state["state"] == "progress" and updated["connect_deadline"] == later and connect_clock(updated) == 18)
+        self.check("fresh signed allowed list replaces revoked App reference views", "https://reference.example.org/" in reference_sources(updated) and not {"https://docs.python.org/", "https://duke.app.box.com/"}.intersection(reference_sources(updated)))
         status, shorter = self.site_call("extend", {**session, "end": datetime.fromtimestamp(end, timezone.utc).isoformat()})
         self.check("a shorter site-declared end cannot shorten the App attempt deadline", status == 200 and not shorter["extended"] and shorter["deadline"] == extended["deadline"])
         unchanged = self.driver.call("tick", millis=6000)
-        self.check("App retains the extended personal clock after a shorter request", unchanged["locked"] and self.driver.response("/state")["body"]["deadline"] == later and 2300 < connect_clock(unchanged) <= 2400)
+        self.check("App retains extended deadline and elapsed time after a shorter request", unchanged["locked"] and self.driver.response("/state")["body"]["deadline"] == later and unchanged["connect_deadline"] == later and connect_clock(unchanged) == 24)
         submission = {**session, "source": "site", "event_id": secrets.token_hex(16), "at": datetime.now(timezone.utc).isoformat()}
         self.check("site-authoritative hand-in submits the progressed App attempt", self.site_call("submitted", submission)[0] == 200)
         self.driver.tamper = "/state"
@@ -315,6 +332,7 @@ class AppFixture(managed.ManagedFixture):
         self.check("site-authoritative hand-in still requires a valid signed App state", refused["locked"] and self.driver.tamper is None)
         released = self.driver.call("tick", millis=6000)
         self.check("signed site-authoritative hand-in releases the actual App owner", not released["locked"] and released["owner"] == "None" and self.driver.response("/state")["body"]["state"] == "submitted")
+        self.check("signed release closes App reference views", not reference_sources(released))
         status, terminal = self.site_call("extend", {**session, "end": datetime.fromtimestamp(later + 600, timezone.utc).isoformat()})
         self.check("additional time does not reopen an already submitted App attempt", status == 200 and not terminal["extended"])
         cleaned = self.driver.call("tick", millis=60_001)

@@ -163,8 +163,11 @@ impl App {
         };
         self.srv.unlock_busy = true;
         let id = request.id;
+        let generation = self.lock_generation();
         self.srv_http(request.request, move |app, result| {
-            app.server_hand_in_done(id, result, notify)
+            if app.lock_generation() == generation && app.lock_owner() == Some(LockOwner::Managed) {
+                app.server_hand_in_done(id, result, notify);
+            }
         });
     }
 

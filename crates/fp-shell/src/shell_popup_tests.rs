@@ -20,8 +20,8 @@ impl PanePolicy for Policy {
             NavVerdict::cancel()
         }
     }
-    fn frame_navigation(&mut self, _: &NavInfo) -> bool {
-        false
+    fn frame_navigation(&mut self, nav: &NavInfo) -> bool {
+        Url::parse(&nav.url).is_ok_and(|url| url.origin().ascii_serialization() == self.origin)
     }
     fn new_window(&mut self, url: &str, _: bool, source: Option<&str>) -> PopupVerdict {
         let safe = |raw: &str| {
@@ -242,6 +242,7 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     pump_until("parent navigation", || {
         source(&parent_pane) == format!("{origin}/parent")
     });
+    exercise_connect_reference_profiles(&shell, &rules, &origin);
     exercise_panel_controls(&shell, &parent, &rules);
     exercise_draft_capture_and_recovery(&parent_pane, &origin);
     exercise_all_profile_cookie_cleanup(&parent_pane);
@@ -859,4 +860,215 @@ fn exercise_panel_controls(shell: &Rc<Shell>, parent: &Rc<View>, rules: &Rules) 
         );
     }
     shell.application_toolbar(fp_app::api::ToolbarState::default());
+}
+
+fn exercise_connect_reference_profiles(shell: &Rc<Shell>, rules: &Rules, origin: &str) {
+    let make = |id, profile| ViewSpec {
+        id,
+        kind: ViewKind::ConnectExam,
+        title: "Connect reference fixture".into(),
+        first_url: Some(format!("{origin}/reference")),
+        site_name: String::new(),
+        rules: rules.clone(),
+        profile,
+    };
+    shell.open_view(make(700, ProfileKind::Private));
+    shell.open_view_with_visibility(make(701, ProfileKind::SharedPrivate { owner: 700 }), false);
+    pump_until("Connect reference controllers", || {
+        [700, 701].iter().all(|id| {
+            shell
+                .view_by_brain(*id)
+                .and_then(|view| view.main_pane())
+                .is_some_and(|pane| source(&pane) == format!("{origin}/reference"))
+        })
+    });
+    let owner = shell.view_by_brain(700).unwrap();
+    let reference = shell.view_by_brain(701).unwrap();
+    assert!(!reference.state.borrow().shown);
+    let main = owner.main_pane().unwrap();
+    let child = reference.main_pane().unwrap();
+    assert_eq!(
+        evaluate(
+            &main,
+            "localStorage.setItem('connect-reference','shared'); true"
+        ),
+        true
+    );
+    assert_eq!(
+        evaluate(&child, "localStorage.getItem('connect-reference')"),
+        "shared"
+    );
+    shell.show_view(&reference);
+    shell.application_toolbar(fp_app::api::ToolbarState {
+        can_back: true,
+        can_forward: true,
+        ..Default::default()
+    });
+    assert!(!child.can_go_back() && !child.can_go_forward());
+    for tool in [Tool::Back, Tool::Forward] {
+        assert!(!unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(
+                reference.button(tool).unwrap(),
+            )
+            .as_bool()
+        });
+    }
+    for pane in [&main, &child] {
+        assert_eq!(
+            evaluate(
+                pane,
+                "['contextmenu','copy','cut','paste','dragstart','dragenter','dragover','drop'].every(n=>!document.dispatchEvent(new Event(n,{bubbles:true,cancelable:true})))"
+            ),
+            true
+        );
+        assert_eq!(
+            evaluate(
+                pane,
+                "['copy','cut','paste','insertfrompaste'].every(n=>document.execCommand(n)===false)"
+            ),
+            true
+        );
+        assert_eq!(
+            evaluate(
+                pane,
+                "navigator.clipboard ? ['read','readText','write','writeText'].every(n=>Object.getOwnPropertyDescriptor(navigator.clipboard,n).configurable===false) : true"
+            ),
+            true
+        );
+    }
+    for pane in [&main, &child] {
+        assert_eq!(
+            evaluate(
+                pane,
+                "['insertFromPaste','insertFromDrop','insertFromPasteAsQuotation','deleteByCut','insertFromYank'].every(n=>!document.dispatchEvent(new InputEvent('beforeinput',{inputType:n,bubbles:true,cancelable:true}))) && document.dispatchEvent(new InputEvent('beforeinput',{inputType:'insertText',bubbles:true,cancelable:true}))"
+            ),
+            true
+        );
+        assert_eq!(
+            evaluate(
+                pane,
+                "Object.getOwnPropertyDescriptor(Navigator.prototype,'clipboard').configurable===false && navigator.clipboard.dispatchEvent(new Event('change'))===false"
+            ),
+            true
+        );
+        assert_eq!(
+            evaluate(
+                pane,
+                "window.clipboardDenied=false; Promise.all(['read','readText','write','writeText'].map(n=>navigator.clipboard[n]().then(()=>false,e=>e.name==='NotAllowedError'))).then(r=>window.clipboardDenied=r.every(Boolean)); true"
+            ),
+            true
+        );
+        pump_until("Connect clipboard API refusal", || {
+            evaluate(pane, "window.clipboardDenied") == true
+        });
+    }
+    assert_eq!(
+        evaluate(
+            &child,
+            "var f=document.createElement('iframe'); f.id='clipboard-frame'; f.src='/clipboard-frame'; document.body.appendChild(f); true"
+        ),
+        true
+    );
+    pump_until("Connect clipboard frame", || {
+        evaluate(
+            &child,
+            "!!document.getElementById('clipboard-frame').contentDocument && document.getElementById('clipboard-frame').contentDocument.title==='Popup fixture'",
+        ) == true
+    });
+    assert_eq!(
+        evaluate(
+            &child,
+            "var f=document.getElementById('clipboard-frame'); var d=f.contentDocument; ['contextmenu','copy','cut','paste','dragstart','dragenter','dragover','drop'].every(n=>!d.dispatchEvent(new Event(n,{bubbles:true,cancelable:true}))) && ['copy','cut','paste','insertfrompaste'].every(n=>d.execCommand(n)===false) && ['insertFromPaste','insertFromDrop','insertFromPasteAsQuotation','deleteByCut','insertFromYank'].every(n=>!d.dispatchEvent(new f.contentWindow.InputEvent('beforeinput',{inputType:n,bubbles:true,cancelable:true}))) && Object.getOwnPropertyDescriptor(f.contentWindow.Navigator.prototype,'clipboard').configurable===false"
+        ),
+        true
+    );
+    for pane in [&main, &child] {
+        assert_eq!(
+            evaluate(
+                pane,
+                "HTMLInputElement.prototype.click.toString().includes('[native code]') && (!HTMLInputElement.prototype.showPicker || HTMLInputElement.prototype.showPicker.toString().includes('[native code]')) && typeof window.__fairplayFiles==='undefined'"
+            ),
+            true
+        );
+        assert_eq!(
+            evaluate(
+                pane,
+                "var upload=document.createElement('input'); upload.type='file'; document.body.appendChild(upload); upload.dispatchEvent(new Event('click',{bubbles:true,cancelable:true}))"
+            ),
+            true
+        );
+        assert_eq!(
+            evaluate(
+                pane,
+                "window.fileApisDenied=false; Promise.all(['showOpenFilePicker','showSaveFilePicker','showDirectoryPicker'].map(n=>window[n]().then(()=>false,e=>e.name==='SecurityError'))).then(r=>window.fileApisDenied=r.every(Boolean)); window.print()===undefined"
+            ),
+            true
+        );
+        pump_until("Connect file system API refusal", || {
+            evaluate(pane, "window.fileApisDenied") == true
+        });
+    }
+    assert_eq!(
+        evaluate(
+            &child,
+            "var w=document.getElementById('clipboard-frame').contentWindow; w.HTMLInputElement.prototype.click.toString().includes('[native code]') && typeof w.__fairplayFiles==='undefined' && w.print()===undefined"
+        ),
+        true
+    );
+    let history_buttons = |view: &Rc<View>, pane: &Rc<Pane>| {
+        for (tool, expected) in [
+            (Tool::Back, pane.can_go_back()),
+            (Tool::Forward, pane.can_go_forward()),
+        ] {
+            let button = view.button(tool).unwrap();
+            assert_eq!(
+                unsafe {
+                    windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(button).as_bool()
+                },
+                expected
+            );
+        }
+    };
+    shell.show_view(&reference);
+    shell.application_toolbar(fp_app::api::ToolbarState {
+        can_back: true,
+        can_forward: true,
+        ..Default::default()
+    });
+    history_buttons(&reference, &child);
+    child.navigate(&format!("{origin}/reference-next")).unwrap();
+    pump_until("reference history next", || {
+        source(&child) == format!("{origin}/reference-next") && child.can_go_back()
+    });
+    shell.application_toolbar(fp_app::api::ToolbarState::default());
+    history_buttons(&reference, &child);
+    history_buttons(&owner, &main);
+    shell.show_view(&reference);
+    shell.application_toolbar(fp_app::api::ToolbarState {
+        can_back: false,
+        can_forward: true,
+        ..Default::default()
+    });
+    history_buttons(&reference, &child);
+    child.go_back();
+    pump_until("reference history back", || {
+        source(&child) == format!("{origin}/reference") && child.can_go_forward()
+    });
+    shell.application_toolbar(fp_app::api::ToolbarState::default());
+    history_buttons(&reference, &child);
+    shell.remove_view(&reference, true);
+    assert_eq!(
+        evaluate(&main, "localStorage.getItem('connect-reference')"),
+        "shared"
+    );
+    shell.open_view(make(702, ProfileKind::SharedPrivate { owner: 700 }));
+    shell.remove_view(&owner, true);
+    pump_until("Connect owner closes pending reference", || {
+        shell.pending_controllers.get() == 0
+    });
+    assert!(shell.view_by_brain(702).is_none());
+    assert!(main.core().is_none());
+    pump_until("Connect owner profile wipe", || main.data_cleared());
+    shell.open_view(make(703, ProfileKind::SharedPrivate { owner: 700 }));
+    assert!(shell.view_by_brain(703).is_none());
 }

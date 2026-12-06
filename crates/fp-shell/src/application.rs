@@ -235,6 +235,18 @@ struct ApplicationPolicy {
     main_target: Option<String>,
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn pane_document_scripts(policy: &dyn PanePolicy, connect_exam: bool) -> Vec<String> {
+    if connect_exam {
+        vec![
+            include_str!("connect_page.js").to_owned(),
+            include_str!("connect_clipboard.js").to_owned(),
+        ]
+    } else {
+        policy.document_scripts()
+    }
+}
+
 impl PanePolicy for ApplicationPolicy {
     fn download(&mut self, url: &str, name: &str, total: i64) -> api::DownloadDecision {
         self.host.download_starting(self.view, url, name, total)
@@ -367,5 +379,49 @@ impl PanePolicy for ApplicationPolicy {
             url: url.into(),
             http_status,
         });
+    }
+}
+
+#[cfg(test)]
+mod script_tests {
+    use super::*;
+
+    struct ManagedFiles(std::cell::Cell<bool>);
+    impl PanePolicy for ManagedFiles {
+        fn navigation(&mut self, _: &NavInfo) -> NavVerdict {
+            NavVerdict::cancel()
+        }
+        fn frame_navigation(&mut self, _: &NavInfo) -> bool {
+            false
+        }
+        fn new_window(&mut self, _: &str, _: bool, _: Option<&str>) -> PopupVerdict {
+            PopupVerdict::Refuse { notice: None }
+        }
+        fn document_scripts(&self) -> Vec<String> {
+            self.0.set(true);
+            vec![fp_modes::file_access::guard_script(
+                "https://server.example",
+                "post",
+            )]
+        }
+    }
+
+    #[test]
+    fn connect_keeps_upload_inputs_and_refuses_printing_and_filesystem_apis() {
+        let policy = ManagedFiles(std::cell::Cell::new(false));
+        let scripts = pane_document_scripts(&policy, true);
+        assert!(!policy.0.get());
+        assert_eq!(scripts[0], include_str!("connect_page.js"));
+        assert_eq!(scripts[1], include_str!("connect_clipboard.js"));
+        assert!(
+            scripts
+                .iter()
+                .all(|script| !script.contains("HTMLInputElement.prototype"))
+        );
+        assert_eq!(
+            pane_document_scripts(&policy, false),
+            policy.document_scripts()
+        );
+        assert!(policy.0.get());
     }
 }

@@ -7,10 +7,6 @@ use std::path::Path;
 #[cfg(not(windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(crate) fn present(path: &Path) -> bool {
-    !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
-}
-
 #[cfg(not(windows))]
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 

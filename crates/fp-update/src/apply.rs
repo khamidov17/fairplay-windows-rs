@@ -65,11 +65,59 @@ impl Journal {
     }
 
     pub fn load(layout: &Layout) -> Result<Option<Journal>> {
-        let bytes = match read_limited(&layout.journal(), 16 * 1024) {
-            Ok(bytes) => bytes,
+        let path = layout.journal();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(UpdateError::Journal("journal is not a regular file"));
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+                FILE_SHARE_READ,
+            };
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(UpdateError::Journal("journal is a reparse point"));
+            }
+            options
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        }
+        let file = options.open(path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() {
+            return Err(UpdateError::Journal("journal is not a regular file"));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if opened.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+            {
+                return Err(UpdateError::Journal("journal is a reparse point"));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.dev() != opened.dev() || metadata.ino() != opened.ino() {
+                return Err(UpdateError::Journal("journal changed while opening"));
+            }
+        }
+        let mut bytes = Vec::new();
+        use std::io::Read;
+        file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 16 * 1024 {
+            return Err(UpdateError::Journal("journal is too large"));
+        }
         let journal: Self =
             serde_json::from_slice(&bytes).map_err(|_| UpdateError::Journal("invalid journal"))?;
         journal.validate()?;
@@ -579,6 +627,18 @@ pub fn swap_back(layout: &Layout, sleeper: &dyn Sleeper) -> Result<()> {
     Ok(())
 }
 
+fn bound_swapped_journal(layout: &Layout, expected: &Journal) -> Result<Journal> {
+    let current =
+        Journal::load(layout)?.ok_or(UpdateError::Journal("update journal disappeared"))?;
+    if current.from != expected.from
+        || current.to != expected.to
+        || !matches!(current.state, State::Swapped | State::Confirmed)
+    {
+        return Err(UpdateError::Journal("update journal authority changed"));
+    }
+    Ok(current)
+}
+
 fn roll_back(
     layout: &Layout,
     services: &Services<'_>,
@@ -590,8 +650,24 @@ fn roll_back(
     if services.activity.context().may_install().is_err() {
         return Ok(Outcome::RefusedLocked);
     }
+    journal = bound_swapped_journal(layout, &journal)?;
+    if journal.state == State::Confirmed {
+        return Ok(Outcome::Applied {
+            version: journal.to,
+        });
+    }
+    let child_was_stopped = child.is_some();
     if let Some(child) = child {
         child.kill();
+    }
+    journal = bound_swapped_journal(layout, &journal)?;
+    if journal.state == State::Confirmed {
+        if child_was_stopped {
+            services.launcher.start_app(&layout.main_exe(), &[])?;
+        }
+        return Ok(Outcome::Applied {
+            version: journal.to,
+        });
     }
     journal.state = State::RollingBack;
     journal.updated = now;
@@ -660,7 +736,7 @@ pub fn run_apply(
     journal.state = State::Swapping;
     journal.updated = now();
     journal.write(layout)?;
-    let _ = remove_file_if_exists(&layout.health_file());
+    remove_file_if_exists(&layout.health_file())?;
     swap(layout, &journal.to, services.sleeper)?;
     journal.state = State::Swapped;
     journal.starts = 0;
@@ -683,30 +759,24 @@ pub fn run_apply(
         }
     };
     for _ in 0..HEALTH_POLLS {
-        let confirmed = read_limited(&layout.health_file(), 256)
-            .is_ok_and(|b| String::from_utf8_lossy(&b).trim() == journal.to);
+        let mut current = bound_swapped_journal(layout, &journal)?;
+        let confirmed = current.state == State::Confirmed
+            || read_limited(&layout.health_file(), 256)
+                .is_ok_and(|b| String::from_utf8_lossy(&b).trim() == journal.to);
         if confirmed {
+            if current.state != State::Confirmed {
+                crate::install::record_updated_version(layout, &current.to, now())?;
+                current.state = State::Confirmed;
+                current.updated = now();
+                current.write(layout)?;
+            }
             let _ = remove_dir_all_if_exists(&layout.previous());
             let _ = remove_dir_all_if_exists(&layout.staging());
-            if let Some(mut j) = Journal::read(layout)
-                && j.state != State::Confirmed
-            {
-                j.state = State::Confirmed;
-                j.updated = now();
-                j.write(layout)?;
-            }
             return Ok(Outcome::Applied {
                 version: journal.to,
             });
         }
         if child.has_exited() {
-            // it may have confirmed and then been closed by the student
-            let confirmed = Journal::read(layout).is_some_and(|j| j.state == State::Confirmed);
-            if confirmed {
-                return Ok(Outcome::Applied {
-                    version: journal.to,
-                });
-            }
             return roll_back(
                 layout,
                 services,
@@ -970,6 +1040,265 @@ mod tests {
 
     fn read(p: PathBuf) -> String {
         fs::read_to_string(p).unwrap()
+    }
+
+    #[derive(Clone, Copy)]
+    enum JournalFault {
+        Corrupt,
+        Missing,
+        OtherVersion,
+        OtherState,
+    }
+
+    fn damage_journal(layout: &Layout, fault: JournalFault) {
+        match fault {
+            JournalFault::Corrupt => fs::write(layout.journal(), b"broken authority").unwrap(),
+            JournalFault::Missing => fs::remove_file(layout.journal()).unwrap(),
+            JournalFault::OtherVersion => Journal::at(State::Swapped, "9.0.0", "9.1.0", 300)
+                .write(layout)
+                .unwrap(),
+            JournalFault::OtherState => Journal::at(State::RollingBack, "1.0.0", "1.1.0", 300)
+                .write(layout)
+                .unwrap(),
+        }
+    }
+
+    struct FaultLauncher {
+        layout: Layout,
+        fault: JournalFault,
+        on_exit: bool,
+    }
+    struct FaultProcess {
+        layout: Layout,
+        fault: JournalFault,
+        on_exit: bool,
+    }
+    impl AppProcess for FaultProcess {
+        fn has_exited(&mut self) -> bool {
+            if self.on_exit {
+                damage_journal(&self.layout, self.fault);
+            }
+            true
+        }
+        fn kill(&mut self) {
+            panic!("damaged journal must not authorize rollback");
+        }
+    }
+    impl Launcher for FaultLauncher {
+        fn start_app(&self, _: &Path, _: &[&str]) -> io::Result<Box<dyn AppProcess>> {
+            if !self.on_exit {
+                fs::write(self.layout.health_file(), b"1.1.0").unwrap();
+                damage_journal(&self.layout, self.fault);
+            }
+            Ok(Box::new(FaultProcess {
+                layout: self.layout.clone(),
+                fault: self.fault,
+                on_exit: self.on_exit,
+            }))
+        }
+        fn spawn_helper(&self, _: &Path, _: &[String]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn health_and_child_exit_never_erase_damaged_or_replaced_journal_authority() {
+        for on_exit in [false, true] {
+            for fault in [
+                JournalFault::Corrupt,
+                JournalFault::Missing,
+                JournalFault::OtherVersion,
+                JournalFault::OtherState,
+            ] {
+                let fx = fixture();
+                begin(&fx, &Free).0.unwrap();
+                let launcher = FaultLauncher {
+                    layout: fx.layout.clone(),
+                    fault,
+                    on_exit,
+                };
+                let services = Services {
+                    launcher: &launcher,
+                    waiter: &Gone,
+                    activity: &Free,
+                    sleeper: &NoSleep,
+                };
+                assert!(run_apply(&fx.layout, &services, 0, &|| 200).is_err());
+                assert_eq!(read(fx.layout.previous().join(MAIN_EXE)), "old shell");
+                assert_eq!(read(fx.layout.main_exe()), "new shell 1.1.0");
+                assert!(fx.layout.staging().exists());
+                match fault {
+                    JournalFault::Corrupt => {
+                        assert_eq!(fs::read(fx.layout.journal()).unwrap(), b"broken authority")
+                    }
+                    JournalFault::Missing => assert!(!fx.layout.journal().exists()),
+                    JournalFault::OtherVersion => {
+                        assert_eq!(Journal::load(&fx.layout).unwrap().unwrap().to, "9.1.0")
+                    }
+                    JournalFault::OtherState => assert_eq!(
+                        Journal::load(&fx.layout).unwrap().unwrap().state,
+                        State::RollingBack
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn confirmation_racing_child_termination_keeps_new_version_and_relaunches_it() {
+        struct ConfirmsOnKill(Layout);
+        impl AppProcess for ConfirmsOnKill {
+            fn has_exited(&mut self) -> bool {
+                false
+            }
+            fn kill(&mut self) {
+                confirm_healthy(&self.0, "1.1.0", 300).unwrap();
+            }
+        }
+        let fx = fixture();
+        swap(&fx.layout, "1.1.0", &NoSleep).unwrap();
+        let journal = Journal::at(State::Swapped, "1.0.0", "1.1.0", 200);
+        journal.write(&fx.layout).unwrap();
+        let launcher = FakeLauncher::new(&fx.layout, Behavior::Silent);
+        let mut child: Box<dyn AppProcess> = Box::new(ConfirmsOnKill(fx.layout.clone()));
+        assert_eq!(
+            roll_back(
+                &fx.layout,
+                &services(&launcher, &Gone, &Free),
+                journal,
+                "timeout",
+                Some(&mut child),
+                300
+            )
+            .unwrap(),
+            Outcome::Applied {
+                version: "1.1.0".into()
+            }
+        );
+        assert_eq!(read(fx.layout.main_exe()), "new shell 1.1.0");
+        assert_eq!(
+            Journal::load(&fx.layout).unwrap().unwrap().state,
+            State::Confirmed
+        );
+        assert_eq!(launcher.started.borrow().len(), 1);
+        assert!(launcher.started.borrow()[0].1.is_empty());
+        assert!(cache::read_rejected(&fx.layout.update_state()).is_empty());
+    }
+
+    #[test]
+    fn uncleared_health_marker_refuses_swap_and_preserves_recovery_evidence() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        fs::create_dir_all(fx.layout.health_file()).unwrap();
+        let launcher = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+        assert!(run_apply(&fx.layout, &services(&launcher, &Gone, &Free), 0, &|| 200).is_err());
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert_eq!(
+            Journal::load(&fx.layout).unwrap().unwrap().state,
+            State::Swapping
+        );
+        assert!(fx.layout.health_file().is_dir());
+        assert!(launcher.started.borrow().is_empty());
+    }
+
+    #[test]
+    fn journal_directory_is_present_and_blocks_startup() {
+        let fx = fixture();
+        fs::create_dir_all(fx.layout.journal()).unwrap();
+        assert!(Journal::load(&fx.layout).is_err());
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 200),
+            StartupAction::UpdaterBusy
+        );
+        assert!(fx.layout.journal().is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_and_dangling_journal_links_are_not_absent_authority() {
+        use std::os::unix::fs::symlink;
+        let fx = fixture();
+        let outside = fx.layout.root().join("other-journal");
+        symlink(&outside, fx.layout.journal()).unwrap();
+        for live in [false, true] {
+            if live {
+                fs::write(
+                    &outside,
+                    serde_json::to_vec(&Journal::at(State::Swapped, "1.0.0", "1.1.0", 100))
+                        .unwrap(),
+                )
+                .unwrap();
+            }
+            assert!(Journal::load(&fx.layout).is_err());
+            assert_eq!(
+                startup_check(&fx.layout, "1.0.0", 200),
+                StartupAction::UpdaterBusy
+            );
+            assert!(
+                fs::symlink_metadata(fx.layout.journal())
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_journal_reads_allow_atomic_health_and_startup_replacements() {
+        let fx = fixture();
+        Journal::at(State::Swapped, "1.0.0", "1.1.0", 100)
+            .write(&fx.layout)
+            .unwrap();
+        let layout = fx.layout.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let reader_barrier = barrier.clone();
+        let reader = std::thread::spawn(move || {
+            reader_barrier.wait();
+            for _ in 0..200 {
+                let journal = Journal::load(&layout).unwrap().unwrap();
+                assert_eq!(journal.to, "1.1.0");
+                assert!(matches!(journal.state, State::Swapped | State::Confirmed));
+            }
+        });
+        barrier.wait();
+        for starts in 0..100 {
+            let mut journal =
+                Journal::at(State::Swapped, "1.0.0", "1.1.0", 100 + u64::from(starts));
+            journal.starts = starts;
+            journal.write(&fx.layout).unwrap();
+        }
+        confirm_healthy(&fx.layout, "1.1.0", 300).unwrap();
+        reader.join().unwrap();
+        assert_eq!(
+            Journal::load(&fx.layout).unwrap().unwrap().state,
+            State::Confirmed
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn journal_junction_is_not_followed_or_treated_as_absent() {
+        let fx = fixture();
+        let outside = fx.layout.root().join("other-journal");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("evidence"), b"preserve").unwrap();
+        let result = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(fx.layout.journal())
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert!(Journal::load(&fx.layout).is_err());
+        fs::remove_file(outside.join("evidence")).unwrap();
+        fs::remove_dir(&outside).unwrap();
+        assert!(Journal::load(&fx.layout).is_err());
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 200),
+            StartupAction::UpdaterBusy
+        );
+        fs::remove_dir(fx.layout.journal()).unwrap();
     }
 
     struct BecomesLocked(Cell<bool>);

@@ -555,6 +555,10 @@ impl Shell {
         if self.stopping.get() {
             return;
         }
+        if spec.params.view < DIALOG_BASE && self.view_by_key(spec.params.view).is_none() {
+            done(self, Err(Error::from(E_FAIL)));
+            return;
+        }
         let id = self.next_pane.get();
         self.next_pane.set(id + 1);
         let popup_profile = self.view_by_key(spec.params.view).and_then(|view| {
@@ -563,6 +567,18 @@ impl Shell {
                 .get(&view.brain_id)
                 .map(|popup| popup.profile.clone())
         });
+        let borrowed_owner = self
+            .view_by_key(spec.params.view)
+            .and_then(|view| view.state.borrow().borrowed_private_owner);
+        let borrowed_profile = borrowed_owner
+            .and_then(|owner| self.view_by_key(owner))
+            .filter(|owner| !owner.state.borrow().closing)
+            .and_then(|owner| owner.state.borrow().private_profile.clone());
+        if borrowed_owner.is_some() && borrowed_profile.is_none() {
+            done(self, Err(Error::from(E_FAIL)));
+            return;
+        }
+        let popup_profile = popup_profile.or(borrowed_profile);
         let private_owner = spec.params.private && popup_profile.is_none();
         let profile = if let Some(profile) = popup_profile {
             profile
@@ -580,6 +596,9 @@ impl Shell {
         {
             done(self, Err(Error::from(E_FAIL)));
             return;
+        }
+        if private_owner && let Some(view) = self.view_by_key(spec.params.view) {
+            view.state.borrow_mut().private_profile = Some(profile.clone());
         }
         let private = spec.params.private;
         let slot = Rc::new(RefCell::new(Some((spec, done))));
@@ -853,6 +872,7 @@ impl Shell {
                 },
                 messages: messages_for(view.kind),
                 private: !view.state.borrow().shared_profile,
+                block_clipboard: view.kind == ViewKind::ConnectExam,
             },
             policy,
             profile: if view.state.borrow().shared_profile {
@@ -1044,6 +1064,7 @@ impl Shell {
         }
         view.state.borrow_mut().shown = true;
         self.layout();
+        self.update_history_buttons(view);
         if let Some(pane) = view.active_pane() {
             pane.focus();
         }
@@ -1056,6 +1077,7 @@ impl Shell {
 
     fn remove_view(self: &Rc<Self>, view: &Rc<View>, wipe: bool) {
         view.state.borrow_mut().closing = true;
+        let wipe = wipe && view.state.borrow().borrowed_private_owner.is_none();
         let children: Vec<_> = self
             .popup_parents
             .borrow()
@@ -1587,6 +1609,9 @@ impl Shell {
             }
         }
         self.layout();
+        if let Some(view) = self.top_view() {
+            self.update_history_buttons(&view);
+        }
     }
 
     fn application_command(self: &Rc<Self>, command: fp_app::api::UiCommand) {
@@ -2156,10 +2181,32 @@ impl Shell {
     }
 
     fn open_view_with_visibility(self: &Rc<Self>, spec: ViewSpec, show: bool) {
+        let borrowed_owner = if let fp_app::api::ProfileKind::SharedPrivate { owner } = spec.profile
+        {
+            let owner = self.view_by_brain(owner).filter(|owner| {
+                let state = owner.state.borrow();
+                owner.kind == ViewKind::ConnectExam
+                    && spec.kind == ViewKind::ConnectExam
+                    && !state.closing
+                    && !state.shared_profile
+                    && state.borrowed_private_owner.is_none()
+            });
+            let Some(owner) = owner else {
+                self.application_event(fp_app::api::Event::ViewFailed {
+                    view: spec.id,
+                    reason: "private browser owner is unavailable".into(),
+                });
+                return;
+            };
+            Some(owner.key)
+        } else {
+            None
+        };
         match self.create_view(spec.kind, spec.id, spec.rules.clone(), &spec.title) {
             Ok(view) => {
                 {
                     let mut st = view.state.borrow_mut();
+                    st.borrowed_private_owner = borrowed_owner;
                     st.shared_profile = matches!(
                         spec.profile,
                         fp_app::api::ProfileKind::Shared | fp_app::api::ProfileKind::University
@@ -2170,6 +2217,9 @@ impl Shell {
                     } else {
                         spec.site_name.clone()
                     };
+                }
+                if let Some(owner) = borrowed_owner {
+                    self.popup_parents.borrow_mut().insert(view.brain_id, owner);
                 }
                 self.add_pane(&view, TabKind::Main, spec.first_url);
                 if show {

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -60,10 +61,22 @@ def source_guard(source):
             paths = args[:2]
         elif event == "os.symlink":
             paths = args[1:2]
-        elif event in {"os.remove", "os.rmdir", "os.mkdir", "os.chmod", "os.utime", "os.truncate"}:
+        elif event in {"os.remove", "os.rmdir", "os.mkdir", "os.chmod", "os.utime", "os.truncate", "os.chown", "os.chflags", "os.setxattr", "os.removexattr"}:
             paths = args[:1]
         for value in paths:
-            if isinstance(value, (str, bytes, os.PathLike)) and Path(os.fsdecode(value)).resolve().is_relative_to(source):
+            if event == "open" and isinstance(value, int):
+                try:
+                    mode = os.fstat(value).st_mode
+                except OSError:
+                    raise PermissionError("fixture descriptor cannot be verified") from None
+                if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+                    continue
+            if not isinstance(value, (str, bytes, os.PathLike)):
+                raise PermissionError("fixture mutations require an absolute filesystem path")
+            path = Path(os.fsdecode(value))
+            if not path.is_absolute():
+                raise PermissionError("fixture mutations require an absolute filesystem path")
+            if path.resolve().is_relative_to(source):
                 raise PermissionError("fixture source checkout is read-only")
     return guard
 

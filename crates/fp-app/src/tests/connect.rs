@@ -115,10 +115,10 @@ fn running(page: &str) -> (Rig, ViewId, Arc<Mutex<ExamState>>) {
     let state = server(&rig, page);
     begin(&mut rig, page);
     rig.answer("keep");
-    rig.ready_views();
     let view = rig
         .view_of(ViewKind::ConnectExam)
         .expect("the exam view opens");
+    rig.ready_views();
     assert_eq!(rig.app.lock_owner(), Some(LockOwner::Connect));
     (rig, view, state)
 }
@@ -547,4 +547,352 @@ fn reload_and_history_keep_their_navigation_kind_even_when_the_method_is_post() 
         assert!(matches!(result, Answer::Nav(NavDecision::Block { .. })));
     }
     assert!(rig.lock.is_locked());
+}
+
+fn reference_view(rig: &Rig, main: ViewId) -> ViewId {
+    *rig.app
+        .views
+        .iter()
+        .find(|(id, info)| **id != main && info.kind == ViewKind::ConnectExam)
+        .unwrap()
+        .0
+}
+
+#[test]
+fn signed_allowed_tab_shares_exam_profile_routes_clicks_and_closes_with_release() {
+    let (mut rig, main, state) = running(PAGE);
+    let reference = reference_view(&rig, main);
+    assert!(rig.saw(|c| matches!(c, UiCommand::OpenView {view, profile:ProfileKind::SharedPrivate {owner},..} if *view == reference && *owner == main)));
+    rig.send(Event::ViewReady { view: reference });
+    rig.take();
+    let target = "https://assets.school.test/reference";
+    let query = Query::Navigation(NavInfo {
+        kind: fp_core::connect::scope::NavigationKind::Link,
+        view: main,
+        nav_id: 10,
+        url: target.into(),
+        source: PAGE.into(),
+        user_initiated: true,
+        redirected: false,
+        method: "GET".into(),
+        open_tabs: 2,
+    });
+    assert!(matches!(
+        rig.app.query(main, &query),
+        Answer::Nav(NavDecision::Block { .. })
+    ));
+    rig.pump();
+    assert!(rig.saw(|c| matches!(c,UiCommand::ShowView {view} if *view == reference)));
+    assert!(rig.saw(
+        |c| matches!(c,UiCommand::Navigate {view,url} if *view == reference && url == target)
+    ));
+    rig.take();
+    rig.send(Event::Toolbar(ToolbarAction::Button(
+        "connect_retry".into(),
+    )));
+    assert!(rig.saw(|c| matches!(c,UiCommand::Reload {view} if *view == reference)));
+    for q in [
+        Query::Permission {
+            origin: target.into(),
+            kind: "camera".into(),
+        },
+        Query::ExternalScheme {
+            url: "mailto:x@y.test".into(),
+        },
+    ] {
+        assert_eq!(rig.app.query(reference, &q), Answer::Allow(false));
+    }
+    *state.lock().unwrap() = ExamState::Submitted;
+    rig.advance(Duration::from_secs(6), 1);
+    assert!(!rig.app.views.contains_key(&reference));
+    assert!(rig.app.views.contains_key(&main));
+    assert!(rig.saw(|c| matches!(c,UiCommand::CloseView {view,wipe:false} if *view == reference)));
+}
+
+#[test]
+fn closed_reference_stays_closed_same_list_failed_initialization_is_retried() {
+    let (mut rig, main, _) = running(PAGE);
+    let reference = reference_view(&rig, main);
+    rig.send(Event::ViewFailed {
+        view: reference,
+        reason: "failed init".into(),
+    });
+    assert!(!rig.app.views.contains_key(&reference));
+    rig.advance(Duration::from_secs(6), 1);
+    let replacement = reference_view(&rig, main);
+    assert_ne!(replacement, reference);
+    rig.send(Event::ViewReady { view: replacement });
+    rig.send(Event::ViewCloseRequested { view: replacement });
+    rig.advance(Duration::from_secs(6), 1);
+    assert_eq!(
+        rig.app
+            .views
+            .values()
+            .filter(|v| v.kind == ViewKind::ConnectExam)
+            .count(),
+        1
+    );
+    let popup = Query::NewWindow {
+        url: "https://assets.school.test/".into(),
+        user_initiated: true,
+        source: PAGE.into(),
+    };
+    assert_eq!(
+        rig.app.query(main, &popup),
+        Answer::NewWindow(NewWindowDecision::Refuse)
+    );
+    assert_ne!(reference_view(&rig, main), replacement);
+}
+
+#[test]
+fn unsigned_allowed_changes_do_not_open_tabs_but_signed_removal_closes_them() {
+    let (mut rig, main, _) = running(PAGE);
+    let reference = reference_view(&rig, main);
+    rig.send(Event::ViewReady { view: reference });
+    let clock = rig.clock.clone();
+    rig.net.when("/state", move |request| {
+        let mut answer = state(
+            ExamState::Started,
+            &request_nonce(request),
+            clock.server_ms() / 1000,
+            NOW + 3600,
+        );
+        answer["allowed"] = json!(["foreign.test"]);
+        reply(200, answer)
+    });
+    rig.advance(Duration::from_secs(6), 1);
+    assert!(rig.app.views.contains_key(&reference));
+    assert_eq!(
+        rig.app
+            .views
+            .values()
+            .filter(|v| v.kind == ViewKind::ConnectExam)
+            .count(),
+        2
+    );
+    let clock = rig.clock.clone();
+    rig.net.when("/state",move |request| {
+        let now=clock.server_ms()/1000;
+        let nonce=request_nonce(request);
+        let allowed=vec!["foreign.test".into()];
+        let proof=sign(TEST_KEY.as_bytes(),&StateMessage {attempt_id:ATTEMPT,state:ExamState::Started,reason:None,deadline:NOW+3600,server_time:now,nonce:&nonce,allowed:&allowed}.message());
+        reply(200,json!({"attempt_id":ATTEMPT,"nonce":nonce,"state":"started","deadline":NOW+3600,"server_time":now,"allowed":allowed,"proofs":[proof]}))
+    });
+    rig.advance(Duration::from_secs(6), 1);
+    assert!(!rig.app.views.contains_key(&reference));
+    let new = reference_view(&rig, main);
+    rig.send(Event::ViewReady { view: new });
+    assert!(rig.saw(
+        |c| matches!(c,UiCommand::Navigate {view,url} if *view==new && url=="https://foreign.test/")
+    ));
+}
+
+#[test]
+fn connect_clock_displays_elapsed_lock_time_without_changing_deadline_rules() {
+    let (mut rig, _, _) = running(PAGE);
+    rig.take();
+    rig.advance(Duration::from_secs(61), 1);
+    assert!(rig.saw(|c|matches!(c,UiCommand::SetToolbar(t) if t.mode==ToolbarMode::ConnectExam && t.time_text.as_deref()==Some("1:01"))));
+    assert!(rig.lock.is_locked());
+}
+
+#[test]
+fn allowed_tab_routing_never_replays_mutating_methods_as_get() {
+    let (mut rig, main, _) = running(PAGE);
+    rig.ready_views();
+    rig.take();
+    for method in ["POST", "PUT", "DELETE", "PATCH", ""] {
+        let _ = rig.app.query(
+            main,
+            &Query::Navigation(NavInfo {
+                kind: fp_core::connect::scope::NavigationKind::Link,
+                view: main,
+                nav_id: 30,
+                url: "https://assets.school.test/update".into(),
+                source: PAGE.into(),
+                user_initiated: true,
+                redirected: false,
+                method: method.into(),
+                open_tabs: 2,
+            }),
+        );
+        rig.pump();
+        assert!(
+            !rig.take()
+                .iter()
+                .any(|c| matches!(c, UiCommand::Navigate { .. } | UiCommand::ShowView { .. })),
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn closing_active_reference_during_exit_keeps_pages_hidden_until_keep_working() {
+    let (mut rig, main, _) = running(PAGE);
+    let reference = reference_view(&rig, main);
+    rig.send(Event::ViewReady { view: reference });
+    rig.send(Event::Toolbar(ToolbarAction::Button(format!(
+        "connect_tab_{reference}"
+    ))));
+    exit(&mut rig);
+    rig.take();
+    rig.send(Event::ViewCloseRequested { view: reference });
+    assert!(
+        !rig.take()
+            .iter()
+            .any(|c| matches!(c, UiCommand::ShowView { .. }))
+    );
+    assert!(!rig.app.views.contains_key(&reference));
+    rig.answer("stay");
+    assert!(rig.saw(|c| matches!(c, UiCommand::ShowView { view } if *view == main)));
+    assert!(rig.lock.is_locked());
+}
+
+#[test]
+fn signed_reference_revocation_during_exit_does_not_expose_the_exam() {
+    let (mut rig, main, _) = running(PAGE);
+    let reference = reference_view(&rig, main);
+    rig.send(Event::ViewReady { view: reference });
+    rig.send(Event::Toolbar(ToolbarAction::Button(format!(
+        "connect_tab_{reference}"
+    ))));
+    exit(&mut rig);
+    rig.take();
+    let clock = rig.clock.clone();
+    rig.net.when("/state", move |request| {
+        let now = clock.server_ms() / 1000;
+        let nonce = request_nonce(request);
+        let allowed = Vec::new();
+        let proof = sign(TEST_KEY.as_bytes(), &StateMessage {
+            attempt_id: ATTEMPT, state: ExamState::Started, reason: None,
+            deadline: NOW + 3600, server_time: now, nonce: &nonce, allowed: &allowed,
+        }.message());
+        reply(200, json!({"attempt_id":ATTEMPT,"nonce":nonce,"state":"started","deadline":NOW+3600,"server_time":now,"allowed":allowed,"proofs":[proof]}))
+    });
+    rig.advance(Duration::from_secs(6), 1);
+    assert!(!rig.app.views.contains_key(&reference));
+    assert!(
+        !rig.take()
+            .iter()
+            .any(|c| matches!(c, UiCommand::ShowView { .. }))
+    );
+    rig.answer("stay");
+    assert!(rig.saw(|c| matches!(c, UiCommand::ShowView { view } if *view == main)));
+}
+
+#[test]
+fn active_reference_chrome_and_switch_clipboard_follow_the_visible_tab() {
+    let (mut rig, main, _) = running(PAGE);
+    let reference = reference_view(&rig, main);
+    rig.send(Event::ViewReady { view: reference });
+    let clears = rig
+        .lock
+        .calls()
+        .iter()
+        .filter(|call| call.as_str() == "clear_clipboard")
+        .count();
+    rig.take();
+    rig.send(Event::Toolbar(ToolbarAction::Button(format!(
+        "connect_tab_{reference}"
+    ))));
+    assert_eq!(
+        rig.lock
+            .calls()
+            .iter()
+            .filter(|call| call.as_str() == "clear_clipboard")
+            .count(),
+        clears + 1
+    );
+    assert!(rig.saw(|c| matches!(c, UiCommand::SetToolbar(t) if t.address.as_deref() == Some("assets.school.test") && t.loading.is_some())));
+    rig.take();
+    rig.send(Event::SourceChanged {
+        view: reference,
+        url: "https://accounts.google.com/login".into(),
+    });
+    assert!(rig.saw(|c| matches!(c, UiCommand::SetToolbar(t) if t.address.as_deref() == Some("accounts.google.com"))));
+    rig.send(Event::NavigationCompleted {
+        view: reference,
+        nav_id: 9,
+        ok: true,
+        url: "https://accounts.google.com/login".into(),
+        http_status: Some(200),
+    });
+    rig.take();
+    rig.send(Event::Toolbar(ToolbarAction::Stop));
+    assert!(rig.saw(|c| matches!(c, UiCommand::StopLoading { view } if *view == reference)));
+    assert!(rig.saw(|c| matches!(c, UiCommand::SetToolbar(t) if t.loading.is_none())));
+    rig.send(Event::Toolbar(ToolbarAction::Button(format!(
+        "connect_tab_{reference}"
+    ))));
+    assert_eq!(
+        rig.lock
+            .calls()
+            .iter()
+            .filter(|call| call.as_str() == "clear_clipboard")
+            .count(),
+        clears + 1
+    );
+    rig.take();
+    rig.send(Event::Toolbar(ToolbarAction::Button(format!(
+        "connect_tab_{main}"
+    ))));
+    assert!(rig.saw(
+        |c| matches!(c, UiCommand::SetToolbar(t) if t.address.as_deref() == Some("school.test"))
+    ));
+}
+
+#[test]
+fn signed_reference_order_changes_reorder_buttons_without_reopening_views() {
+    let (mut rig, main, _) = running(PAGE);
+    let allowed = Arc::new(Mutex::new(vec![
+        "first.example.org".to_owned(),
+        "second.example.org".to_owned(),
+    ]));
+    let list = allowed.clone();
+    let clock = rig.clock.clone();
+    rig.net.when("/state", move |request| {
+        let now = clock.server_ms() / 1000;
+        let nonce = request_nonce(request);
+        let allowed = list.lock().unwrap().clone();
+        let proof = sign(TEST_KEY.as_bytes(), &StateMessage {
+            attempt_id: ATTEMPT, state: ExamState::Started, reason: None,
+            deadline: NOW + 3600, server_time: now, nonce: &nonce, allowed: &allowed,
+        }.message());
+        reply(200, json!({"attempt_id":ATTEMPT,"nonce":nonce,"state":"started","deadline":NOW+3600,"server_time":now,"allowed":allowed,"proofs":[proof]}))
+    });
+    rig.advance(Duration::from_secs(6), 1);
+    rig.ready_views();
+    let refs: Vec<_> = rig
+        .app
+        .views
+        .keys()
+        .filter(|v| **v != main)
+        .copied()
+        .collect();
+    allowed.lock().unwrap().reverse();
+    rig.take();
+    rig.advance(Duration::from_secs(6), 1);
+    assert!(refs.iter().all(|view| rig.app.views.contains_key(view)));
+    let output = rig.take();
+    assert!(
+        !output
+            .iter()
+            .any(|c| matches!(c, UiCommand::OpenView { .. } | UiCommand::CloseView { .. }))
+    );
+    let labels = output
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            UiCommand::SetToolbar(toolbar) => Some(
+                toolbar
+                    .buttons
+                    .iter()
+                    .filter(|b| b.id.starts_with("connect_tab_"))
+                    .map(|b| b.label.as_str())
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(labels, ["Exam", "second.example.org", "first.example.org"]);
 }

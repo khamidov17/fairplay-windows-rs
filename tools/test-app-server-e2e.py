@@ -42,6 +42,7 @@ def driver(answers):
     instance.requests = []
     instance.tamper = None
     instance.toolbar = None
+    instance.navigation_targets = {}
     instance.answers = queue.Queue()
     for answer in answers:
         instance.answers.put(None if answer is None else json.dumps(answer))
@@ -97,6 +98,20 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(module.connect_clock(first), 600)
         with self.assertRaises(AssertionError):
             module.connect_clock(active.call("tick"))
+
+    def test_navigation_evidence_is_retained_until_close_without_claiming_browser_completion(self):
+        active = driver([
+            {"kind": "result", "commands": [{"kind": "navigate", "view": 7, "url": "https://docs.python.org/"}]},
+            {"kind": "result", "commands": []},
+            {"kind": "result", "commands": [{"kind": "navigate", "view": 7, "url": "https://docs.python.org/3/"}]},
+            {"kind": "result", "commands": [{"kind": "close", "view": 7}]},
+        ])
+        first = active.call("tick")
+        self.assertEqual(first["navigation_targets"], {7: "https://docs.python.org/"})
+        self.assertEqual(active.call("tick")["navigation_targets"], first["navigation_targets"])
+        self.assertEqual(active.call("tick")["navigation_targets"], {7: "https://docs.python.org/3/"})
+        self.assertEqual(active.call("tick")["navigation_targets"], {})
+        self.assertEqual(first["navigation_targets"], {7: "https://docs.python.org/"})
 
     def test_requests_are_serviced_before_result_with_exact_body_and_response_metadata(self):
         active = driver([request(), {"kind": "result", "locked": True}])

@@ -4,6 +4,9 @@ import importlib.util
 import io
 import json
 import os
+import stat
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import types
@@ -233,6 +236,165 @@ class Orchestration(unittest.TestCase):
         ):
             with self.subTest(event=event), self.assertRaises(PermissionError):
                 guard(event, args)
+
+
+    def test_source_guard_rejects_relative_mutations_even_when_audit_omits_dir_fd(self):
+        guard = ALL.source_guard(self.source)
+        guard("open", ("main.py", "r", os.O_RDONLY))
+        for event, args in (
+            ("open", ("main.py", None, os.O_WRONLY | os.O_TRUNC)),
+            ("os.remove", ("main.py", 42)),
+            ("os.rmdir", ("app", 42)),
+            ("os.mkdir", ("new", 0o700, 42)),
+            ("os.rename", ("main.py", str(self.root / "other"), 42, -1)),
+            ("os.rename", (str(self.root / "other"), "main.py", -1, 42)),
+            ("os.link", ("main.py", str(self.root / "other"), 42, -1)),
+            ("os.link", (str(self.root / "other"), "main.py", -1, 42)),
+            ("os.symlink", ("elsewhere", "main.py", 42)),
+            ("os.chmod", ("main.py", 0o600, 42)),
+            ("os.utime", ("main.py", None, None, 42)),
+            ("os.truncate", ("main.py", 0)),
+        ):
+            with self.subTest(event=event, args=args), self.assertRaises(PermissionError):
+                guard(event, args)
+
+    def test_source_guard_rejects_file_descriptor_mutations(self):
+        guard = ALL.source_guard(self.source)
+        guard("open", (42, "r", os.O_RDONLY))
+        for event, args in (
+            ("open", (42, "w", os.O_WRONLY)),
+            ("os.chmod", (42, 0o600, -1)),
+            ("os.utime", (42, None, None, -1)),
+            ("os.truncate", (42, 0)),
+            ("os.chown", (42, 0, 0, -1)),
+            ("os.setxattr", (42, b"user.test", b"value", 0)),
+            ("os.removexattr", (42, b"user.test")),
+        ):
+            with self.subTest(event=event), self.assertRaises(PermissionError):
+                guard(event, args)
+
+    def test_only_verified_pipe_or_socket_descriptors_can_be_opened_for_writing(self):
+        guard = ALL.source_guard(self.source)
+        for kind in (stat.S_IFIFO, stat.S_IFSOCK):
+            with self.subTest(kind=kind), mock.patch.object(ALL.os, "fstat", return_value=types.SimpleNamespace(st_mode=kind)):
+                guard("open", (42, "w", os.O_WRONLY))
+                with self.assertRaises(PermissionError):
+                    guard("os.truncate", (42, 0))
+        for kind in (stat.S_IFREG, stat.S_IFDIR, stat.S_IFCHR, stat.S_IFBLK):
+            with self.subTest(kind=kind), mock.patch.object(ALL.os, "fstat", return_value=types.SimpleNamespace(st_mode=kind)), self.assertRaises(PermissionError):
+                guard("open", (42, "w", os.O_WRONLY))
+        with mock.patch.object(ALL.os, "fstat", side_effect=OSError("closed descriptor")), self.assertRaises(PermissionError):
+            guard("open", (42, "w", os.O_WRONLY))
+
+    def test_source_guard_allows_absolute_fixture_mutations_and_relative_symlink_targets(self):
+        guard = ALL.source_guard(self.source)
+        first = str(self.root / "out/first")
+        second = str(self.root / "out/second")
+        for event, args in (
+            ("open", (first, "w", os.O_WRONLY)),
+            ("os.remove", (first, -1)),
+            ("os.mkdir", (first, 0o700, -1)),
+            ("os.rename", (first, second, -1, -1)),
+            ("os.link", (first, second, -1, -1)),
+            ("os.symlink", ("first", second, -1)),
+            ("os.chmod", (first, 0o600, -1)),
+            ("os.utime", (first, None, None, -1)),
+            ("os.truncate", (first, 0)),
+        ):
+            with self.subTest(event=event):
+                guard(event, args)
+
+
+class InstalledSourceGuard(unittest.TestCase):
+    def test_real_subprocess_pipe_stdin_remains_usable(self):
+        evidence = TOOLS.parent / "out"
+        evidence.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="source-pipe-unit-", dir=evidence) as temporary:
+            source = Path(temporary)
+            original = source / "original"
+            original.write_bytes(b"unchanged source fixture")
+            code = """
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+spec = importlib.util.spec_from_file_location("fixture_guard", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+source = Path(sys.argv[2])
+sys.addaudithook(module.source_guard(source))
+result = subprocess.run(
+    [sys.executable, "-B", "-c", "import sys; sys.stdout.write(sys.stdin.read().upper())"],
+    input="pipe input",
+    capture_output=True,
+    text=True,
+    check=True,
+    timeout=5,
+)
+assert result.stdout == "PIPE INPUT"
+"""
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", code, str(TOOLS / "e2e-all.py"), str(source)],
+                cwd=source,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(original.read_bytes(), b"unchanged source fixture")
+
+    @unittest.skipUnless(os.open in os.supports_dir_fd, "directory-relative open unavailable")
+    def test_real_directory_relative_open_and_descriptor_mutations_are_refused(self):
+        evidence = TOOLS.parent / "out"
+        evidence.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="source-guard-unit-", dir=evidence) as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            original = source / "original"
+            original.write_bytes(b"unchanged source fixture")
+            mode = original.stat().st_mode
+            code = """
+import importlib.util
+import os
+import stat
+from pathlib import Path
+import sys
+spec = importlib.util.spec_from_file_location("fixture_guard", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+source = Path(sys.argv[2])
+directory = os.open(source, os.O_RDONLY)
+file = os.open(source / "original", os.O_RDWR)
+try:
+    sys.addaudithook(module.source_guard(source))
+    actions = [
+        lambda: os.open("original", os.O_WRONLY | os.O_TRUNC, dir_fd=directory),
+        lambda: os.unlink("original", dir_fd=directory),
+        lambda: open(file, "wb", closefd=False),
+        lambda: os.ftruncate(file, 0),
+        lambda: os.fchmod(file, 0o600),
+    ]
+    for index, action in enumerate(actions):
+        try:
+            action()
+        except PermissionError:
+            continue
+        raise AssertionError(f"mutation {index} bypassed source guard")
+finally:
+    os.close(file)
+    os.close(directory)
+"""
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", code, str(TOOLS / "e2e-all.py"), str(source)],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(original.read_bytes(), b"unchanged source fixture")
+            self.assertEqual(original.stat().st_mode, mode)
 
 
 if __name__ == "__main__":

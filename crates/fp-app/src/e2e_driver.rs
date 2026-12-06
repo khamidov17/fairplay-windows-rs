@@ -95,6 +95,7 @@ fn snapshot(rig: &mut Rig) -> Value {
     let mut messages = Vec::new();
     for command in rig.take() {
         match command {
+            UiCommand::OpenView { view, kind, profile } => commands.push(json!({"kind":"open","view":view,"view_kind":format!("{kind:?}"),"profile":format!("{profile:?}")})),
             UiCommand::RunScript { view, script } => {
                 if let Some(detail) = script
                     .strip_prefix(
@@ -138,7 +139,7 @@ fn snapshot(rig: &mut Rig) -> Value {
         .keys()
         .cloned()
         .collect::<Vec<_>>();
-    json!({"kind":"result", "locked":rig.lock.is_locked(),"owner":format!("{:?}",rig.app.lock_owner()),"quit":rig.app.quit_code(),"commands":commands,"messages":messages,"dialogs":dialogs,"views":views,"files":files,"sealed":rig.app.srv.sealed.len(),"pending":stores.pending.len(),"outbox":stores.outbox.pending(),"offline_key":rig.app.srv.managed.as_ref().is_some_and(|session|session.offline_key().is_some()),"lock_calls":rig.lock.calls(),"logical_server":LOGICAL_SERVER,"storage":"simulated-in-memory","effects":"simulated","signed_verdicts":rig.app.cfg.require_signed_verdicts()})
+    json!({"kind":"result", "connect_deadline":rig.app.connect_deadline(), "locked":rig.lock.is_locked(),"owner":format!("{:?}",rig.app.lock_owner()),"quit":rig.app.quit_code(),"commands":commands,"messages":messages,"dialogs":dialogs,"views":views,"files":files,"sealed":rig.app.srv.sealed.len(),"pending":stores.pending.len(),"outbox":stores.outbox.pending(),"offline_key":rig.app.srv.managed.as_ref().is_some_and(|session|session.offline_key().is_some()),"lock_calls":rig.lock.calls(),"logical_server":LOGICAL_SERVER,"storage":"simulated-in-memory","effects":"simulated","signed_verdicts":rig.app.cfg.require_signed_verdicts()})
 }
 
 pub fn run() -> io::Result<()> {
@@ -241,7 +242,13 @@ pub fn run() -> io::Result<()> {
             }
         }
         let rig = rig.as_mut().unwrap();
-        rig.ready_views();
+        for _ in 0..32 {
+            let pending = rig.app.views.values().filter(|view| !view.ready).count();
+            if pending == 0 {
+                break;
+            }
+            rig.ready_views();
+        }
         write_json(&snapshot(rig))?;
     }
     Ok(())

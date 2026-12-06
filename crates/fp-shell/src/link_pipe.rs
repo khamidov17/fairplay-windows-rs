@@ -32,8 +32,8 @@ pub fn pipe_path(user: &str) -> String {
 /// The raw `fairplay:` argument of a launch whose address passes the link rules, else `None`.
 pub fn link_argument(args: &[String]) -> Option<&String> {
     args.iter().find(|a| {
-        a.len() >= 9
-            && a[..9].eq_ignore_ascii_case("fairplay:")
+        a.get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fairplay:"))
             && route_scheme_args(std::slice::from_ref(*a)).is_some()
     })
 }
@@ -96,6 +96,18 @@ mod tests {
             assert!(link_argument(&args(&[bad])).is_none(), "{bad}");
         }
         assert!(link_argument(&args(&[])).is_none());
+    }
+
+    #[test]
+    fn unicode_launch_arguments_are_rejected_without_panicking() {
+        for prefix in ["界界界界", "12345678界", "ééééé", "fairplay界"] {
+            assert!(link_argument(&args(&[prefix])).is_none());
+        }
+        let valid = "fairplay://open?url=https%3A%2F%2Fgood.example%2F";
+        assert_eq!(
+            link_argument(&args(&["12345678界", valid])).map(String::as_str),
+            Some(valid)
+        );
     }
 
     #[test]

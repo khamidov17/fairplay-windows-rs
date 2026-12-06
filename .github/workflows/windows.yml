@@ -18,6 +18,8 @@ jobs:
       FAIRPLAY_REQUIRE_WEBVIEW2: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Verify byte-exact asset checkout
+        run: python -B packaging/test-asset-checkout.py
       - name: Prepare stable Rust
         shell: pwsh
         run: |

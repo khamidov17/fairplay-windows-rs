@@ -107,6 +107,9 @@ pub fn download_verified(
         attempt += 1;
         match once(source, url, &part, expected_size, expected_sha256, options) {
             Ok(Step::Done) => {
+                if !(options.keep_going)() {
+                    return Err(UpdateError::Cancelled);
+                }
                 crate::fsutil::remove_file_if_exists(dest)?;
                 fs::rename(&part, dest)?;
                 return Ok(());
@@ -173,8 +176,14 @@ fn once(
                 let Some((start, end, total)) = opened.content_range else {
                     return Err(UpdateError::BadAnswer("206 without Content-Range"));
                 };
-                if start != existing || total != expected_size || end + 1 != total {
+                if start != existing || total != expected_size || end.checked_add(1) != Some(total)
+                {
                     return Err(UpdateError::BadAnswer("Content-Range does not match"));
+                }
+                if opened.content_length.is_some_and(|n| n != total - start) {
+                    return Err(UpdateError::BadAnswer(
+                        "partial Content-Length does not match",
+                    ));
                 }
                 resumed = existing > 0;
             }
@@ -258,7 +267,23 @@ pub fn fetch_small(
                     return Err(UpdateError::TooLarge);
                 }
                 let mut bytes = Vec::new();
-                if opened.reader.take(max + 1).read_to_end(&mut bytes).is_err() {
+                let mut reader = opened.reader.take(max.saturating_add(1));
+                let mut buffer = vec![0; CHUNK];
+                let read_result = loop {
+                    if !keep_going() {
+                        return Err(UpdateError::Cancelled);
+                    }
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break Ok(()),
+                        Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => break Err(error),
+                    }
+                };
+                if !keep_going() {
+                    return Err(UpdateError::Cancelled);
+                }
+                if read_result.is_err() {
                     last = UpdateError::Offline;
                 } else if bytes.len() as u64 > max {
                     return Err(UpdateError::TooLarge);
@@ -452,6 +477,44 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_before_publication_preserves_destination_and_verified_part() {
+        let t = TempDir::new("cancel-publication");
+        let bytes = body(4000);
+        let dest = t.path().join("p.nupkg");
+        let previous = b"previous verified package";
+        fs::write(&dest, previous).unwrap();
+        fs::write(part_path(&dest), &bytes).unwrap();
+        let source = MockSource::new(bytes.clone());
+        let polls = Cell::new(0);
+        let keep = || {
+            let first = polls.get() == 0;
+            polls.set(polls.get() + 1);
+            first
+        };
+        let mut progress = |_: u64, _: u64| {};
+        let mut options = Options {
+            sleeper: &NoSleep,
+            keep_going: &keep,
+            progress: &mut progress,
+        };
+        assert!(matches!(
+            download_verified(
+                &source,
+                &url(),
+                &dest,
+                bytes.len() as u64,
+                &sha(&bytes),
+                &mut options,
+            ),
+            Err(UpdateError::Cancelled)
+        ));
+        assert_eq!(fs::read(&dest).unwrap(), previous);
+        assert_eq!(fs::read(part_path(&dest)).unwrap(), bytes);
+        assert!(source.requests.borrow().is_empty());
+        assert_eq!(polls.get(), 2);
+    }
+
+    #[test]
     fn a_cut_connection_resumes_with_a_range_request() {
         let t = TempDir::new("dl2");
         let b = body(300_000);
@@ -640,6 +703,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(last, (150_000, 150_000));
+    }
+
+    #[test]
+    fn partial_content_length_must_match_the_remaining_range() {
+        let t = TempDir::new("partial-length");
+        let dest = t.path().join("p");
+        let bytes = body(1000);
+        fs::write(part_path(&dest), &bytes[..100]).unwrap();
+        let source = MockSource::new(bytes.clone()).with(&[Fault::WrongLength(1000)]);
+        assert!(matches!(
+            run(&source, &dest, 1000, &sha(&bytes)),
+            Err(UpdateError::BadAnswer(_))
+        ));
+        assert!(!dest.exists());
+        assert!(!part_path(&dest).exists());
+    }
+
+    #[test]
+    fn small_fetch_checks_cancellation_during_body_reads() {
+        let source = MockSource::new(body(CHUNK * 4));
+        let polls = Cell::new(0);
+        let keep = || {
+            polls.set(polls.get() + 1);
+            polls.get() < 4
+        };
+        assert!(matches!(
+            fetch_small(&source, &url(), (CHUNK * 4) as u64, &NoSleep, &keep),
+            Err(UpdateError::Cancelled)
+        ));
+        assert_eq!(source.requests.borrow().len(), 1);
     }
 
     #[test]

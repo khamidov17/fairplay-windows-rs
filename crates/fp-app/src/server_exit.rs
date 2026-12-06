@@ -130,8 +130,11 @@ impl App {
             return;
         };
         let id = request.id;
+        let generation = self.lock_generation();
         self.srv_http(request.request, move |app, result| {
-            app.server_online_done(id, result)
+            if app.lock_generation() == generation && app.lock_owner() == Some(LockOwner::Managed) {
+                app.server_online_done(id, result);
+            }
         });
     }
 

@@ -39,6 +39,9 @@ pub enum ProfileKind {
     Shared,
     /// A new private profile that is deleted with the view (cookies, storage and cache).
     Private,
+    SharedPrivate {
+        owner: ViewId,
+    },
 }
 
 /// Everything the shell reports. Delivered in order, never from two threads at once.

@@ -996,3 +996,58 @@ fn acknowledgment_during_enqueue_cas_cannot_drop_the_new_event() {
     assert_eq!(sent[1].json()["events"][0]["detail"], "new");
     assert_eq!(rig.stores.0.lock().unwrap().outbox.pending(), 0);
 }
+
+#[test]
+fn prior_lock_hand_in_completion_preserves_the_new_locks_inflight_check() {
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    lock(&mut rig, view);
+    rig.app.server_hand_in(true);
+    let old = rig.app.take_jobs();
+    assert_eq!(old.len(), 1);
+    rig.app.server_unlock_exam("test authorized release", false);
+    rig.pump();
+    lock(&mut rig, view);
+    rig.app.server_hand_in(true);
+    let current = rig.app.take_jobs();
+    assert_eq!(current.len(), 1);
+    assert!(rig.app.srv.unlock_busy);
+    rig.app.take_output();
+    rig.app.job_done(old.into_iter().next().unwrap().run());
+    assert!(rig.app.srv.unlock_busy);
+    assert!(rig.app.take_output().commands.is_empty());
+    assert!(rig.lock.is_locked());
+    rig.app.job_done(current.into_iter().next().unwrap().run());
+    assert!(!rig.app.srv.unlock_busy);
+}
+
+#[test]
+fn prior_lock_online_exit_completion_cannot_replace_the_new_exit_dialog() {
+    let mut rig = Rig::new();
+    let view = page(&mut rig);
+    lock(&mut rig, view);
+    rig.app.server_prompt_exit();
+    let id = rig.app.srv.exit_dialog.unwrap();
+    rig.app.handle(Event::DialogResult {
+        id,
+        result: DialogResult {
+            button: Some("submit".into()),
+            text: Some("123456".into()),
+            checked: Vec::new(),
+        },
+    });
+    let old = rig.app.take_jobs();
+    assert_eq!(old.len(), 1);
+    rig.app.server_unlock_exam("test authorized release", false);
+    rig.pump();
+    lock(&mut rig, view);
+    rig.app.server_prompt_exit();
+    let current = rig.app.srv.exit_dialog.unwrap();
+    assert_ne!(id, current);
+    rig.app.take_output();
+    rig.app.job_done(old.into_iter().next().unwrap().run());
+    assert_eq!(rig.app.srv.exit_dialog, Some(current));
+    assert!(rig.app.srv.exit_busy);
+    assert!(rig.app.take_output().commands.is_empty());
+    assert!(rig.lock.is_locked());
+}

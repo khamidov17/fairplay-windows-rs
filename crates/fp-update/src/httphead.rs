@@ -136,6 +136,8 @@ pub fn parse_head(raw: &[u8]) -> Result<Head, HeadError> {
 
 /// Read a head from `reader` (byte-exact up to the blank line, at most [`MAX_HEAD_BYTES`]), skipping `1xx` heads.
 pub fn read_head(reader: &mut impl BufRead) -> Result<Head, HeadError> {
+    let mut total = 0;
+    let mut interim = 0;
     loop {
         let mut raw = Vec::new();
         loop {
@@ -144,7 +146,8 @@ pub fn read_head(reader: &mut impl BufRead) -> Result<Head, HeadError> {
                 .take(MAX_HEAD_BYTES as u64 + 1)
                 .read_until(b'\n', &mut line)
                 .map_err(|_| HeadError::Malformed)?;
-            if n == 0 || raw.len() + line.len() > MAX_HEAD_BYTES {
+            total += n;
+            if n == 0 || total > MAX_HEAD_BYTES {
                 return Err(HeadError::Malformed);
             }
             let end = line == b"\r\n";
@@ -155,7 +158,8 @@ pub fn read_head(reader: &mut impl BufRead) -> Result<Head, HeadError> {
         }
         let head = parse_head(&raw)?;
         if (100..200).contains(&head.status) {
-            if head.status == 101 {
+            interim += 1;
+            if head.status == 101 || interim > 8 {
                 return Err(HeadError::Refused);
             }
             continue;
@@ -332,6 +336,34 @@ mod tests {
         assert_eq!(read_head(&mut Cursor::new(huge)), Err(HeadError::Malformed));
         assert_eq!(
             read_head(&mut Cursor::new(Vec::new())),
+            Err(HeadError::Malformed)
+        );
+    }
+
+    #[test]
+    fn informational_responses_share_a_count_and_byte_budget() {
+        let final_head = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let interim = "HTTP/1.1 103 Early Hints\r\n\r\n";
+        assert!(
+            read_head(&mut Cursor::new(format!(
+                "{}{final_head}",
+                interim.repeat(8)
+            )))
+            .is_ok()
+        );
+        assert_eq!(
+            read_head(&mut Cursor::new(format!(
+                "{}{final_head}",
+                interim.repeat(9)
+            ))),
+            Err(HeadError::Refused)
+        );
+        let padded = format!(
+            "HTTP/1.1 103 Early Hints\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(MAX_HEAD_BYTES / 2)
+        );
+        assert_eq!(
+            read_head(&mut Cursor::new(format!("{padded}{padded}{final_head}"))),
             Err(HeadError::Malformed)
         );
     }

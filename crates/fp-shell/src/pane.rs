@@ -32,6 +32,7 @@ pub struct PaneParams {
     /// Web messages from the page reach the shell (start page, the exam bridge).
     pub messages: bool,
     pub private: bool,
+    pub block_clipboard: bool,
 }
 
 pub struct PaneSpec {
@@ -256,7 +257,10 @@ impl Pane {
             )))?;
         }
         pane.register(&webview, environment, spec.filter)?;
-        let mut scripts = pane.policy.borrow().document_scripts();
+        let mut scripts = crate::application::pane_document_scripts(
+            pane.policy.borrow().as_ref(),
+            spec.block_clipboard,
+        );
         let asset_origin = pane.policy.borrow().asset_origin().map(str::to_owned);
         if let Some(origin) = asset_origin {
             let weak = Rc::downgrade(&pane);

@@ -203,6 +203,8 @@ pub struct ViewState {
     pub toolbar: RECT,
     pub content: RECT,
     pub tab_titles: Vec<String>,
+    pub borrowed_private_owner: Option<u32>,
+    pub private_profile: Option<String>,
     pub shared_profile: bool,
     pub university_profile: bool,
 }
@@ -233,6 +235,8 @@ impl ViewState {
             toolbar: RECT::default(),
             content: RECT::default(),
             tab_titles: Vec::new(),
+            borrowed_private_owner: None,
+            private_profile: None,
             shared_profile: false,
             university_profile: false,
         }

@@ -208,11 +208,14 @@ class FlowFixture(shared.Fixture):
             doc = {"k": self.kid, "e": key, "n": shared.b64(secrets.token_bytes(16)), "t": int(time.time()), "o": self.origin, "p": page, "s": 1, "b": start, "u": until}
             payload = shared.b64(json.dumps(doc, separators=(",", ":")).encode())
             return "fpx1." + payload + "." + shared.mac(shared.derive(self.secret, b"fairplay-connect v2 exam challenge"), "v2-challenge\n" + payload)
+        times = {"key": key, "starts_at": datetime.fromtimestamp(start, timezone.utc).isoformat(), "ends_at": datetime.fromtimestamp(end, timezone.utc).isoformat(), "source": "site", "allow": ["docs.python.org", "duke.box.com"]}
+        self.check("site ping accepts per-exam allowed websites", self.site_call("ping", {"times": [times]})[0] == 200)
         driver = self.connect_driver()
         request = driver.call("create", page=self.origin + page, challenge=challenge(end), wall_ms=self.ts(), now_ms=0)["request"]
         status, created, _ = self.real(request)
         self.check("site-declared challenge creates an attempt without a teacher switch", status == 201)
         self.check("site-declared attempt uses the student's own signed end", created["deadline"] == end)
+        self.check("site-declared signed attempt includes the website's allowed hosts", {"docs.python.org", "duke.box.com"}.issubset(created["allowed"]))
         driver.call("reply", id=request["id"], status=status, body=created, now_ms=0, wall_seconds=int(time.time()))
         driver.call("lock", now_ms=0)
         request = driver.call("ticket", wall_ms=self.ts(), now_ms=0)["request"]
@@ -228,8 +231,10 @@ class FlowFixture(shared.Fixture):
         later = end + 1800
         status, extension = self.site_call("extend", {**session, "end": datetime.fromtimestamp(later, timezone.utc).isoformat()})
         self.check("site extra time extends an open attempt", status == 200 and extension["extended"])
+        self.check("site ping replaces the exam allowed list", self.site_call("ping", {"times": [{**times, "allow": ["reference.example.org"]}]})[0] == 200)
         request = driver.call("poll", wall_ms=self.ts(), now_ms=6000)["request"]
         status, state, _ = self.real(request)
+        self.check("fresh signed state replaces revoked allowed hosts", "reference.example.org" in state["allowed"] and "docs.python.org" not in state["allowed"] and "duke.box.com" not in state["allowed"])
         result = driver.call("reply", id=request["id"], status=status, body=state, now_ms=6000, wall_seconds=int(time.time()))
         self.check("Rust consumes the signed extended deadline and retains the progressed lock", state["deadline"] == later and state["state"] == "progress" and not result.get("release") and driver.call("inspect", now_ms=6000)["phase"] == "Locked")
         status, shorter = self.site_call("extend", {**session, "end": datetime.fromtimestamp(end, timezone.utc).isoformat()})

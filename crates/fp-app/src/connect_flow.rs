@@ -20,10 +20,15 @@ use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
 
+#[path = "connect_tabs.rs"]
+mod tabs;
+
 type Session = ConnectSession<BoxedPending>;
 
 pub(crate) struct ConnectState {
     session: Option<Session>,
+    tabs: tabs::Tabs,
+    lock_started: Option<Duration>,
     picking: bool,
     pending_start: Option<(String, Url)>,
     page: Option<Url>,
@@ -49,6 +54,8 @@ impl ConnectState {
     pub(crate) fn new(_cfg: &AppConfig, _ports: &Ports) -> Self {
         Self {
             session: None,
+            tabs: tabs::Tabs::default(),
+            lock_started: None,
             picking: false,
             pending_start: None,
             page: None,
@@ -357,6 +364,7 @@ impl App {
                 if let Some(scope) = self.connect.scope.as_mut() {
                     scope.update_allowed(session.allowed());
                 }
+                self.connect_sync_tabs();
                 if let Ok(Some(release)) = released {
                     self.connect_finish(release);
                 }
@@ -404,6 +412,7 @@ impl App {
             return;
         }
         self.connect.lock_generation = Some(self.lock_generation());
+        self.connect.lock_started = Some(self.now());
         let Some(page) = self.connect.page.clone() else {
             return;
         };
@@ -418,6 +427,7 @@ impl App {
         let reentry = session.reentry();
         let view = self.open_view(ViewKind::ConnectExam, ProfileKind::Private);
         self.connect.view = Some(view);
+        self.connect_mark_loading(view);
         self.view_command(view, UiCommand::ShowView { view });
         self.emit(UiCommand::WindowMode {
             locked: true,
@@ -461,40 +471,44 @@ impl App {
         let time_text = self
             .connect_remaining()
             .map(|seconds| format!("{}:{:02}", seconds / 60, seconds % 60));
+        let mut tab_buttons = self.connect_tab_buttons();
+        let mut buttons = vec![
+            ToolbarButton {
+                id: "connect_retry".into(),
+                label: "Reload".into(),
+                enabled: true,
+            },
+            ToolbarButton {
+                id: "connect_exit".into(),
+                label: "Exit".into(),
+                enabled: true,
+            },
+        ];
+        buttons.append(&mut tab_buttons);
         self.emit(UiCommand::SetToolbar(ToolbarState {
             mode: ToolbarMode::ConnectExam,
-            address: self
-                .connect
-                .page
-                .as_ref()
-                .and_then(|page| page.host_str().map(str::to_owned)),
+            can_back: true,
+            can_forward: true,
+            address: self.connect_active_host(),
+            loading: self.connect_loading(),
             status,
             time_text,
-            buttons: vec![
-                ToolbarButton {
-                    id: "connect_retry".into(),
-                    label: "Reload".into(),
-                    enabled: true,
-                },
-                ToolbarButton {
-                    id: "connect_exit".into(),
-                    label: "Exit".into(),
-                    enabled: true,
-                },
-            ],
+            buttons,
             ..Default::default()
         }));
     }
 
+    #[cfg(feature = "headless-e2e")]
+    pub(crate) fn connect_deadline(&self) -> Option<i64> {
+        Some(self.connect.session.as_ref()?.status()?.deadline())
+    }
+
     fn connect_remaining(&self) -> Option<u64> {
-        let session = self.connect.session.as_ref()?;
-        let status = session.status()?;
-        let received = session.status_received_at()?;
-        let duration = status
-            .deadline()
-            .saturating_sub(status.server_time())
-            .max(0) as u64;
-        Some(duration.saturating_sub(self.now().saturating_sub(received).as_secs()))
+        Some(
+            self.now()
+                .saturating_sub(self.connect.lock_started?)
+                .as_secs(),
+        )
     }
 
     pub(crate) fn connect_tick(&mut self) {
@@ -551,6 +565,7 @@ impl App {
                 spec.kind = DialogKind::ExamExit;
                 let id = self.ask(spec, |app, _| {
                     app.connect.exit_dialog = None;
+                    app.connect_resume_tab();
                 });
                 self.connect.exit_dialog = Some(id);
             }
@@ -604,6 +619,7 @@ impl App {
             };
             if result.button.as_deref() != Some("leave") {
                 session.cancel_confirmation();
+                app.connect_resume_tab();
                 return;
             }
             match session.begin_leave(&confirmation, wall, now) {
@@ -655,6 +671,8 @@ impl App {
         self.connect.confirmation = None;
         self.connect.ticket_due = None;
         self.connect.lock_generation = None;
+        self.connect.lock_started = None;
+        self.connect_clear_tabs();
         self.p.lock.polite_reset();
         self.emit(UiCommand::WindowMode {
             locked: false,
@@ -704,6 +722,9 @@ impl App {
     }
 
     pub(crate) fn connect_event(&mut self, event: &Event) {
+        if self.connect_tabs_event(event) {
+            return;
+        }
         match event {
             Event::NetworkChanged { available: true } => self.connect_replay_pending(),
             Event::CloseRequested if self.connect_busy() => self.connect_exit(),
@@ -749,6 +770,9 @@ impl App {
     }
 
     pub(crate) fn connect_query(&mut self, view: ViewId, query: &Query) -> Answer {
+        if let Some(answer) = self.connect_tabs_query(view, query) {
+            return answer;
+        }
         if self.connect.view != Some(view) || !self.connect_owns_lock() {
             return Answer::deny(query);
         }
@@ -779,6 +803,8 @@ impl App {
                     } else if verdict == Verdict::AllowPending {
                         scope.did_redirect(info.nav_id);
                     }
+                    self.connect_mark_loading(view);
+                    self.connect_toolbar(self.connect.status_text.clone());
                     Answer::Nav(NavDecision::Allow)
                 } else {
                     Answer::deny(query)

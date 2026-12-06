@@ -16,6 +16,7 @@
 pub mod box_policy;
 pub mod box_sign_in;
 pub mod clipboard;
+pub mod connect_tabs;
 pub mod deny_lists;
 pub mod dialog;
 pub mod download;
