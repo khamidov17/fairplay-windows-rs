@@ -1,0 +1,35 @@
+# Round 13 shell review
+
+At this review's start the supplied Windows report was run `47682293146`, checkpoint `b0177bb154ee27ad15332b8e55e00bc71cf8130c`. Its 250-line tail identifies failing shell library, production smoke and development smoke targets but includes no shell assertion, panic or child output. No root cause for these three targets is claimed. The inherited bounded subprocess diagnostics and round-12 fixes remain intact. Full failure sections are still required from the coordinator. A later report during handoff is release-candidate packaging run `47683438784`, checkpoint `bed02255873d49c9b5b652064eb801ce0d95308c`; it supplies a packaging failure and no fresh shell runtime results.
+
+## Parked renderer failure
+
+Review found a concrete lifecycle gap independent of the missing CI traces. `Pane::emit` suppresses events while parked. This also suppressed a main-renderer exit during the 15-minute Home retention interval; later `unpark` relied only on native visibility and mute setters, which do not prove the renderer remained live.
+
+The process-failure handler now records a qualifying process exit while parked. Later reuse is refused before native visibility or audio changes, and repeated reuse remains refused. The existing production `ShowView` failure route sends `ViewFailed`; the App discards the failed site and returns to its start page. GPU, unresponsive, frame/helper and unknown failure kinds retain the existing classification and do not invalidate the parked pane. Global browser-process exit already terminates the shared environment through its separate lifecycle handler.
+
+The real-WebView popup fixture now checks that a synthetic GPU failure during native parking permits resume, while a synthetic main-renderer exit during the next park refuses both reuse attempts and keeps the pane parked. It then closes that child and verifies the parent's shared cookie remains intact. This exercises the actual pane handler and native park/resume path; it does not kill a real renderer. Windows execution remains required. The coordinator owns combined formatting, Windows all-target check and Clippy; no competing Cargo invocation was launched by this workstream.
+
+## Independent generic-abort review
+
+Reviewed the App/Session changes for authorized generic release, queued initial navigation, ticket/heartbeat callbacks, event/query authority, normal-leave conversion, delayed timers, native cleanup acknowledgment and Home routing. External HTTP completions are generation-bound and ignored during abort; pending ticket state is invalidated; covered exam navigation and unrelated-view queries/events are refused while existing resource traffic and durable network reporting can finish. Native all-data cleanup closes the parent panes and popup children and aggregates clear results before completion. Physical release precedes the abort transition and failed release retains lock ownership.
+
+Reported one robustness issue to the App owner: `GentleLeave::wipe_done` accepted a same-view native acknowledgment during the initial covering phase before a wipe had been requested. Such an acknowledgment could end the 60-second cover prematurely. No web message directly produces this native event. The App owner corrected this by accepting acknowledgments only in `Stage::WipeLimit`, with marker-preservation and same-view early-acknowledgment regressions. The guard was independently reviewed; executed regression evidence is in the consolidated validation record.
+
+No source sibling, Git metadata, remote host or forbidden directory was modified or accessed by this workstream. This review does not establish current Windows CI success, real-renderer crash behavior, institutional sign-in or physical lockdown acceptance.
+
+The independent reviewer checked the parked-process flag and production discard path without finding a blocker. The older `StandaloneBrain` development-only `SiteEffect::Open` path ignores an `unpark` error; the production `ApplicationBrain` uses the checked `UiCommand::ShowView` path. No claim is made that the development-only path recovers a renderer crash.
+
+## Pending popup cancellation before all-data wipe
+
+A second targeted review followed the generic abort through `ClearSiteData`. Existing popup views were closed before clearing the parent, but a deferred request without a child view was omitted from that loop. Its deferral and parent mapping could survive until the final `CloseView` after cleanup acknowledgment or timeout. Although the closed parent's missing native handle already refused eventual binding, the deferred request still retained authority/references during cleanup.
+
+All-data wipe now uses the same pending-child cancellation branch as ordinary view removal: record the cancellation, remove and drop the deferral, and remove its parent mapping before native clearing. The real-WebView fixture creates an independent private parent and deferred popup, then checks immediate map cleanup, parent closure, refusal of a late `OpenView`, and successful clear acknowledgment. Existing created-child and pending-controller close coverage remains unchanged. Cross-compilation is not execution of these Windows regressions.
+
+## Fair bounded private-profile cleanup
+
+Confirmed the App reviewer's report that `start_engine` selected the first 64 lexically sorted ledger names on every restart. If those names repeatedly failed deletion, later entries never entered the cleanup queue. The implementation now selects at most 64 entries strictly after a separately persisted lexical cursor, wraps once and records the last selected name before dispatching the batch. A crash before dispatch can delay a selected batch until wrap but cannot remove any deletion evidence. The authoritative `private-profiles.json` list format is unchanged; names remain until an acknowledged profile deletion retires them.
+
+`private-profiles-sweep.json` is an optional protected JSON string read/written through the same `StateFiles` implementation. Missing means the first batch. Retired cursor names use their insertion point; reaching the end wraps. Malformed, oversized, linked or unwritable cursor state is explicitly refused and logged before environment creation; it is not silently reset and no names are deleted. Selected cursor serialization is bounded before writing.
+
+Two portable tests exercise 130 unchanged names, failed-prefix progress, wrap, empty names and a missing cursor name without duplicates or unbounded work. Two Windows tests exercise protected persistence across reopened ledgers, retention of the original 130-name file, a retired cursor, malformed/oversized/hard-linked cursor refusal and a deny-delete handle that permits reading but prevents cursor replacement; retry after releasing that handle must select the same next batch. The portable algorithm tests can run locally; Windows persistence and actual native profile deletion require Windows execution. The App owner independently reviewed the cursor ordering and crash semantics without identifying a blocker. Executed commands are recorded by the coordinator.

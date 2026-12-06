@@ -199,6 +199,16 @@ class AppFixture(managed.ManagedFixture):
         self.check("real server rejects wrong generic exit code and App keeps lock", refused["locked"] and self.driver.response("/exit")["status"] == 403)
         released = self.driver.call("dialog", button="submit", text=exam["invigilator_code"])
         self.check("real server signed generic exit releases actual App authority", not released["locked"] and released["owner"] == "None" and self.driver.response("/exit")["status"] == 200)
+        external = next(item["id"] for item in released["views"] if item["kind"] == "External")
+        self.check("signed release retains covered generic browser without returning Home", any(command["kind"] == "cover" and command["view"] == external and command["text"] for command in released["commands"]) and not any(command["kind"] in ("start", "close") for command in released["commands"]))
+        waiting = self.driver.call("tick", millis=59_000)
+        self.check("generic released browser remains covered for sixty seconds", not waiting["locked"] and any(item["id"] == external for item in waiting["views"]) and not any(command["kind"] in ("clear", "close", "start") or (command["kind"] == "cover" and command["view"] == external and command["text"] is None) for command in waiting["commands"]))
+        wiping = self.driver.call("tick", millis=1000)
+        self.check("generic release requests browser data wipe after cover interval", any(command["kind"] == "clear" and command["view"] == external for command in wiping["commands"]) and not any(command["kind"] == "start" or (command["kind"] == "cover" and command["view"] == external and command["text"] is None) for command in wiping["commands"]))
+        finished = self.driver.call("tick", millis=10_000)
+        self.check("generic wipe timeout closes retained browser and returns Home exactly once", not finished["locked"] and not any(item["id"] == external for item in finished["views"]) and sum(command["kind"] == "start" for command in finished["commands"]) == 1 and sum(command["kind"] == "close" and command["view"] == external and command["wipe"] for command in finished["commands"]) == 1)
+        repeated = self.driver.call("tick", millis=90_000)
+        self.check("completed generic abort does not repeat Home or reopen the exam", not repeated["locked"] and not any(command["kind"] in ("start", "close", "navigate") for command in repeated["commands"]))
 
     def connect_setup(self):
         self.origin = f"{self.scheme}://exam.example.test"

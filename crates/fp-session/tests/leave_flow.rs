@@ -829,3 +829,36 @@ fn finish_matching_and_log_host() {
     assert_eq!(blocked_host(None), "?");
     assert_eq!(blocked_host(Some(&u("about:blank"))), "?");
 }
+
+#[test]
+fn abort_during_an_existing_leave_preserves_the_cover_timer_and_returns_abort_completion() {
+    let mut k = Shell::new(Su, Conn, "att1", false);
+    let fx = k.flow.signed_hand_in_confirmed();
+    k.apply(fx);
+    k.advance(40.0);
+    assert!(k.flow.leaving());
+    assert!(k.flow.abort().is_empty());
+    k.advance(19.0);
+    assert!(!k.aborted);
+    k.advance(1.0);
+    assert!(k.aborted && k.completed.is_none() && k.wiped == 1);
+}
+
+#[test]
+fn wipe_ack_before_wipe_request_cannot_shortcut_the_cover_or_clear_recovery_marker() {
+    let mut leave = GentleLeave::new(MemoryLeaveMarker::default());
+    leave
+        .begin("attempt", &hosts(&["school.test"]), 0.0)
+        .unwrap();
+    assert!(leave.wipe_done().is_empty());
+    assert_eq!(leave.phase(), LeavePhase::Covering);
+    assert!(leave.store().load().is_some());
+    assert!(
+        leave
+            .timer_elapsed()
+            .iter()
+            .any(|fx| matches!(fx, LeaveEffect::Wipe(_)))
+    );
+    assert!(leave.wipe_done().contains(&LeaveEffect::Finished));
+    assert!(leave.store().load().is_none());
+}

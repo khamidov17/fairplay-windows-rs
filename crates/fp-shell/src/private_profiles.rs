@@ -10,9 +10,10 @@ use webview2_com::{ClearBrowsingDataCompletedHandler, ProfileDeletedEventHandler
 use windows::core::{Interface, PWSTR};
 
 const FILE: &str = "private-profiles.json";
+const CURSOR_FILE: &str = "private-profiles-sweep.json";
+const MAX_CURSOR_BYTES: usize = 128;
 const MAX_BYTES: usize = 128 * 1024;
 const MAX_NAMES: usize = 1024;
-pub const SWEEP_BATCH: usize = 64;
 
 type Completion = Box<dyn FnOnce(bool)>;
 
@@ -83,6 +84,31 @@ impl Ledger {
 
     pub fn names(&self) -> Vec<String> {
         self.names.borrow().iter().cloned().collect()
+    }
+
+    pub fn sweep_batch(&self) -> io::Result<Vec<String>> {
+        let cursor = self
+            .files
+            .read_identified(CURSOR_FILE, MAX_CURSOR_BYTES)?
+            .map(|(bytes, _)| {
+                let name: String = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                if !owned_name(&name) {
+                    return Err(io::Error::other("invalid private profile sweep cursor"));
+                }
+                Ok(name)
+            })
+            .transpose()?;
+        let selected = crate::profile_cleanup::sweep_batch(&self.names(), cursor.as_deref());
+        if let Some(last) = selected.last() {
+            let bytes = serde_json::to_vec(last).map_err(io::Error::other)?;
+            if bytes.len() > MAX_CURSOR_BYTES {
+                return Err(io::Error::other(
+                    "private profile sweep cursor is too large",
+                ));
+            }
+            self.files.write(CURSOR_FILE, &bytes)?;
+        }
+        Ok(selected)
     }
 
     pub fn add(&self, name: &str) -> io::Result<()> {
@@ -245,6 +271,106 @@ impl Drop for Deletion {
 mod tests {
     use super::*;
     const NAME: &str = "fpv12-12345678-1234-1234-1234-123456789abc-7";
+
+    fn seed(root: &std::path::Path, count: usize) -> Vec<String> {
+        let names: Vec<_> = (0..count)
+            .map(|index| format!("fpv{index:04}-12345678-1234-1234-1234-123456789abc-7"))
+            .collect();
+        StateFiles::new(root.to_owned())
+            .write(FILE, &serde_json::to_vec(&names).unwrap())
+            .unwrap();
+        names
+    }
+
+    #[test]
+    fn sweep_cursor_reopens_rotates_failed_names_and_preserves_deletion_evidence() {
+        let mut root = crate::profile::Profile::new().unwrap();
+        let names = seed(root.path(), 130);
+        let original = std::fs::read(root.path().join(FILE)).unwrap();
+        let mut seen = BTreeSet::new();
+        for expected in [
+            names[..64].to_vec(),
+            names[64..128].to_vec(),
+            [&names[128..], &names[..62]].concat(),
+        ] {
+            let ledger = Ledger::open(root.path().to_owned()).unwrap();
+            let batch = ledger.sweep_batch().unwrap();
+            assert_eq!(batch, expected);
+            let cursor: String =
+                serde_json::from_slice(&std::fs::read(root.path().join(CURSOR_FILE)).unwrap())
+                    .unwrap();
+            assert_eq!(Some(&cursor), batch.last());
+            seen.extend(batch);
+            assert_eq!(ledger.names(), names);
+            assert_eq!(std::fs::read(root.path().join(FILE)).unwrap(), original);
+        }
+        assert_eq!(seen.len(), names.len());
+        let ledger = Ledger::open(root.path().to_owned()).unwrap();
+        ledger.retire(&names[61]).unwrap();
+        let batch = Ledger::open(root.path().to_owned())
+            .unwrap()
+            .sweep_batch()
+            .unwrap();
+        assert_eq!(batch, names[62..126]);
+        drop(ledger);
+        root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn malformed_linked_or_unwritable_cursor_preserves_names_and_retry_position() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let mut root = crate::profile::Profile::new().unwrap();
+        let names = seed(root.path(), 130);
+        let ledger = Ledger::open(root.path().to_owned()).unwrap();
+        let path = root.path().join(CURSOR_FILE);
+        let original = std::fs::read(root.path().join(FILE)).unwrap();
+        for bytes in [
+            b"[".to_vec(),
+            b"\"Default\"".to_vec(),
+            vec![b'x'; MAX_CURSOR_BYTES + 1],
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(ledger.sweep_batch().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(ledger.names(), names);
+        }
+        std::fs::remove_file(&path).unwrap();
+        let previous = root.path().join("prior-cursor.json");
+        let bytes = serde_json::to_vec(&names[63]).unwrap();
+        std::fs::write(&previous, &bytes).unwrap();
+        std::fs::hard_link(&previous, &path).unwrap();
+        assert!(ledger.sweep_batch().is_err());
+        assert_eq!(std::fs::read(&previous).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let busy = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .open(&path)
+            .unwrap();
+        assert!(
+            ledger
+                .files
+                .read_identified(CURSOR_FILE, MAX_CURSOR_BYTES)
+                .is_ok()
+        );
+        assert!(ledger.sweep_batch().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(ledger.names(), names);
+        assert_eq!(std::fs::read(root.path().join(FILE)).unwrap(), original);
+        drop(busy);
+        assert_eq!(
+            Ledger::open(root.path().to_owned())
+                .unwrap()
+                .sweep_batch()
+                .unwrap(),
+            names[64..128]
+        );
+        drop(ledger);
+        root.cleanup(true).unwrap();
+    }
 
     #[test]
     fn ledger_refuses_unknown_names_duplicates_and_incomplete_writes() {

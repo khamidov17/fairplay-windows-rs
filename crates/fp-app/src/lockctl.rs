@@ -70,6 +70,7 @@ impl App {
         options: LockOptions,
     ) -> Result<(), LockRefusal> {
         if self.terminal()
+            || self.generic_aborting()
             || self.lockctl.owner.is_some()
             || self.lockctl.restore_timer.is_some()
             || self.p.lock.is_locked()

@@ -10,6 +10,26 @@ impl App {
         if self.terminal() {
             return;
         }
+        if self.generic_aborting() {
+            match &event {
+                Event::Tick => {
+                    self.run_due_timers();
+                    self.server_net_tick();
+                }
+                Event::SiteDataCleared { .. } => self.generic_event(&event),
+                Event::ViewReady { view }
+                    if self
+                        .generic
+                        .exam
+                        .as_ref()
+                        .is_some_and(|exam| exam.view == *view) =>
+                {
+                    self.view_ready(*view);
+                }
+                _ => {}
+            }
+            return;
+        }
         let event = match event {
             Event::NativeGuardEvent {
                 generation,
@@ -122,7 +142,14 @@ impl App {
 
     /// A synchronous WebView2 question. Anything on a view the app does not know is refused.
     pub fn query(&mut self, view: ViewId, query: &Query) -> Answer {
-        if self.terminal() {
+        if self.terminal()
+            || (self.generic_aborting()
+                && self
+                    .generic
+                    .exam
+                    .as_ref()
+                    .is_none_or(|exam| exam.view != view))
+        {
             return Answer::deny(query);
         }
         let Some(kind) = self.views.get(&view).map(|info| info.kind) else {

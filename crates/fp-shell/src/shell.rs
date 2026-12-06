@@ -334,11 +334,14 @@ impl Shell {
                 && !self.profile_retry_attempted.get(),
         );
         let ledger = profile.ledger();
-        *self.profile_sweep.borrow_mut() = ledger
-            .names()
-            .into_iter()
-            .take(crate::private_profiles::SWEEP_BATCH)
-            .collect();
+        let sweep = ledger.sweep_batch().map_err(|_| {
+            crate::diagnostics::write(
+                "webview",
+                "private browser cleanup cursor could not be safely advanced",
+            );
+            Error::from(E_FAIL)
+        })?;
+        *self.profile_sweep.borrow_mut() = sweep.into_iter().collect();
         *self.profile_ledger.borrow_mut() = Some(ledger);
         self.stage.set("environment creation");
         let weak = Rc::downgrade(self);
@@ -1825,6 +1828,11 @@ impl Shell {
                         for child in children {
                             if let Some(child) = self.view_by_brain(child) {
                                 self.remove_view(&child, false);
+                            } else {
+                                self.cancelled_popups.borrow_mut().insert(child);
+                                let request = self.pending_popups.borrow_mut().remove(&child);
+                                drop(request);
+                                self.popup_parents.borrow_mut().remove(&child);
                             }
                         }
                         if panes.is_empty() {

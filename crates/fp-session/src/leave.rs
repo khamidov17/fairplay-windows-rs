@@ -288,6 +288,9 @@ impl<S: LeaveMarkerStore> GentleLeave<S> {
 
     /// The wipe finished (or failed): the leave ends.
     pub fn wipe_done(&mut self) -> Vec<LeaveEffect> {
+        if self.stage != Some(Stage::WipeLimit) {
+            return Vec::new();
+        }
         self.end()
     }
 

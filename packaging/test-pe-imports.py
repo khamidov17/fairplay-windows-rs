@@ -2,6 +2,7 @@ import importlib.util
 import io
 from pathlib import Path
 import struct
+import re
 import unittest
 import zipfile
 
@@ -133,12 +134,35 @@ class ImportAuditTests(unittest.TestCase):
         with package([("app.exe", image()), ("hidden.dll", image(delayed="vcruntime140.dll"))]) as archive:
             with self.assertRaisesRegex(AUDIT.InvalidImage, "undeclared runtime"):
                 AUDIT.inspect_archive(archive, "fixture.zip")
-        with package([("app.exe", image()), ("lib/app/coreclr.dll", image())]) as archive:
-            with self.assertRaisesRegex(AUDIT.InvalidImage, "packaged runtime library"):
-                AUDIT.inspect_archive(archive, "fixture.zip")
+        for name in ["coreclr.dll", "lib/app/coreclr.dll"]:
+            with self.subTest(name=name):
+                with package([("app.exe", image()), (name, image())]) as archive:
+                    with self.assertRaisesRegex(AUDIT.InvalidImage, "packaged runtime library"):
+                        AUDIT.inspect_archive(archive, "fixture.zip")
         with package([("readme.txt", b"nothing executable")]) as archive:
             with self.assertRaisesRegex(AUDIT.InvalidImage, "no native executable"):
                 AUDIT.inspect_archive(archive, "fixture.zip")
+
+    def test_wrong_architecture_names_direct_image_and_archive_member(self):
+        data = image()
+        struct.pack_into("<H", data, 0x84, 0x14C)
+        with self.assertRaisesRegex(AUDIT.InvalidImage, r"FairPlay.Setup.exe: expected an x64 PE image"):
+            AUDIT.inspect_named(data, "FairPlay.Setup.exe")
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.writestr("lib/app/FairPlay.Shell.exe", image())
+            archive.writestr("lib/app/Update.exe", data)
+        output.seek(0)
+        with zipfile.ZipFile(output) as archive:
+            with self.assertRaisesRegex(AUDIT.InvalidImage, r"fixture.nupkg!lib/app/Update.exe: expected an x64 PE image"):
+                AUDIT.inspect_archive(archive, "fixture.nupkg")
+
+    def test_velopack_runtime_matches_the_strict_x64_audit(self):
+        script = Path(__file__).with_name("build.ps1").read_text(encoding="utf-8")
+        calls = re.findall(r"(?m)^\s*vpk pack .*?(?=\n\s*})", script, flags=re.DOTALL)
+        self.assertEqual(len(calls), 1)
+        self.assertRegex(calls[0], r"--runtime\s+win-x64(?:\s|$)")
+        self.assertIn('$Target -ne "x86_64-pc-windows-msvc"', script)
 
     def test_header_and_directory_bounds_are_refused(self):
         for offset, value in [(0x3C, 0xFFFFFFFF), (0x98 + 108, 17), (0x98 + 60, 0xFFFFFFFF)]:

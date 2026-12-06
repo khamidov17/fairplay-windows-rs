@@ -1,0 +1,62 @@
+import argparse
+import re
+from pathlib import Path
+
+
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def summarize(log):
+    target = "workspace"
+    failures = []
+    active = None
+    errors = []
+    for raw in log.splitlines():
+        line = ANSI.sub("", raw).strip()
+        if line.startswith(("Running ", "Doc-tests ")):
+            target = line
+            active = None
+        if line.startswith("---- ") and line.endswith(" ----"):
+            active = [target, line, []]
+            failures.append(active)
+            continue
+        if line.startswith("test result:") or line == "failures:":
+            active = None
+        if active is not None and line and len(active[2]) < 12:
+            active[2].append(line[:1000])
+        if line.startswith("error:") or "process didn't exit successfully" in line:
+            errors.append((target[:1000], line[:1000]))
+    output = ["Windows test failure digest (full evidence: windows-tests.log)"]
+    if not failures and not errors:
+        output.append("No failure diagnostics found; consult the Cargo exit status and full log.")
+    grouped = {}
+    for failure in failures:
+        grouped.setdefault(failure[0], []).append(failure)
+    selected = [items[0] for items in grouped.values()][:32]
+    for items in grouped.values():
+        for failure in items[1:]:
+            if len(selected) >= max(12, min(len(grouped), 32)):
+                break
+            selected.append(failure)
+    detail_limit = min(12, max(0, 180 // max(len(selected), 1) - 2))
+    for target, title, details in selected:
+        output.extend([target[:1000], title[:1000], *details[:detail_limit]])
+    if len(failures) > len(selected):
+        output.append(f"{len(failures) - len(selected)} additional failures are in the full log.")
+    for target, error in dict.fromkeys(errors[-12:]):
+        output.extend([target, error])
+    return "\n".join(output) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("log", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    result = summarize(args.log.read_text(encoding="utf-8-sig", errors="replace"))
+    args.output.write_text(result, encoding="utf-8")
+    print(result, end="")
+
+
+if __name__ == "__main__":
+    main()

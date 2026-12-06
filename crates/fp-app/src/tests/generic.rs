@@ -526,3 +526,173 @@ fn plain_renderer_crash_reopens_start_but_a_leaving_exam_never_reopens() {
     )));
     assert!(rig.lock.is_locked());
 }
+
+#[test]
+fn authorized_generic_release_retains_cover_until_wipe_ack_or_timeout_and_returns_home_once() {
+    for acknowledgement in [Some(true), Some(false), None] {
+        let (mut rig, view) = begin(PAGE, "registered", "supervised");
+        rig.send(Event::CloseRequested);
+        assert!(!rig.dialogs.is_empty());
+        rig.take();
+        rig.app.server_unlock_exam("test signed release", true);
+        rig.pump();
+        assert!(!rig.lock.is_locked());
+        assert!(rig.dialogs.is_empty());
+        assert!(rig.app.generic_aborting());
+        assert!(
+            rig.saw(|c| matches!(c, UiCommand::CoverView { view: v, text: Some(_) } if *v == view))
+        );
+        assert!(!rig.saw(|c| matches!(c, UiCommand::CloseView { view: v, .. } if *v == view)));
+        assert!(!rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })));
+        rig.send(Event::SiteDataCleared { view, ok: true });
+        assert!(rig.app.generic_aborting());
+        rig.net.clear_log();
+        rig.advance(Duration::from_secs(59), 1);
+        assert!(!rig.saw(|c| matches!(
+            c,
+            UiCommand::ClearSiteData { .. } | UiCommand::ShowStart { .. }
+        )));
+        assert!(rig.net.seen_to("/heartbeat").is_empty());
+        assert!(rig.net.seen_to("/app-beat").is_empty());
+        rig.advance(Duration::from_secs(1), 1);
+        assert!(rig.saw(|c| matches!(c, UiCommand::ClearSiteData { view: v, .. } if *v == view)));
+        assert!(rig.app.generic_aborting());
+        if let Some(ok) = acknowledgement {
+            rig.send(Event::SiteDataCleared { view, ok });
+        } else {
+            rig.advance(Duration::from_secs(10), 1);
+        }
+        assert!(!rig.app.external_active());
+        assert!(!rig.lock.is_locked());
+        rig.send(Event::SiteDataCleared { view, ok: true });
+        rig.advance(Duration::from_secs(90), 1);
+        let commands = rig.take();
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| matches!(c, UiCommand::ShowStart { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| matches!(c, UiCommand::CloseView { view: v, wipe: true } if *v == view))
+                .count(),
+            1
+        );
+        assert!(!commands.iter().any(
+            |c| matches!(c, UiCommand::Navigate { url, .. } if url.contains("external-done"))
+        ));
+    }
+}
+
+#[test]
+fn authorized_release_during_normal_leave_preserves_its_timer_and_changes_completion_to_home() {
+    let (mut rig, view) = begin(PAGE, "unregistered", "home");
+    rig.send(Event::CloseRequested);
+    rig.answer("1");
+    rig.advance(Duration::from_secs(40), 1);
+    rig.take();
+    rig.app.server_unlock_exam("test signed release", false);
+    rig.pump();
+    rig.advance(Duration::from_secs(19), 1);
+    assert!(!rig.saw(|c| matches!(c, UiCommand::ClearSiteData { .. })));
+    rig.advance(Duration::from_secs(1), 1);
+    assert!(rig.saw(|c| matches!(c, UiCommand::ClearSiteData { view: v, .. } if *v == view)));
+    rig.send(Event::SiteDataCleared { view, ok: true });
+    assert!(rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })));
+    assert!(
+        !rig.saw(|c| matches!(c, UiCommand::Navigate { url, .. } if url.contains("external-done")))
+    );
+}
+
+#[test]
+fn generic_abort_fences_stale_tickets_hidden_server_commands_and_exam_controls() {
+    let (mut rig, view) = begin(PAGE, "connected", "supervised");
+    rig.net.when("/connect-ticket", |_| {
+        reply(200, json!({"url": format!("{PAGE}?fp_ticket=stale")}))
+    });
+    rig.app
+        .external_open_with_ticket(url::Url::parse(PAGE).unwrap());
+    for job in rig.app.take_jobs() {
+        rig.app.job_done(job.run());
+    }
+    let tickets = rig.app.take_jobs();
+    assert!(!tickets.is_empty());
+    rig.app.server_unlock_exam("test signed release", false);
+    rig.pump();
+    rig.take();
+    for job in tickets {
+        rig.app.job_done(job.run());
+    }
+    let server = rig.app.server_view();
+    message(
+        &mut rig,
+        server,
+        json!({"action":"lock", "attempt_id":"another-attempt", "session":"another-session", "token":"another-token"}),
+    );
+    message(&mut rig, server, body(PAGE, "connected", "supervised"));
+    for action in [
+        ToolbarAction::Home,
+        ToolbarAction::Button("external_reload".into()),
+        ToolbarAction::Button("external_keep".into()),
+    ] {
+        rig.send(Event::Toolbar(action));
+    }
+    rig.send(Event::CloseRequested);
+    rig.send(Event::ProcessFailed {
+        view,
+        kind: ProcessFailure::Crashed,
+    });
+    rig.send(Event::SourceChanged {
+        view,
+        url: "https://school.test/exam/submitted".into(),
+    });
+    assert!(rig.dialogs.is_empty());
+    assert!(!rig.lock.is_locked());
+    assert!(rig.app.generic_aborting());
+    assert!(!rig.saw(|c| matches!(
+        c,
+        UiCommand::Navigate { .. }
+            | UiCommand::Reload { .. }
+            | UiCommand::ShowStart { .. }
+            | UiCommand::Quit { .. }
+    )));
+    assert!(matches!(
+        navigate(&mut rig, view, PAGE, 1),
+        Answer::Nav(NavDecision::Block { .. })
+    ));
+    assert_eq!(
+        rig.app.query(
+            view,
+            &Query::Resource {
+                url: PAGE.into(),
+                kind: ResourceKind::Subresource,
+                source: PAGE.into(),
+                method: Some("POST".into())
+            }
+        ),
+        Answer::Allow(true)
+    );
+}
+
+#[test]
+fn generic_release_before_view_ready_discards_initial_navigation_but_completes_wipe() {
+    let mut rig = Rig::new();
+    let server = page(&mut rig);
+    rig.net.when("api/app/update", |_| reply(200, json!({})));
+    message(&mut rig, server, body(PAGE, "unregistered", "home"));
+    let view = rig.view_of(ViewKind::External).unwrap();
+    assert!(!rig.app.views.get(&view).unwrap().ready);
+    rig.app.server_unlock_exam("test signed release", false);
+    rig.pump();
+    rig.take();
+    rig.send(Event::ViewReady { view });
+    assert!(!rig.saw(|c| matches!(c, UiCommand::Navigate { .. } | UiCommand::Reload { .. })));
+    rig.advance(Duration::from_secs(60), 1);
+    assert!(rig.saw(|c| matches!(c, UiCommand::ClearSiteData { view: v, .. } if *v == view)));
+    rig.send(Event::SiteDataCleared { view, ok: true });
+    assert!(rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })));
+    assert!(!rig.app.external_active());
+}

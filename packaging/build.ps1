@@ -44,6 +44,8 @@ Set-StrictMode -Version Latest
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 
+if ($Target -ne "x86_64-pc-windows-msvc") { throw "Packaging requires the x86_64-pc-windows-msvc target." }
+
 if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw "Version must be X.Y.Z or X.Y.Z.W, got '$Version'." }
 
 function Invoke-Checked([string]$what, [scriptblock]$command) {
@@ -229,7 +231,7 @@ $velopack = Join-Path $outDir "velopack"
 if (-not $SkipVelopack) {
     Invoke-Checked "dotnet tool install vpk" { dotnet tool update --global vpk --version $VpkVersion }
     Invoke-Checked "vpk pack" {
-        vpk pack --packId FairPlay.Exam --packVersion $Version --packTitle FairPlay --packDir $app `
+        vpk pack --packId FairPlay.Exam --packVersion $Version --packTitle FairPlay --packDir $app --runtime win-x64 `
             --mainExe FairPlay.Shell.exe --outputDir $velopack
     }
     foreach ($f in @("releases.win.json", "FairPlay.Exam-$Version-full.nupkg")) {

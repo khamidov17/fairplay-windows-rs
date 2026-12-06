@@ -308,7 +308,8 @@ impl App {
         self.server_clean_unlock(attempt.as_deref().unwrap_or(""));
         self.server_remove_marker(MARKER);
         self.server_remove_marker(PRE_MARKER);
-        if self.external_active() {
+        let generic_abort = self.generic_abort_on_unlock();
+        if self.external_active() && !generic_abort {
             self.generic_external_released();
         }
         self.canvas_clear(false);
@@ -320,7 +321,9 @@ impl App {
                 .session
                 .send_to_page(bridge::exited_message(attempt.as_deref()));
             self.server_run(commands);
-            self.after(Duration::from_secs(1), |app| app.server_leave_exam_screen());
+            if !generic_abort {
+                self.after(Duration::from_secs(1), |app| app.server_leave_exam_screen());
+            }
         }
     }
 

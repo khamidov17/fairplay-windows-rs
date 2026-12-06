@@ -180,6 +180,7 @@ impl App {
         let generation = self.generic.exam.as_ref().map(|exam| exam.generation);
         self.http(request, move |app, result| {
             if generation.is_none()
+                || app.generic_aborting()
                 || app.generic.exam.as_ref().map(|exam| exam.generation) != generation
             {
                 return;
@@ -251,7 +252,7 @@ impl App {
         let Some(exam) = self.generic.exam.as_ref() else {
             return;
         };
-        if exam.finishing || exam.heartbeat_busy {
+        if exam.finishing || exam.released || exam.heartbeat_busy {
             return;
         }
         let attempt = exam.attempt.clone();

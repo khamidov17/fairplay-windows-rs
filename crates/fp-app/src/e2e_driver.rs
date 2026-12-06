@@ -119,6 +119,9 @@ fn snapshot(rig: &mut Rig) -> Value {
             UiCommand::ClearSiteData { view, .. } => {
                 commands.push(json!({"kind":"clear","view":view}))
             }
+            UiCommand::CoverView { view, text } => {
+                commands.push(json!({"kind":"cover","view":view,"text":text}))
+            }
             UiCommand::Notice { text, error } => {
                 commands.push(json!({"kind":"notice","text":text,"error":error}))
             }

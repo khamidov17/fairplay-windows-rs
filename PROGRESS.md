@@ -2,6 +2,20 @@
 
 STATUS: IN PROGRESS
 
+## Round 13 checkpoint
+
+Inherited round-12 work was preserved and externally checkpointed by the coordinator as `bed0225`. This team made no Git mutations, remote calls or source-sibling writes. The initial supplied Windows report was `47682293146` at `b0177bb`: six failed targets, with only the already-corrected watchdog-report assertion visible. During this round the report changed to release-candidate run `47683438784` at `bed0225`: native packaging failed its x64 audit after Velopack explicitly defaulted to x86. Packaging now specifies `--runtime win-x64`, refuses a mismatched Rust target, and reports exact failing PE filenames/archive members. Strict audit and size checks remain enabled. Both the repaired candidate and separate Windows test workflow still need fresh execution; earlier shell/updater test traces remain unavailable.
+
+Four runtime slots were reused for coordinator/workspace/CI/server evidence, shell lifecycle and cleanup, generic authorized-release integration, and independent updater/recovery/lifecycle reviews. All 943 inventoried source paths match at initial verification. Free disk started at 6.3 GiB and remains above 2 GiB.
+
+Implemented and reviewed: generic authorized release retains its covered browser for 60 seconds, wipes with acknowledgement/timeout, then returns Home once; stale tickets, controls, new locks and premature wipe callbacks are fenced. A release during an existing leave preserves its timer and changes completion to Home, an explicitly documented difference from C# immediate teardown in that case. A parked renderer exit invalidates browser reuse. Native data clearing cancels pending popup authority before asynchronous wiping. A protected persistent cursor rotates bounded orphan-profile cleanup across restarts instead of repeatedly attempting only the first 64 names. Names remain pending until acknowledged deletion; malformed or unwritable cursor state explicitly refuses browser startup.
+
+CI retains a bounded failure digest after the complete Cargo log, selecting diagnostics fairly across test targets and preserving Cargo's failure status. Seven regression tests cover truncation, many failures, crashes and ANSI output. This should make future coordinator tails useful without weakening Windows tests.
+
+Validation: **1,426 native workspace tests pass, zero failed/ignored; host and Windows all-target Clippy, Windows all-target check, optional driver checks/dev build and final formatting pass.** Python checks pass 66 cases; sixteen DER and three PKCS12 fixtures verify. Copied-real-server suites pass **711 assertions**: coordinator/managed 493 plus actual App 109 per HTTP/verified HTTPS transport. These fixtures simulate OS/browser/storage effects. All 943 source paths match at final rehash. See docs/validation-round-13.md for command logs, intermediate formatting correction and evidence limits. Final free disk is about 5.2 GiB.
+
+The supplied failed candidate measured Setup 13,297,226 bytes, ZIP 10,785,814 and full update 13,070,665, all below the strict download budget. Corrected artifacts must be remeasured; production RAM remains unknown. See docs/footprint-round-13.md. Remaining gates include fresh Windows CI, physical input/desktop/display/device behavior, cross-process crash/relaunch and C# migration, institutional SSO/Box/Canvas/OJ and clipboard/Exit UX, configured installation/feed/apply/rollback, and comparable production RAM. STATUS remains IN PROGRESS.
+
 ## Round 12 checkpoint
 
 Round 12 preserves and continues the round-11 work, which the coordinator checkpointed as `b0177bb` during this run. No Git mutations or remote/GitHub calls were made by this team. Four runtime slots were used for coordinator recovery/integration, App flows, WebView lifecycle and independent updater/CI review.
@@ -211,7 +225,7 @@ Detailed source-mapped checklists are in `docs/parity-windows.md` (61 groups and
 - [ ] Connect signed hand-in/leave, Exit rules, pending offline leave and restart recovery.
 - [ ] HTTP/HTTPS exam equivalence, strict sign-in scope, start page and connected-site UX.
 - [ ] Managed exams, sealed answers, bridge, events/outbox and network recovery.
-- [ ] Generic authorized-unlock gentle abort: retain the covered browser for the source 60-second leave/wipe sequence instead of immediately destroying it. Round 12 identified the missing App integration; see docs/round-12-app.md.
+- [ ] Generic authorized-unlock gentle abort: implemented with App/session regressions and real signed-release HTTP/HTTPS App fixtures in round 13; actual Windows cover, data wiping and physical release acceptance remain required. See docs/round-13-app.md.
 - [ ] Win32 shell, Edge WebView2, all existing modes and dialogs, file/download/clipboard restrictions.
 - [ ] Native keyboard/desktop/window/process/session lockdown and restoration.
 - [ ] VM/remote/VPN/security checks and device preview.
@@ -297,11 +311,11 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md` and any newly supplied full Windows test log. Current report is run `47682293146`, checkpoint `b0177bb154ee27ad15332b8e55e00bc71cf8130c`, six failing targets. The 250-line tail only exposes the watchdog-report count failure. Validate the round-12 reporter correction and source-derived watchdog gate-file fixture correction; obtain exact failure traces for fp-shell lib/production_smoke/windows_smoke and fp-update lib before guessing fixes. Bounded shell child diagnostics are now included for subsequent runs.
-2. Read `docs/validation-round-12.md` and round-12 component records. Preserve uncommitted work; coordinator owns commits/pushes. Inspect disk before builds and serialize Cargo/server crypto suites. Rehash the 943-path source snapshot and check new source drift.
-3. Execute new Windows regressions for Home park/popup/draft cancellation, process failure mapping, hard-linked downloads, linked staging/extraction, reused HWND/journal preservation and watchdog report fixtures. Cross-compilation is not Windows execution.
-4. After CI repairs, integrate the source generic authorized-unlock gentle-abort cover/wipe sequence recorded in round-12-app.md, retaining recovery, lock ownership and start-page policy. Validate institutional reference/Box/NetID sign-in, clipboard separation, Exit hiding, profile wipe and Home reuse on actual Windows.
-5. Validate cross-process crash/relaunch/restoration, C# migration and restore-only; trusted configured installation and `/api/app/update` download/apply/health/rollback; physical input/desktop/display/device effects. Measure strictly under-20,000,000-byte downloads and equivalent C#/Rust production host RAM from coordinator-supplied Windows artifacts.
-6. Use four available runtime slots with separate ownership and independent cross-review. Keep STATUS: IN PROGRESS until every required parity/runtime/review gate and fresh Windows CI pass.
+1. Read `ci/LAST-RUN.md` and supplied full Windows logs. Latest handoff report is release-candidate run `47683438784`, checkpoint `bed02255873d49c9b5b652064eb801ce0d95308c`: packaged x64 audit failed after Velopack defaulted to x86. Validate explicit `--runtime win-x64` repair and strict named PE audit on Windows. Remeasure corrected Setup/ZIP/full-package downloads. The previous separate Windows workspace report had six failed targets; obtain its fresh outcome and full failure sections. Do not infer workspace success from release-candidate packaging.
+2. Read `docs/validation-round-13.md` and component records. Preserve uncommitted round-13 work; coordinator owns commits/pushes. Recheck disk before builds, serialize Cargo/crypto-heavy suites, and rehash the 943-path source snapshot for drift.
+3. Execute the new Windows regressions: parked-renderer reuse refusal, pending popup cancellation during data clearing, protected sweep-cursor persistence/refusal/rotation, plus inherited round-12 restoration/update/watchdog cases. Portable and cross-compiled tests do not establish Windows runtime success. CI now appends a bounded target-balanced failure digest and preserves the full log.
+4. Validate generic authorized-release cover for 60 seconds, data-wipe acknowledgement/timeout and exactly-once Home on actual Windows. Portable and real-signed-server App tests pass; actual browser erasure and institutional submission acceptance remain required. Validate reference/Box/NetID sign-in, clipboard separation, Exit hiding and Home reuse.
+5. Validate physical keyboard/desktop/display/device behavior, cross-process crash/relaunch/restoration, C# migration and restore-only; trusted configured installer and `/api/app/update` download/apply/health/rollback. Obtain comparable C#/Rust production host RAM and installed-size evidence. Existing failed candidate sizes meet the download budget but do not accept the corrected release.
+6. Use four runtime slots with separate ownership and independent cross-review. Keep STATUS: IN PROGRESS until all parity/runtime/review gates and fresh Windows CI pass.
 
-Suggested checkpoint group: round-12 crash-ticket/heartbeat recovery, parked-pane authority, hidden-window recovery evidence, updater staging/cache safety, Windows fixture/diagnostic corrections and consolidated validation.
+Suggested checkpoint groups: generic covered authorized release and real-server evidence; shell parked-process/popup cleanup and fair protected profile sweeping; Windows failure digest and explicit x64 packaging repair; consolidated validation/footprint records.

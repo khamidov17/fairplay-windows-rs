@@ -158,11 +158,14 @@ def inspect(data):
     return {"normal_imports": normal, "delay_imports": delayed, "clr_directory": False}
 
 
-def inspect_named(data, name):
+def inspect_named(data, name, context=None):
     basename = name.replace("\\", "/").rsplit("/", 1)[-1]
-    if forbidden_import(basename):
-        raise InvalidImage("packaged runtime library is forbidden: " + basename)
-    return inspect(data)
+    try:
+        if forbidden_import(basename):
+            raise InvalidImage("packaged runtime library is forbidden: " + basename)
+        return inspect(data)
+    except InvalidImage as error:
+        raise InvalidImage(f"{context or name}: {error}") from error
 
 
 def inspect_archive(archive, name):
@@ -179,7 +182,7 @@ def inspect_archive(archive, name):
             raise InvalidImage("encrypted or oversized packaged executable")
         with archive.open(entry) as stream:
             data = stream.read(MAX_IMAGE_BYTES + 1)
-        result = inspect_named(data, entry.filename)
+        result = inspect_named(data, entry.filename, name + "!" + entry.filename)
         reports.append({"file": name + "!" + entry.filename, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), **result})
     if not reports:
         raise InvalidImage("package contains no native executable")
@@ -199,7 +202,7 @@ def main():
         for path in args.images:
             with path.open("rb") as stream:
                 data = stream.read(MAX_IMAGE_BYTES + 1)
-            result = inspect_named(data, path.name)
+            result = inspect_named(data, str(path))
             reports.append({"file": path.name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), **result})
         for path in args.archive:
             if path.stat().st_size > MAX_IMAGE_BYTES:

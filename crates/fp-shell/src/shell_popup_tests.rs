@@ -246,6 +246,45 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     exercise_panel_controls(&shell, &parent, &rules);
     exercise_draft_capture_and_recovery(&parent_pane, &origin);
     exercise_all_profile_cookie_cleanup(&parent_pane);
+    shell.open_view(view(51, Some(format!("{origin}/wipe-parent"))));
+    pump_until("wipe parent navigation", || {
+        shell
+            .view_by_brain(51)
+            .and_then(|view| view.main_pane())
+            .is_some_and(|pane| source(&pane) == format!("{origin}/wipe-parent"))
+    });
+    let wipe_parent = shell.view_by_brain(51).unwrap();
+    let wipe_pane = wipe_parent.main_pane().unwrap();
+    next.set(52);
+    assert_eq!(
+        evaluate(&wipe_pane, "window.open('/wipe-child'); true"),
+        true
+    );
+    pump_until("deferred popup before all-data wipe", || {
+        shell.pending_popups.borrow().contains_key(&52)
+    });
+    assert_eq!(
+        shell.popup_parents.borrow().get(&52),
+        Some(&wipe_parent.key)
+    );
+    shell.application_command(UiCommand::ClearSiteData {
+        view: 51,
+        keep_hosts: Vec::new(),
+    });
+    assert!(!shell.pending_popups.borrow().contains_key(&52));
+    assert!(!shell.popup_parents.borrow().contains_key(&52));
+    assert!(shell.cancelled_popups.borrow().contains(&52));
+    assert!(wipe_pane.core().is_none());
+    shell.application_command(UiCommand::OpenView {
+        view: 52,
+        kind: fp_app::api::ViewKind::External,
+        profile: ProfileKind::Private,
+    });
+    assert!(!shell.cancelled_popups.borrow().contains(&52));
+    assert!(shell.view_by_brain(52).is_none());
+    pump_until("all-data wipe acknowledgement", || wipe_pane.data_cleared());
+    shell.remove_view(&wipe_parent, true);
+    next.set(42);
     let asset_root = std::env::temp_dir().join(format!(
         "fairplay-assets-browser-{}-{}",
         std::process::id(),
@@ -375,6 +414,7 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     pump_until("parent after popup parking", || {
         source(&parent_pane) == format!("{origin}/parent")
     });
+    crate::pane::callback_tests::parked_renderer_exit_refuses_reuse(&child_pane);
     shell.remove_view(&child, false);
     assert!(
         evaluate(&parent_pane, "document.cookie")

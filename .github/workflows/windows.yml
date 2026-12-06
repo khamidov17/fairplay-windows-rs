@@ -64,6 +64,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B tools/test-update-feed.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/test-summarize-windows-tests.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Type-check all Windows targets
         run: cargo check --locked --workspace --all-targets --target x86_64-pc-windows-msvc
       - name: Lint all Windows targets
@@ -75,13 +77,19 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force out/validation | Out-Null
           cargo test --locked --workspace --no-fail-fast --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath out/validation/windows-tests.log
-          exit $LASTEXITCODE
+          $testExit = $LASTEXITCODE
+          python -B tools/summarize-windows-tests.py out/validation/windows-tests.log --output out/validation/windows-test-failures.txt
+          $summaryExit = $LASTEXITCODE
+          if ($testExit -ne 0) { exit $testExit }
+          exit $summaryExit
       - name: Preserve Windows test diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: fairplay-windows-test-diagnostics
-          path: out/validation/windows-tests.log
+          path: |
+            out/validation/windows-tests.log
+            out/validation/windows-test-failures.txt
           if-no-files-found: ignore
           retention-days: 14
       - name: Build all Windows crates

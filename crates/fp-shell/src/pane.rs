@@ -119,6 +119,7 @@ pub struct Pane {
     pending_navigation: RefCell<Option<String>>,
     pending_kind: Cell<NavKind>,
     parked: Cell<bool>,
+    parked_process_exited: Cell<bool>,
     blank_pending: Cell<bool>,
     blank_id: Cell<u64>,
     sink: Weak<dyn PaneSink>,
@@ -216,6 +217,7 @@ impl Pane {
             pending_navigation: RefCell::new(None),
             pending_kind: Cell::new(NavKind::NewDocument),
             parked: Cell::new(false),
+            parked_process_exited: Cell::new(false),
             blank_pending: Cell::new(false),
             blank_id: Cell::new(0),
             sink,
@@ -886,15 +888,22 @@ impl Pane {
                     };
                     let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
                     args.ProcessFailedKind(&mut kind)?;
-                    if recoverable_process_exit(kind) {
-                        pane.emit(PaneEvent::ProcessExited);
-                    }
+                    pane.process_failed(kind);
                     Ok(())
                 })),
                 &mut token,
             )?;
         }
         Ok(())
+    }
+
+    fn process_failed(&self, kind: COREWEBVIEW2_PROCESS_FAILED_KIND) {
+        if recoverable_process_exit(kind) {
+            if self.parked.get() {
+                self.parked_process_exited.set(true);
+            }
+            self.emit(PaneEvent::ProcessExited);
+        }
     }
 
     fn nav_info(
@@ -1439,6 +1448,9 @@ impl Pane {
     }
 
     pub fn unpark(&self) -> Result<()> {
+        if self.parked_process_exited.get() {
+            return Err(E_FAIL.into());
+        }
         let (controller, webview) = self.pair()?;
         crate::parking::native::resume(&controller, &webview)?;
         self.parked.set(false);
@@ -1518,6 +1530,18 @@ pub(crate) mod callback_tests {
         ] {
             assert!(!recoverable_process_exit(kind));
         }
+    }
+
+    pub(crate) fn parked_renderer_exit_refuses_reuse(pane: &Rc<Pane>) {
+        pane.park().unwrap();
+        pane.process_failed(COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED);
+        pane.unpark().unwrap();
+        assert!(!pane.parked.get());
+        pane.park().unwrap();
+        pane.process_failed(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED);
+        assert!(pane.unpark().is_err());
+        assert!(pane.parked.get());
+        assert!(pane.unpark().is_err());
     }
 
     pub(crate) fn park_clearing_deferred_navigation(pane: &Rc<Pane>) {

@@ -566,6 +566,7 @@ impl<S: LeaveMarkerStore> GenericExamFlow<S> {
     pub fn abort(&mut self) -> Vec<FlowEffect> {
         let mut fx = Vec::new();
         if self.leaving {
+            self.leave_kind = LeaveKind::Abort;
             return fx;
         }
         self.leaving = true;

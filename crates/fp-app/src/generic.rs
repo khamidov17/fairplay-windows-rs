@@ -467,7 +467,7 @@ impl App {
         let Some(exam) = self.generic.exam.as_mut() else {
             return;
         };
-        if exam.finishing {
+        if exam.finishing || exam.released {
             return;
         }
         if exam
@@ -711,7 +711,10 @@ impl App {
                 }),
                 FlowEffect::EnterExitCode => self.server_prompt_exit(),
                 FlowEffect::LeaveCompleted(reason) => self.external_finish(&reason),
-                FlowEffect::AbortCompleted => self.generic_external_released(),
+                FlowEffect::AbortCompleted => {
+                    self.generic_external_released();
+                    self.server_go_home();
+                }
                 FlowEffect::SelfStartedLeaving | FlowEffect::SelfStartedLeft => {}
             }
         }
@@ -721,7 +724,7 @@ impl App {
         let Some(exam) = self.generic.exam.as_ref() else {
             return;
         };
-        if exam.finishing {
+        if exam.finishing || exam.released {
             return;
         }
         let attempt = exam.attempt.clone();
@@ -744,6 +747,39 @@ impl App {
             },
         );
         self.view_command(view, UiCommand::ShowView { view });
+    }
+
+    pub(crate) fn generic_aborting(&self) -> bool {
+        self.generic.exam.as_ref().is_some_and(|exam| exam.released)
+    }
+
+    pub(crate) fn generic_abort_on_unlock(&mut self) -> bool {
+        if self.lock_held() || self.generic.run.is_none() {
+            return false;
+        }
+        let Some(exam) = self.generic.exam.as_mut() else {
+            return false;
+        };
+        if exam.released {
+            return true;
+        }
+        exam.released = true;
+        exam.heartbeat_busy = false;
+        if let Some(info) = self.views.get_mut(&exam.view) {
+            info.queued.clear();
+        }
+        self.generic.managed = None;
+        self.generic.ticket_wait = None;
+        self.generic.ticket_generation = self.generic.ticket_generation.wrapping_add(1);
+        let run = self.generic.run.as_mut().expect("generic run");
+        let sheet = run.sheet.take();
+        let effects = run.flow.abort();
+        if let Some(id) = sheet {
+            self.dismiss(id);
+        }
+        self.generic_effects(effects);
+        self.emit(UiCommand::SetToolbar(ToolbarState::default()));
+        true
     }
 
     pub(crate) fn generic_external_released(&mut self) {
@@ -956,8 +992,9 @@ impl App {
             .exam
             .as_ref()
             .is_none_or(|exam| exam.view != view || exam.finishing)
-            || self.lock_owner() != Some(LockOwner::Managed)
-            || !self.p.lock.is_locked()
+            || (!self.generic_aborting()
+                && (self.lock_owner() != Some(LockOwner::Managed) || !self.p.lock.is_locked()))
+            || (self.generic_aborting() && !matches!(query, Query::Resource { .. }))
         {
             return Answer::deny(query);
         }

@@ -1,3 +1,17 @@
+pub(crate) const SWEEP_BATCH: usize = 64;
+
+pub(crate) fn sweep_batch(names: &[String], cursor: Option<&str>) -> Vec<String> {
+    let start = cursor.map_or(0, |cursor| {
+        names.partition_point(|name| name.as_str() <= cursor)
+    });
+    names[start..]
+        .iter()
+        .chain(&names[..start])
+        .take(SWEEP_BATCH)
+        .cloned()
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum LegacyKind {
     CSharp,
@@ -40,6 +54,33 @@ impl LegacyKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_rotates_past_failed_prefix_without_duplicates_or_unbounded_work() {
+        let names: Vec<_> = (0..130)
+            .map(|index| format!("profile-{index:04}"))
+            .collect();
+        let first = sweep_batch(&names, None);
+        assert_eq!(first, names[..64]);
+        let second = sweep_batch(&names, first.last().map(String::as_str));
+        assert_eq!(second, names[64..128]);
+        let third = sweep_batch(&names, second.last().map(String::as_str));
+        assert_eq!(third, [&names[128..], &names[..62]].concat());
+        let all: std::collections::BTreeSet<_> =
+            first.iter().chain(&second).chain(&third).collect();
+        assert_eq!(all.len(), names.len());
+        assert_eq!(third.len(), SWEEP_BATCH);
+    }
+
+    #[test]
+    fn sweep_handles_retired_cursor_empty_names_and_wrap_without_repeating_entries() {
+        let names: Vec<_> = ["a", "c", "e"].into_iter().map(str::to_owned).collect();
+        assert_eq!(sweep_batch(&names, Some("b")), ["c", "e", "a"]);
+        assert_eq!(sweep_batch(&names, Some("c")), ["e", "a", "c"]);
+        assert_eq!(sweep_batch(&names, Some("z")), names);
+        assert_eq!(sweep_batch(&names, Some("0")), names);
+        assert!(sweep_batch(&[], Some("c")).is_empty());
+    }
 
     #[test]
     fn legacy_csharp_recognizes_only_known_private_folder_forms() {
