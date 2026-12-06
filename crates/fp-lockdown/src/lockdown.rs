@@ -218,7 +218,13 @@ impl Worker {
     fn stop(mut self, wait: Duration) {
         self.stop.store(true, Ordering::SeqCst);
         self.signal.notify();
-        if self.done.recv_timeout(wait).is_ok()
+        // Called from the worker's own thread (a callback that unlocks): never wait for itself.
+        let own_thread = self
+            .handle
+            .as_ref()
+            .is_some_and(|h| h.thread().id() == thread::current().id());
+        if !own_thread
+            && self.done.recv_timeout(wait).is_ok()
             && let Some(handle) = self.handle.take()
         {
             let _ = handle.join();
@@ -1123,7 +1129,8 @@ impl Shared {
         }
         match &outcome.blocking_text {
             None => self.ports.surface.hide_blocking(),
-            // Polite: no red screen, no button.
+            // Polite never offers "close these apps" (nothing is ever forced); the blocking
+            // screen itself only appears for a real problem the engine reports.
             Some(text) => self
                 .ports
                 .surface
@@ -1429,6 +1436,14 @@ mod tests {
     }
 
     fn rig(on_exam_desktop: bool, elevated: bool) -> Rig {
+        rig_with(on_exam_desktop, elevated, None)
+    }
+
+    fn rig_with(
+        on_exam_desktop: bool,
+        elevated: bool,
+        on_emergency: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Rig {
         let log: Log = Arc::default();
         let events = Arc::new(Events::default());
         let kb = Arc::new(Mutex::new(KbState {
@@ -1500,6 +1515,9 @@ mod tests {
                 on_event: events.sink(),
                 on_emergency_exit: Arc::new(move || {
                     e.fetch_add(1, Ordering::SeqCst);
+                    if let Some(hook) = &on_emergency {
+                        hook();
+                    }
                 }),
                 on_reload: Arc::new(move |_| {
                     r.fetch_add(1, Ordering::SeqCst);
@@ -2079,5 +2097,37 @@ mod tests {
         });
         assert_eq!(r.events.of(events::OTHER_APP_FOREGROUND)[0], "pid=5");
         r.lock.unlock();
+    }
+
+    #[test]
+    fn an_emergency_callback_may_unlock_on_the_pump_thread_without_hanging() {
+        let slot: Arc<Mutex<Option<Arc<Lockdown>>>> = Arc::default();
+        let hook_slot = slot.clone();
+        let r = rig_with(
+            false,
+            false,
+            Some(Arc::new(move || {
+                let lock = hook_slot.lock().unwrap().clone();
+                if let Some(lock) = lock {
+                    lock.unlock();
+                }
+            })),
+        );
+        let Rig {
+            lock,
+            kb,
+            emergency,
+            ..
+        } = r;
+        let lock = Arc::new(lock);
+        *slot.lock().unwrap() = Some(lock.clone());
+        lock.lock(OPTS).unwrap();
+        kb.lock()
+            .unwrap()
+            .queue
+            .push_back(KeyboardEvent::EmergencyExit);
+        wait_for("the unlock", || !lock.is_locked());
+        assert_eq!(emergency.load(Ordering::SeqCst), 1);
+        slot.lock().unwrap().take();
     }
 }
