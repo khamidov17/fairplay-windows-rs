@@ -117,11 +117,20 @@ BoxPolicy/BoxSpec (the `box` object is kept raw in `InMessage::box_spec`), async
 Known small deviations: lowercasing uses Rust `to_lowercase` (C# ToLowerInvariant); `short_address` shows the
 ASCII (punycode) host; regexes are linear-time.
 
-## Should move into fp-core later
+## Moved into fp-core (round 7)
 
-UrlNormalizer (`address`), WebSearch, TopSites/RecentSites, SiteStatusCache, SiteRule/CanvasScope host rules,
-BoxSpec parsing, `ExamBinding`, `GenericExamConfig`, NativeBackoff and IdentityRenewal (with `poll`/`release`),
-the leave marker and `GentleLeave`.
+- `NativeBackoff`, `NativeRenewSchedule` and `NativePollPlan` were duplicates of `fp_core::native_schedule`
+  (`RenewSchedule`, `PollPlan`, `Pace`, `Outcome`, `RetryAfter`). They are deleted; `fp_session::poll` re-exports
+  the fp-core types (`Duration` based, random passed per call). Added `PollPlan::state_path/is_state_path`.
+  The C# vectors are ported against the fp-core API in `tests/session_core.rs`.
+- `SiteRule` is `fp_core::site_rule::SiteRule` (shared with fp-modes); `fp_session::site_rule` re-exports it.
+
+## Stays in fp-session
+
+UrlNormalizer (`address`, its own punycode/IP handling: no overlapping fp-core code), WebSearch, TopSites /
+RecentSites, SiteStatusCache, CanvasScope rules, BoxSpec parsing, `ExamBinding`, `GenericExamConfig`,
+`IdentityRenewal`, the leave marker and `GentleLeave`: nothing in fp-core implements them, only the exam session
+and the app use them, so moving them would only add a crate hop.
 
 ## CI record
 
