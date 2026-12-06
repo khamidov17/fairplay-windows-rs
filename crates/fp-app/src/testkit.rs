@@ -1,0 +1,651 @@
+//! Fakes for the platform ports and a rig that drives an `App` end to end. Test builds only.
+//! The fakes replace the transport and Win32; every decision under test is the real `fp-core`,
+//! `fp-session`, `fp-modes` and `fp-lockdown` logic.
+
+use crate::api::*;
+use crate::app::{App, Job};
+use crate::config::AppConfig;
+use crate::ports::*;
+use fp_core::connect::session::{PendingLeaveStore, StoreError};
+use fp_core::connect::wire::PendingLeave;
+use fp_core::crypto::device::DeviceKey;
+use fp_core::http::{ApiRequest, ApiResponse};
+use fp_core::native_lock::{NativeLockState, NativeLockStore, StoreError as NativeStoreError};
+use fp_core::outbox;
+use fp_core::process_consent::PreLockChoice;
+use fp_lockdown::lockdown::{LockError, LockOptions, LockStatus};
+use fp_lockdown::polite::AppInWay;
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use zeroize::Zeroizing;
+
+pub const TEST_KEY: &str = "test-app-key-0123456789-0123456789-abcdef";
+pub const SERVER: &str = "https://exam.test";
+
+pub fn config() -> Arc<AppConfig> {
+    let json = serde_json::json!({
+        "ServerUrl": SERVER, "AppKey": TEST_KEY,
+        "Pins": ["lrzsBiZJdvN0YHeazyjFp8/oo8Cq4RqP/O4FwL3fCMY="],
+        "RequireSignedVerdicts": true,
+        "NativeExitPublicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "NativeLockSigningPublicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "WatchdogSha256": "0".repeat(64),
+    })
+    .to_string();
+    Arc::new(AppConfig::release(Some(&json)).expect("test config"))
+}
+
+// ---- clock ----
+
+pub struct ManualClock {
+    mono: Mutex<Duration>,
+    wall: Mutex<i64>,
+}
+
+impl ManualClock {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            mono: Mutex::new(Duration::from_secs(1)),
+            wall: Mutex::new(1_800_000_000_000),
+        })
+    }
+    pub fn advance(&self, by: Duration) {
+        *self.mono.lock().unwrap() += by;
+        *self.wall.lock().unwrap() += by.as_millis() as i64;
+    }
+}
+
+impl Clock for ManualClock {
+    fn mono(&self) -> Duration {
+        *self.mono.lock().unwrap()
+    }
+    fn wall_ms(&self) -> i64 {
+        *self.wall.lock().unwrap()
+    }
+    fn server_ms(&self) -> i64 {
+        self.wall_ms()
+    }
+    fn observe_server(&self, _: SystemTime, _: SystemTime, _: Instant) {}
+    fn skew_seconds(&self) -> Option<i64> {
+        None
+    }
+}
+
+// ---- transport ----
+
+pub type Responder = Box<dyn FnMut(&ApiRequest) -> Option<Result<ApiResponse, NetFailure>> + Send>;
+
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub method: fp_core::http::Method,
+    pub endpoint: String,
+    pub body: Vec<u8>,
+    pub bearer: String,
+    pub headers: Vec<(String, String)>,
+}
+
+impl Seen {
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body).unwrap_or(serde_json::Value::Null)
+    }
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Default)]
+struct Net {
+    log: Vec<Seen>,
+    rules: Vec<Responder>,
+    offline: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct FakeTransport(Arc<Mutex<Net>>);
+
+pub fn reply(status: u16, body: serde_json::Value) -> Result<ApiResponse, NetFailure> {
+    Ok(ApiResponse {
+        status,
+        body: Zeroizing::new(body.to_string().into_bytes()),
+        date: None,
+        received_tick: Instant::now(),
+        received_local_time: SystemTime::now(),
+        retry_after: None,
+        etag: None,
+    })
+}
+
+impl FakeTransport {
+    /// Answers the first request a rule returns `Some` for; later rules are older.
+    pub fn on(
+        &self,
+        rule: impl FnMut(&ApiRequest) -> Option<Result<ApiResponse, NetFailure>> + Send + 'static,
+    ) {
+        self.0.lock().unwrap().rules.insert(0, Box::new(rule));
+    }
+    /// Answer every request whose endpoint contains `part`.
+    pub fn when(
+        &self,
+        part: &'static str,
+        answer: impl Fn(&ApiRequest) -> Result<ApiResponse, NetFailure> + Send + 'static,
+    ) {
+        self.on(move |request| request.endpoint.contains(part).then(|| answer(request)));
+    }
+    pub fn set_offline(&self, offline: bool) {
+        self.0.lock().unwrap().offline = offline;
+    }
+    pub fn seen(&self) -> Vec<Seen> {
+        self.0.lock().unwrap().log.clone()
+    }
+    pub fn seen_to(&self, part: &str) -> Vec<Seen> {
+        self.seen()
+            .into_iter()
+            .filter(|s| s.endpoint.contains(part))
+            .collect()
+    }
+    pub fn clear_log(&self) {
+        self.0.lock().unwrap().log.clear();
+    }
+}
+
+impl ApiTransport for FakeTransport {
+    fn execute(&self, request: ApiRequest) -> Result<ApiResponse, NetFailure> {
+        let mut net = self.0.lock().unwrap();
+        net.log.push(Seen {
+            method: request.method,
+            endpoint: request.endpoint.clone(),
+            body: request.body.to_vec(),
+            bearer: request.bearer.to_string(),
+            headers: request
+                .extra_headers
+                .iter()
+                .map(|(n, v)| (n.clone(), v.to_string()))
+                .collect(),
+        });
+        if net.offline {
+            return Err(NetFailure::Unreachable);
+        }
+        for rule in net.rules.iter_mut() {
+            if let Some(answer) = rule(&request) {
+                return answer;
+            }
+        }
+        Err(NetFailure::Unreachable)
+    }
+}
+
+// ---- lockdown ----
+
+#[derive(Default)]
+pub struct LockLog {
+    pub calls: Vec<String>,
+    pub locked: bool,
+    pub fail_lock: bool,
+    pub apps: Vec<AppInWay>,
+    pub teacher: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct FakeLock(pub Arc<Mutex<LockLog>>);
+
+impl FakeLock {
+    pub fn calls(&self) -> Vec<String> {
+        self.0.lock().unwrap().calls.clone()
+    }
+    pub fn count(&self, name: &str) -> usize {
+        self.calls().iter().filter(|c| c.starts_with(name)).count()
+    }
+}
+
+impl LockHost for FakeLock {
+    fn recover_on_start(&self) -> RecoverReport {
+        self.0.lock().unwrap().calls.push("recover_on_start".into());
+        RecoverReport {
+            restored_something: false,
+            clean: true,
+        }
+    }
+    fn lock(&self, options: LockOptions) -> Result<(), LockError> {
+        let mut log = self.0.lock().unwrap();
+        log.calls
+            .push(format!("lock native={}", options.native_lock));
+        if log.fail_lock {
+            return Err(LockError::KeyboardHookRefused);
+        }
+        log.locked = true;
+        Ok(())
+    }
+    fn unlock(&self, authority: ReleaseAuthority) {
+        let mut log = self.0.lock().unwrap();
+        log.calls.push(format!("unlock {}", authority.reason()));
+        log.locked = false;
+    }
+    fn is_locked(&self) -> bool {
+        self.0.lock().unwrap().locked
+    }
+    fn status(&self) -> LockStatus {
+        LockStatus {
+            locked: self.is_locked(),
+            previewing: false,
+            summary: "vm=0,disp=1".into(),
+            blocking: None,
+            lock_mode: None,
+            machine_policy_applied: false,
+            restore_pending: false,
+        }
+    }
+    fn polite_prepare(&self, choice: PreLockChoice, _: &[AppInWay]) {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("polite_prepare {choice:?}"));
+    }
+    fn polite_reset(&self) {
+        self.0.lock().unwrap().calls.push("polite_reset".into());
+    }
+    fn apps_in_the_way(&self) -> Vec<AppInWay> {
+        self.0.lock().unwrap().apps.clone()
+    }
+    fn quit_apps(&self, _: Duration) -> Vec<String> {
+        self.0.lock().unwrap().calls.push("quit_apps".into());
+        Vec::new()
+    }
+    fn teacher_allowed(&self, names: Vec<String>, locked: bool) -> bool {
+        let mut log = self.0.lock().unwrap();
+        log.calls
+            .push(format!("teacher_allowed {} locked={locked}", names.len()));
+        log.teacher = names;
+        true
+    }
+    fn restart_reporting(&self) {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .push("restart_reporting".into());
+    }
+    fn request_check(&self) {}
+    fn check_summary(&self) -> String {
+        "vm=0".into()
+    }
+    fn clear_clipboard(&self) {}
+    fn set_reload_allowed(&self, _: bool, _: LockOptions) {}
+    fn close_blocked_now(&self) {}
+    fn start_preview(&self) -> bool {
+        true
+    }
+    fn stop_preview(&self) {}
+    fn is_previewing(&self) -> bool {
+        false
+    }
+}
+
+// ---- helper ----
+
+#[derive(Default)]
+pub struct HelperLog {
+    pub started: usize,
+    pub released: usize,
+    pub running: bool,
+    pub fail_start: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct FakeHelper(pub Arc<Mutex<HelperLog>>);
+
+impl HelperHost for FakeHelper {
+    fn start(&self, _: u64) -> Result<(), HelperError> {
+        let mut log = self.0.lock().unwrap();
+        if log.fail_start {
+            return Err(HelperError::NotReady);
+        }
+        log.started += 1;
+        log.running = true;
+        Ok(())
+    }
+    fn is_running(&self) -> bool {
+        self.0.lock().unwrap().running
+    }
+    fn release(&self, _: &ReleaseAuthority) -> Result<(), HelperError> {
+        let mut log = self.0.lock().unwrap();
+        log.released += 1;
+        log.running = false;
+        Ok(())
+    }
+}
+
+// ---- identity, state, system ----
+
+pub struct TestKey(p256::ecdsa::SigningKey);
+
+impl TestKey {
+    pub fn new() -> Self {
+        Self(p256::ecdsa::SigningKey::random(&mut rand_core::OsRng))
+    }
+}
+
+impl DeviceKey for TestKey {
+    fn public_key_der(&self) -> Result<Vec<u8>, fp_core::crypto::CryptoError> {
+        use p256::pkcs8::EncodePublicKey;
+        Ok(self
+            .0
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .as_bytes()
+            .to_vec())
+    }
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, fp_core::crypto::CryptoError> {
+        use p256::ecdsa::signature::Signer;
+        let signature: p256::ecdsa::Signature = self.0.sign(message);
+        Ok(signature.to_der().as_bytes().to_vec())
+    }
+}
+
+pub struct FakeIdentity {
+    pub id: String,
+    pub key: TestKey,
+}
+
+impl DeviceIdentity for FakeIdentity {
+    fn device_id(&self) -> String {
+        self.id.clone()
+    }
+    fn key(&self) -> Option<&dyn DeviceKey> {
+        Some(&self.key)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct MemState(pub Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+
+impl StateStore for MemState {
+    fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.0.lock().unwrap().get(name).cloned())
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.0.lock().unwrap().insert(name.into(), bytes.to_vec());
+        Ok(())
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.lock().unwrap().remove(name);
+        Ok(())
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        Path::new("C:\\FairPlay").join(name)
+    }
+}
+
+pub struct FakeSystem {
+    pub displays: Mutex<DisplayFacts>,
+}
+
+impl Default for FakeSystem {
+    fn default() -> Self {
+        Self {
+            displays: Mutex::new(DisplayFacts {
+                count: 1,
+                mirrored: false,
+                remote: false,
+                console: true,
+            }),
+        }
+    }
+}
+
+impl SystemHost for FakeSystem {
+    fn webview2_present(&self) -> bool {
+        true
+    }
+    fn battery_percent(&self) -> Option<u8> {
+        Some(80)
+    }
+    fn displays(&self) -> DisplayFacts {
+        *self.displays.lock().unwrap()
+    }
+    fn downloads_folder(&self) -> PathBuf {
+        PathBuf::from("C:\\Users\\student\\Downloads")
+    }
+    fn is_junction(&self, _: &Path) -> bool {
+        false
+    }
+    fn boot_session(&self) -> Option<String> {
+        Some("boot-1".into())
+    }
+}
+
+// ---- stores (survive a simulated restart) ----
+
+#[derive(Default)]
+pub struct StoreData {
+    pub pending: Vec<PendingLeave>,
+    pub outbox: outbox::Snapshot,
+    pub native: Option<NativeLockState>,
+    pub fail_pending_write: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct MemStores(pub Arc<Mutex<StoreData>>);
+
+struct PendingHandle(Arc<Mutex<StoreData>>);
+struct OutboxHandle(Arc<Mutex<StoreData>>);
+struct NativeHandle(Arc<Mutex<StoreData>>);
+
+impl PendingLeaveStore for PendingHandle {
+    fn load(&mut self) -> Result<Vec<PendingLeave>, StoreError> {
+        Ok(self.0.lock().unwrap().pending.clone())
+    }
+    fn compare_and_store(
+        &mut self,
+        expected: &[PendingLeave],
+        replacement: &[PendingLeave],
+    ) -> Result<(), StoreError> {
+        let mut data = self.0.lock().unwrap();
+        if data.fail_pending_write {
+            return Err(StoreError::Unavailable);
+        }
+        if data.pending != expected {
+            return Err(StoreError::Conflict);
+        }
+        data.pending = replacement.to_vec();
+        Ok(())
+    }
+}
+
+impl outbox::Store for OutboxHandle {
+    fn load(&mut self) -> Result<outbox::Snapshot, outbox::Error> {
+        Ok(self.0.lock().unwrap().outbox.clone())
+    }
+    fn compare_and_store(
+        &mut self,
+        expected: &outbox::Snapshot,
+        replacement: &outbox::Snapshot,
+    ) -> Result<(), outbox::Error> {
+        let mut data = self.0.lock().unwrap();
+        if &data.outbox != expected {
+            return Err(outbox::Error::Conflict);
+        }
+        data.outbox = replacement.clone();
+        Ok(())
+    }
+}
+
+impl NativeLockStore for NativeHandle {
+    fn load(&mut self) -> Result<Option<NativeLockState>, NativeStoreError> {
+        Ok(self.0.lock().unwrap().native.clone())
+    }
+    fn save(&mut self, state: NativeLockState) -> Result<(), NativeStoreError> {
+        self.0.lock().unwrap().native = Some(state);
+        Ok(())
+    }
+}
+
+impl Stores for MemStores {
+    fn pending_leaves(&self) -> Result<Box<dyn PendingLeaveStore + Send>, io::Error> {
+        Ok(Box::new(PendingHandle(self.0.clone())))
+    }
+    fn outbox(&self) -> Result<Box<dyn outbox::Store + Send>, io::Error> {
+        Ok(Box::new(OutboxHandle(self.0.clone())))
+    }
+    fn native_lock(&self) -> Result<Box<dyn NativeLockStore + Send>, io::Error> {
+        Ok(Box::new(NativeHandle(self.0.clone())))
+    }
+    fn clear_native_lock(&self) -> Result<(), io::Error> {
+        self.0.lock().unwrap().native = None;
+        Ok(())
+    }
+}
+
+// ---- the rig ----
+
+pub struct Rig {
+    pub app: App,
+    pub clock: Arc<ManualClock>,
+    pub net: FakeTransport,
+    pub lock: FakeLock,
+    pub helper: FakeHelper,
+    pub state: MemState,
+    pub stores: MemStores,
+    pub commands: Vec<UiCommand>,
+    pub dialogs: VecDeque<(DialogId, DialogSpec)>,
+}
+
+impl Rig {
+    pub fn new() -> Self {
+        Self::with(MemState::default(), MemStores::default())
+    }
+
+    /// A fresh process on the same disk (state files and stores).
+    pub fn with(state: MemState, stores: MemStores) -> Self {
+        Self::with_config(config(), state, stores)
+    }
+
+    /// Like [`Rig::with`] with another build configuration (flows that need their own trust keys).
+    pub fn with_config(cfg: Arc<AppConfig>, state: MemState, stores: MemStores) -> Self {
+        let clock = ManualClock::new();
+        let net = FakeTransport::default();
+        let lock = FakeLock::default();
+        let helper = FakeHelper::default();
+        let ports = Ports {
+            transport: Arc::new(net.clone()),
+            clock: clock.clone(),
+            lock: Arc::new(lock.clone()),
+            helper: Arc::new(helper.clone()),
+            identity: Arc::new(FakeIdentity {
+                id: "0123456789abcdef0123456789abcdef01234567".into(),
+                key: TestKey::new(),
+            }),
+            state: Arc::new(state.clone()),
+            system: Arc::new(FakeSystem::default()),
+            stores: Arc::new(stores.clone()),
+            update: None,
+        };
+        Self {
+            app: App::new(cfg, ports),
+            clock,
+            net,
+            lock,
+            helper,
+            state,
+            stores,
+            commands: Vec::new(),
+            dialogs: VecDeque::new(),
+        }
+    }
+
+    /// Run every background job (and the jobs they cause) and collect the commands.
+    pub fn pump(&mut self) {
+        loop {
+            self.collect();
+            let jobs: Vec<Job> = self.app.take_jobs();
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                let done = job.run();
+                self.app.job_done(done);
+            }
+        }
+    }
+
+    fn collect(&mut self) {
+        for command in self.app.take_output().commands {
+            if let UiCommand::ShowDialog { id, spec } = &command {
+                self.dialogs.push_back((*id, spec.clone()));
+            }
+            if let UiCommand::CloseDialog { id } = &command {
+                self.dialogs.retain(|(open, _)| open != id);
+            }
+            self.commands.push(command);
+        }
+    }
+
+    pub fn send(&mut self, event: Event) {
+        self.app.handle(event);
+        self.pump();
+    }
+
+    /// Advance the clock and tick, `times` rounds of `step`.
+    pub fn advance(&mut self, step: Duration, times: u32) {
+        for _ in 0..times {
+            self.clock.advance(step);
+            self.send(Event::Tick);
+        }
+    }
+
+    pub fn take(&mut self) -> Vec<UiCommand> {
+        std::mem::take(&mut self.commands)
+    }
+
+    pub fn saw(&self, predicate: impl Fn(&UiCommand) -> bool) -> bool {
+        self.commands.iter().any(predicate)
+    }
+
+    /// Answer the oldest open dialog with this button.
+    pub fn answer(&mut self, button: &str) {
+        self.answer_with(button, None, &[]);
+    }
+
+    pub fn answer_with(&mut self, button: &str, text: Option<&str>, checked: &[&str]) {
+        let (id, _) = self.dialogs.pop_front().expect("a dialog is open");
+        self.send(Event::DialogResult {
+            id,
+            result: DialogResult {
+                button: Some(button.into()),
+                text: text.map(Into::into),
+                checked: checked.iter().map(|c| c.to_string()).collect(),
+            },
+        });
+    }
+
+    pub fn view_of(&self, kind: ViewKind) -> Option<ViewId> {
+        self.commands.iter().rev().find_map(|c| match c {
+            UiCommand::OpenView { view, kind: k, .. } if *k == kind => Some(*view),
+            _ => None,
+        })
+    }
+
+    /// The shell answers `ViewReady` for every view the app opened and no answer was sent for.
+    pub fn ready_views(&mut self) {
+        let views: Vec<ViewId> = self
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                UiCommand::OpenView { view, .. } => Some(*view),
+                _ => None,
+            })
+            .collect();
+        for view in views {
+            if self.app.views.get(&view).is_some_and(|info| !info.ready) {
+                self.send(Event::ViewReady { view });
+            }
+        }
+    }
+}

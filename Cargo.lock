@@ -342,6 +342,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "fp-app"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "ed25519-dalek",
+ "fp-core",
+ "fp-lockdown",
+ "fp-modes",
+ "fp-session",
+ "fp-update",
+ "fp-windows",
+ "hex",
+ "p256",
+ "rand_core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "url",
+ "windows-sys",
+ "zeroize",
+]
+
+[[package]]
 name = "fp-core"
 version = "0.1.0"
 dependencies = [
