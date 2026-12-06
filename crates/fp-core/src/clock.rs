@@ -22,6 +22,13 @@ impl ServerClock {
     pub const MAX_SKEW: Duration = Duration::from_secs(120);
 
     pub fn observe(&mut self, server_time: SystemTime, local_time: SystemTime, tick: Instant) {
+        if self
+            .observation
+            .as_ref()
+            .is_some_and(|previous| tick < previous.tick)
+        {
+            return;
+        }
         let skew_millis = match server_time.duration_since(local_time) {
             Ok(skew) => skew.as_millis() as i128,
             Err(skew) => -(skew.duration().as_millis() as i128),

@@ -42,6 +42,19 @@ pub struct ServerCertificateVerifier {
 }
 
 impl ServerCertificateVerifier {
+    #[cfg(test)]
+    pub(crate) fn for_transport_test(
+        hostname: &str,
+        pins: CertificatePins,
+        root: &'static [u8],
+    ) -> Self {
+        Self {
+            hostname: hostname.to_owned(),
+            pins,
+            anchors: vec![root],
+        }
+    }
+
     pub fn from_release(config: &ReleaseConfig) -> Self {
         let hostname = config.server().url().host_str().expect("validated server");
         Self {

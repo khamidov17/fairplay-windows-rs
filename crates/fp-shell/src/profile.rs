@@ -265,6 +265,39 @@ mod tests {
     }
 
     #[test]
+    fn busy_file_refuses_cleanup_and_retry_keeps_profile_ownership() {
+        let mut profile = Profile::new().unwrap();
+        let path = profile.path().to_owned();
+        let file_path = path.join("busy");
+        std::fs::write(&file_path, b"browser data").unwrap();
+        let busy = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&file_path)
+            .unwrap();
+        assert!(profile.cleanup(true).is_err());
+        assert!(path.is_dir());
+        assert!(std::fs::rename(&path, path.with_extension("moved")).is_err());
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"browser data");
+        drop(busy);
+        profile.cleanup(true).unwrap();
+        assert!(!path.exists());
+        profile.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn cleanup_unlinks_hard_link_without_overwriting_sibling_data() {
+        let mut profile = Profile::new().unwrap();
+        let mut sibling = Profile::new().unwrap();
+        let target = sibling.path().join("keep");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::fs::hard_link(&target, profile.path().join("linked")).unwrap();
+        profile.cleanup(true).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        sibling.cleanup(true).unwrap();
+    }
+
+    #[test]
     fn cleanup_refuses_junction_without_touching_its_target() {
         let mut profile = Profile::new().unwrap();
         let mut sibling = Profile::new().unwrap();

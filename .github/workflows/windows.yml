@@ -34,7 +34,19 @@ jobs:
       - name: Lint all Windows targets
         run: cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
       - name: Run portable, Windows adapter and WebView2 smoke tests
-        run: cargo test --locked --workspace --no-fail-fast --target x86_64-pc-windows-msvc
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out/validation | Out-Null
+          cargo test --locked --workspace --no-fail-fast --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath out/validation/windows-tests.log
+          exit $LASTEXITCODE
+      - name: Preserve Windows test diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fairplay-windows-test-diagnostics
+          path: out/validation/windows-tests.log
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Build all Windows crates
         run: cargo build --locked --release --workspace --target x86_64-pc-windows-msvc
       - name: Package development artifact

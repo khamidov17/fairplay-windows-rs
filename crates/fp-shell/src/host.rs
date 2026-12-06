@@ -1,3 +1,4 @@
+use crate::lifecycle::BrowserLifecycle;
 use crate::navigation::OfflineNavigation;
 use crate::profile::Profile;
 use std::cell::{Cell, RefCell};
@@ -64,9 +65,7 @@ struct Host {
     mode: Mode,
     stopped: Cell<bool>,
     window_alive: Cell<bool>,
-    pending_environment: Cell<bool>,
-    pending_controller: Cell<bool>,
-    browser_exited: Cell<bool>,
+    lifecycle: RefCell<BrowserLifecycle>,
     result: Cell<i32>,
     loaded: Cell<bool>,
     message: Cell<bool>,
@@ -85,6 +84,7 @@ impl Host {
         self.result.set(result);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
@@ -95,6 +95,7 @@ impl Host {
             self.stage.get(),
             error.code().0 as u32
         );
+        self.result.set(1);
         self.finish(1);
     }
 
@@ -133,7 +134,10 @@ impl Host {
         let controller = self.controller.borrow_mut().take();
         if let Some(controller) = controller {
             unsafe {
-                let _ = controller.Close();
+                if let Err(error) = controller.Close() {
+                    self.stage.set("controller close");
+                    self.fail(error);
+                }
             }
         }
         let webview = self.webview.borrow_mut().take();
@@ -185,7 +189,9 @@ unsafe extern "system" fn window_proc(
                 }
                 host.close_browser();
                 unsafe {
-                    let _ = DestroyWindow(hwnd);
+                    let _ = KillTimer(Some(hwnd), TIMER);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    PostQuitMessage(host.result.get());
                 }
                 return LRESULT(0);
             }
@@ -211,8 +217,7 @@ fn start_browser(host: &Rc<Host>, profile: &Profile) -> Result<()> {
         options
             .cast::<ICoreWebView2EnvironmentOptions2>()?
             .SetExclusiveUserDataFolderAccess(true)?;
-        host.pending_environment.set(true);
-        host.browser_exited.set(false);
+        host.lifecycle.borrow_mut().environment_requested();
         let result = CreateCoreWebView2EnvironmentWithOptions(
             PCWSTR::null(),
             &HSTRING::from(profile.path().as_os_str()),
@@ -222,7 +227,7 @@ fn start_browser(host: &Rc<Host>, profile: &Profile) -> Result<()> {
                     let Some(host) = weak.upgrade() else {
                         return Ok(());
                     };
-                    host.pending_environment.set(false);
+                    host.lifecycle.borrow_mut().environment_completed();
                     let result = status
                         .and_then(|()| environment.ok_or_else(|| Error::from(E_POINTER)))
                         .and_then(|environment| start_controller(&host, environment));
@@ -234,7 +239,7 @@ fn start_browser(host: &Rc<Host>, profile: &Profile) -> Result<()> {
             )),
         );
         if result.is_err() {
-            host.pending_environment.set(false);
+            host.lifecycle.borrow_mut().environment_completed();
         }
         result
     }
@@ -253,7 +258,7 @@ fn start_controller(host: &Rc<Host>, environment: ICoreWebView2Environment) -> R
             .add_BrowserProcessExited(
                 &BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
                     if let Some(host) = weak_exit.upgrade() {
-                        host.browser_exited.set(true);
+                        host.lifecycle.borrow_mut().browser_exited();
                         if !host.stopped.get() {
                             host.stage.set("browser process exit");
                             host.fail(Error::from(E_FAIL));
@@ -263,19 +268,9 @@ fn start_controller(host: &Rc<Host>, environment: ICoreWebView2Environment) -> R
                 })),
                 &mut token,
             )?;
-        if host.stopped.get() {
-            let processes = environment
-                .cast::<ICoreWebView2Environment8>()?
-                .GetProcessInfos()?;
-            let mut count = 0;
-            processes.Count(&mut count)?;
-            host.browser_exited.set(count == 0);
-            return Ok(());
-        }
         let options = environment10.CreateCoreWebView2ControllerOptions()?;
         options.SetIsInPrivateModeEnabled(true)?;
-        host.pending_controller.set(true);
-        host.browser_exited.set(false);
+        host.lifecycle.borrow_mut().controller_requested();
         let result = environment10.CreateCoreWebView2ControllerWithOptions(
             host.hwnd,
             &options,
@@ -283,14 +278,30 @@ fn start_controller(host: &Rc<Host>, environment: ICoreWebView2Environment) -> R
                 move |status, controller| {
                     let host = weak.upgrade();
                     if let Some(host) = &host {
-                        host.pending_controller.set(false);
+                        host.lifecycle.borrow_mut().controller_completed();
                     }
-                    let Some(host) = host.filter(|host| !host.stopped.get()) else {
+                    if host.as_ref().is_none_or(|host| host.stopped.get()) {
+                        if let Some(host) = &host {
+                            if let Err(error) = status {
+                                host.fail(error);
+                            } else if controller.is_none() {
+                                host.fail(Error::from(E_POINTER));
+                            }
+                        }
                         if let Some(controller) = controller {
-                            let _ = controller.Close();
+                            let closed = controller.Close();
+                            if let Some(host) = &host {
+                                if let Err(error) = closed {
+                                    host.stage.set("pending controller close");
+                                    host.fail(error);
+                                } else if host.mode == Mode::CloseDuringInit {
+                                    println!("Pending controller closed without navigation.");
+                                }
+                            }
                         }
                         return Ok(());
-                    };
+                    }
+                    let host = host.ok_or_else(|| Error::from(E_POINTER))?;
                     let result = status
                         .and_then(|()| controller.ok_or_else(|| Error::from(E_POINTER)))
                         .and_then(|controller| configure_browser(&host, controller));
@@ -302,7 +313,7 @@ fn start_controller(host: &Rc<Host>, environment: ICoreWebView2Environment) -> R
             )),
         );
         if result.is_err() {
-            host.pending_controller.set(false);
+            host.lifecycle.borrow_mut().controller_completed();
         }
         result
     }
@@ -596,9 +607,7 @@ fn create_window(mode: Mode) -> Result<Rc<Host>> {
             mode,
             stopped: Cell::new(false),
             window_alive: Cell::new(true),
-            pending_environment: Cell::new(false),
-            pending_controller: Cell::new(false),
-            browser_exited: Cell::new(true),
+            lifecycle: RefCell::new(BrowserLifecycle::default()),
             result: Cell::new(1),
             loaded: Cell::new(false),
             message: Cell::new(false),
@@ -669,13 +678,11 @@ fn execute(mode: Mode) -> Result<i32> {
     let mut result = host.result.get();
     host.close_browser();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while host.pending_environment.get()
-        || host.pending_controller.get()
-        || !host.browser_exited.get()
-    {
+    while !host.lifecycle.borrow().settled() {
         if Instant::now() >= deadline {
             eprintln!(
-                "WebView2 callbacks or browser process did not acknowledge shutdown within five seconds."
+                "WebView2 shutdown did not acknowledge {} within five seconds.",
+                host.lifecycle.borrow().pending_stage()
             );
             result = 1;
             break;
@@ -693,9 +700,10 @@ fn execute(mode: Mode) -> Result<i32> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let browser_stopped = !host.pending_environment.get()
-        && !host.pending_controller.get()
-        && host.browser_exited.get();
+    let browser_stopped = host.lifecycle.borrow().settled();
+    if host.result.get() != 0 {
+        result = host.result.get();
+    }
     drop(host);
     HOST.with(|slot| *slot.borrow_mut() = Weak::new());
     match profile.cleanup(browser_stopped) {

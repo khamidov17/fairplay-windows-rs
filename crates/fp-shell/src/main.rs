@@ -1,4 +1,7 @@
 #[cfg(any(windows, test))]
+mod lifecycle;
+
+#[cfg(any(windows, test))]
 mod navigation;
 
 #[cfg(windows)]

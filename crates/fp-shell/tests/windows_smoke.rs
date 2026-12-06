@@ -94,6 +94,10 @@ fn closing_during_async_environment_creation_is_safe() {
     let output = run("--close-during-init", false);
     if require_success_or_missing_runtime(&output) {
         assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("Pending controller closed without navigation.")
+        );
+        assert!(
             String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed.")
         );
     }

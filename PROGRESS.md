@@ -2,6 +2,16 @@
 
 STATUS: IN PROGRESS
 
+## Round 5 in progress
+
+At start, CI described failed round-3 checkpoint `d2f877cb`. During this round the coordinator committed round 4 as `04210ded9f211390a62eca5a030d947498e6bb6d` and supplied run `47617603901`: the original real-browser smoke now passes, all 48 Windows adapter tests pass, and four profile plus two navigation tests pass. The remaining failure is `closing_during_async_environment_creation_is_safe`, which times out waiting for browser exit/profile cleanup. Fixing that failure is the current first priority. No coordinator action was initiated by this agent.
+
+Team: shell/CI audit and independent review; native Schannel transport plus bounded HTTP codec; native keyboard hook plus deterministic input-session policy; coordinator system proxy/PAC resolution, source refresh, integration and validation. New code remains outside the offline development shell until full ownership/recovery and runtime gates pass.
+
+Source refresh: `docs/source-snapshot-round-5.tsv` records 923 source/config/test/asset paths. Relative to the round-4 initial snapshot, nine known files changed and five were previously unlisted (four server tools and C# loading-bar policy). No source sibling was modified. Read `docs/source-refresh-round-5.md` for scope and drift limits.
+
+Current work: system proxy/PAC discovery and transport-before-credentials pinning; native keyboard hook adapter; review of inherited uncommitted files. Final validation and handoff will replace this section before round completion. **STATUS remains IN PROGRESS.**
+
 ## Round 4 result
 
 Recovered and completed interrupted profile, TLS and recovery work. Corrected the reported WebView2 startup admission defect, added bounded stage diagnostics and browser-exit-aware profile cleanup; implemented native Crypt32 chain/hostname/pin verification, protected policy journals with exact registry restoration, and generic-exam leave/self-start policy. Peer review fixed cleanup reparse races, early-close acknowledgment and stale recovery-generation reuse. **This remains a development shell and component libraries, not an exam-ready application.**

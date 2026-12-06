@@ -67,3 +67,22 @@ fn server_clock_ignores_wall_clock_changes_and_reports_untrusted_fallback() {
     clock.observe(server, server + Duration::from_secs(120), tick);
     assert!(!clock.clock_wrong());
 }
+
+#[test]
+fn delayed_response_delivery_cannot_replace_a_newer_clock_observation() {
+    let tick = std::time::Instant::now();
+    let server = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let mut clock = ServerClock::default();
+    clock.observe(
+        server + Duration::from_secs(10),
+        server + Duration::from_secs(10),
+        tick + Duration::from_secs(10),
+    );
+    clock.observe(server - Duration::from_secs(300), server, tick);
+    let estimate = clock
+        .estimate(server, tick + Duration::from_secs(20))
+        .unwrap();
+    assert_eq!(estimate.now, server + Duration::from_secs(20));
+    assert_eq!(clock.skew_millis(), Some(0));
+    assert!(!clock.clock_wrong());
+}

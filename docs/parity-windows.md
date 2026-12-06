@@ -1,5 +1,8 @@
 # Windows parity inventory
 
+Round 5 adds live Schannel pinning before API credentials, bounded HTTP framing/clock capture, system proxy/PAC discovery, and a real keyboard-hook adapter. W07 remains open for default proxy credentials and application integration; W25/W26 remain open for active-desktop behavior, guard/health orchestration and actual input tests. Round-4 Windows CI now confirms its 48 adapter tests and browser-load smoke, but the early-close smoke failed; round 5 corrects pending controller shutdown and awaits fresh CI. See [transport-round-5.md](transport-round-5.md), [keyboard-round-5.md](keyboard-round-5.md) and [shell-round-5.md](shell-round-5.md).
+
+
 Round 4 corrects the development shell startup failure and adds profile ownership/shutdown, Windows certificate validation, policy journal/registry recovery and generic leave policy components. See [validation-round-4.md](validation-round-4.md) and [review-round-4.md](review-round-4.md). No whole-feature parity box is completed by these library and development-host changes.
 
 Round 3 adds configuration/pin policy, signed-session deadline policy, process-consent policy, Windows runtime ownership/clock/process adapters and an offline Win32/WebView2 host. See [validation-round-3.md](validation-round-3.md) and [source-refresh-round-3.md](source-refresh-round-3.md). These slices do not complete W01, W03, W07, W18, W22, W30, W35 or W37 end to end; their whole-feature boxes stay unchecked.
