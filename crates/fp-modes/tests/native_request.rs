@@ -322,15 +322,12 @@ fn bare_refusals_and_reachability() {
 
 #[test]
 fn retry_and_prompt() {
-    let mut r = LoadRetryPolicy::new();
-    let got: Vec<f64> = (0..6).map(|_| r.failed()).collect();
-    check(
-        "2, 4, 8, 15 then every 30 s",
-        got == [2.0, 4.0, 8.0, 15.0, 30.0, 30.0],
-    );
-    r.succeeded();
-    check("a success starts the ladder again", r.failed() == 2.0);
-    let mut p = LoadRetryPolicy::new();
+    let mut r = LoadRetry::default();
+    let got: Vec<u64> = (0..6).map(|_| r.failed()).collect();
+    check("2, 4, 8, 15 then every 30 s", got == [2, 4, 8, 15, 30, 30]);
+    r.clear();
+    check("a success starts the ladder again", r.failed() == 2);
+    let mut p = LoadRetry::default();
     p.failed();
     check(
         "no prompt after one failure",
@@ -356,7 +353,7 @@ fn retry_and_prompt() {
     );
 
     let two = || {
-        let mut x = LoadRetryPolicy::new();
+        let mut x = LoadRetry::default();
         x.failed();
         x.failed();
         x
@@ -383,7 +380,7 @@ fn retry_and_prompt() {
     check(
         "not without an installed client, not after one failure",
         !two().should_prompt(false, false, false)
-            && !LoadRetryPolicy::new().should_prompt(true, false, false),
+            && !LoadRetry::default().should_prompt(true, false, false),
     );
     let mut cleared = two();
     cleared.failed();
@@ -391,12 +388,12 @@ fn retry_and_prompt() {
     check(
         "a good response clears the count, so the next failure starts the ladder again and no prompt is due",
         cleared.failures() == 0
-            && cleared.failed() == 2.0
+            && cleared.failed() == 2
             && !cleared.should_prompt(true, false, false),
     );
     check(
         "a reachable host suppresses the prompt",
-        !LoadRetryPolicy::new().should_prompt(true, false, true),
+        !LoadRetry::default().should_prompt(true, false, true),
     );
 }
 
@@ -480,57 +477,55 @@ fn vpn_clients() {
 
 #[test]
 fn vpn_budget() {
-    let t0 = 5_000.0;
-    let mut b = VpnWindowBudget::new(0.0);
+    let t0 = 5_000_000;
+    let mut b = WindowBudget::new(0);
     let until = b.request(t0);
     check(
         "one window lasts 300 s",
-        until == Some(t0 + 300.0) && b.is_open(t0 + 299.0),
+        until == Some(t0 + 300_000) && b.is_open(t0 + 299_000),
     );
     check(
         "a second window cannot overlap or renew the open one",
-        b.request(t0 + 10.0).is_none() && b.open_until() == Some(t0 + 300.0),
+        b.request(t0 + 10_000).is_none() && b.is_open(t0 + 10_000),
     );
     check(
         "an expired window closes and counts its full time",
-        !b.is_open(t0 + 301.0) && b.used() == 300.0,
+        !b.is_open(t0 + 301_000) && b.used_ms() == 300_000,
     );
-    let mut c = VpnWindowBudget::new(0.0);
+    let mut c = WindowBudget::new(0);
     for i in 0..3 {
-        c.request(t0 + f64::from(i) * 1000.0);
-        c.close(t0 + f64::from(i) * 1000.0 + 400.0);
+        c.request(t0 + i * 1_000_000);
+        c.close(t0 + i * 1_000_000 + 400_000);
     }
     check(
         "three windows use the whole cap, a fourth is refused",
-        c.used() == 900.0 && c.request(t0 + 5000.0).is_none() && !c.can_open(t0 + 5000.0),
+        c.used_ms() == 900_000
+            && c.request(t0 + 5_000_000).is_none()
+            && !c.can_open(t0 + 5_000_000),
     );
-    let mut d = VpnWindowBudget::new(0.0);
+    let mut d = WindowBudget::new(0);
     d.request(t0);
-    d.close(t0 + 100.0);
+    d.close(t0 + 100_000);
     check(
         "closing early counts only what was used",
-        d.used() == 100.0 && d.can_open(t0 + 101.0),
+        d.used_ms() == 100_000 && d.can_open(t0 + 101_000),
     );
-    let mut e = VpnWindowBudget::new(0.0);
+    let mut e = WindowBudget::new(0);
     e.request(t0);
-    let mut f = VpnWindowBudget::new(e.committed());
+    let mut f = WindowBudget::new(e.committed_ms());
     check(
         "a relaunch with 300 s committed leaves 600 s",
-        f.used() == 300.0 && f.request(t0) == Some(t0 + 300.0),
+        f.used_ms() == 300_000 && f.request(t0) == Some(t0 + 300_000),
     );
-    let mut g = VpnWindowBudget::new(100_000.0);
+    let mut g = WindowBudget::new(100_000_000);
     check(
         "a saved value is clamped to the cap",
-        g.used() == 900.0 && g.request(t0).is_none(),
+        g.used_ms() == 900_000 && g.request(t0).is_none(),
     );
-    let mut h = VpnWindowBudget::new(700.0);
+    let mut h = WindowBudget::new(700_000);
     check(
         "the last window is the remainder",
-        h.request(t0) == Some(t0 + 200.0),
-    );
-    check(
-        "a NaN or negative saved value is zero",
-        VpnWindowBudget::new(f64::NAN).used() == 0.0 && VpnWindowBudget::new(-5.0).used() == 0.0,
+        h.request(t0) == Some(t0 + 200_000),
     );
 }
 

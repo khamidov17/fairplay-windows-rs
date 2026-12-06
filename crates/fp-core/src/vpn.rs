@@ -80,6 +80,13 @@ impl WindowBudget {
         self.opened = Some((now_ms, until));
         Some(until)
     }
+    /// Whether a new window could be opened now (none open, total cap not spent).
+    pub fn can_open(&self, now_ms: u64) -> bool {
+        if self.opened.is_some_and(|(_, end)| end > now_ms) {
+            return false;
+        }
+        TOTAL_CAP_MS > self.used_ms
+    }
     pub fn is_open(&mut self, now_ms: u64) -> bool {
         if self.opened.is_some_and(|(_, end)| end <= now_ms) {
             self.close(now_ms);
@@ -99,6 +106,14 @@ pub struct LoadRetry {
     prompted: bool,
 }
 impl LoadRetry {
+    /// Failures in a row after which the VPN prompt is offered once.
+    pub const PROMPT_AFTER: usize = 2;
+    pub fn failures(&self) -> usize {
+        self.failures
+    }
+    pub fn prompted(&self) -> bool {
+        self.prompted
+    }
     pub fn failed(&mut self) -> u64 {
         self.failures = self.failures.saturating_add(1);
         [2, 4, 8, 15, 30][self.failures.saturating_sub(1).min(4)]
@@ -112,7 +127,12 @@ impl LoadRetry {
         connected: bool,
         host_answered_recently: bool,
     ) -> bool {
-        if !installed || connected || host_answered_recently || self.prompted || self.failures < 2 {
+        if !installed
+            || connected
+            || host_answered_recently
+            || self.prompted
+            || self.failures < Self::PROMPT_AFTER
+        {
             return false;
         }
         self.prompted = true;

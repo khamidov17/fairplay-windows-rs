@@ -21,6 +21,6 @@ pub mod prelock;
 pub mod release;
 pub mod session;
 pub mod site_browser;
-pub mod site_rule;
+pub use fp_core::site_rule;
 pub mod top_sites;
 pub mod web_search;

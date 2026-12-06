@@ -577,7 +577,7 @@ fn site_rules() {
     );
     check(
         "parse strips the scheme",
-        p("https://canvas.dku.edu/foo").host == "canvas.dku.edu",
+        p("https://canvas.dku.edu/foo").host() == "canvas.dku.edu",
     );
     check(
         "parse rejects empty and leftover stars",

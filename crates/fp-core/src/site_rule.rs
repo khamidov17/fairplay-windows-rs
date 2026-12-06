@@ -1,5 +1,11 @@
-//! One allowed-site entry for website-mode exams: `[*.]host[/path-prefix]`.
-//! Port of `SiteRule.cs`.
+//! One allowed-site entry for website-mode exams: `[*.]host[/path-prefix]` (port of `SiteRule.cs`, itself a
+//! port of the Mac's `ExternalExamController.SiteRule` and the server's `allowed_domains` grammar).
+//!
+//! * `canvas.dku.edu` exact host only (NOT `x.canvas.dku.edu`)
+//! * `*.dku.edu` the host and all subdomains
+//! * `docs.google.com/forms/d/e/1FAIpQL/` host + path prefix
+
+use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SiteRule {
@@ -74,6 +80,16 @@ impl SiteRule {
             return true;
         }
         p.as_bytes()[self.path_prefix.len()] == b'/'
+    }
+
+    /// Does any rule in the list allow this absolute URL? https always; http only in dev.
+    pub fn allows(rules: &[SiteRule], url: &Url, allow_http: bool) -> bool {
+        let scheme = url.scheme();
+        if scheme != "https" && !(allow_http && scheme == "http") {
+            return false;
+        }
+        let host = url.host_str().unwrap_or("");
+        rules.iter().any(|r| r.matches(host, url.path()))
     }
 }
 

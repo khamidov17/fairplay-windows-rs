@@ -1,3 +1,4 @@
+use super::shared_suffix_data::SHARED_SUFFIX_LIST;
 use url::Url;
 
 pub const MAX_ENTRIES: usize = 200;
@@ -72,6 +73,24 @@ const COUNTRY_SECOND_LEVELS: &[&str] = &[
     "gv",
 ];
 
+/// The exam server's own wildcard-base list (DKU OJ site lists): exact matches on the sorted list, a single
+/// label, a country-code second level (`com.au`) or a Blogger domain (`blogspot.co.uk`). This is a different
+/// question from [`is_shared_suffix`] (which also refuses every subdomain of a shared host), so it keeps its
+/// own function; the data lives next to it in `shared_suffix_data`.
+pub fn is_server_shared_suffix(suffix: &str) -> bool {
+    if SHARED_SUFFIX_LIST.binary_search(&suffix).is_ok() {
+        return true;
+    }
+    let labels: Vec<&str> = suffix.split('.').collect();
+    if labels.len() < 2 {
+        return true;
+    }
+    if labels.len() == 2 && labels[1].len() == 2 && COUNTRY_SECOND_LEVELS.contains(&labels[0]) {
+        return true;
+    }
+    labels[0] == "blogspot"
+}
+
 pub fn is_shared_suffix(host: &str) -> bool {
     if PUBLIC_SUFFIXES.contains(&host)
         || SHARED_HOSTS
@@ -130,8 +149,32 @@ pub fn is_ip_literal(host: &str) -> bool {
             .is_some_and(|last| !last.is_empty() && last.bytes().all(|c| c.is_ascii_digit()))
 }
 
+/// International names in an entry are converted to their ASCII (punycode) form, like .NET `IdnMapping`.
+/// Entries that are already ASCII pass through unchanged; anything with a separator, control character or
+/// whitespace in a Unicode name is refused.
+fn idna_entry(raw: &str) -> Option<String> {
+    if raw.is_ascii() {
+        return Some(raw.to_owned());
+    }
+    let t = raw.trim();
+    let (prefix, host) = match t.strip_prefix("*.") {
+        Some(rest) => ("*.", rest),
+        None => ("", t),
+    };
+    if host != host.trim()
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "/\\@:?#[]%*".contains(c))
+    {
+        return None;
+    }
+    let url = Url::parse(&format!("https://{host}/")).ok()?;
+    Some(format!("{prefix}{}", url.host_str()?))
+}
+
 pub fn normalized_entry(raw: &str) -> Option<String> {
-    let trimmed = raw.trim_matches([' ', '\t']);
+    let converted = idna_entry(raw)?;
+    let trimmed = converted.trim_matches([' ', '\t']);
     if let Some(base) = trimmed.strip_prefix("*.") {
         if base != base.trim_matches([' ', '\t']) {
             return None;

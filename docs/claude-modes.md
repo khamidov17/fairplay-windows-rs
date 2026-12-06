@@ -95,11 +95,26 @@ As in the C# shell, the institution (the OJ) counts as an allowed page for every
 (`university::UniversityPolicy`, `native_request`, `vpn`, `navigation`, `file_access`, `deny_lists`) are public for
 the parts of the shell that are not WebView2 events.
 
-## Should move into fp-core later
+## Moved into fp-core (round 7)
 
-- `navigation::normalize_site` IDNA pre-conversion: `fp_core::connect::allowed::normalized_entry` does not turn
-  Unicode entries into punycode (the C# `IdnMapping` did).
-- `util` helpers (`parse_url` fail-closed parser, `idn_host`, `decoded_path`, `truncate_utf16`).
-- `shared_suffix_data` next to `connect::allowed::is_shared_suffix`, so both use one list.
-- `native_request::NetworkFailureKind` and `TLS_TEXT`: a local copy of the network failure kinds.
-- `vpn::LoadRetryPolicy`, `VpnWindowBudget`, `NetworkEdge` if the shell's connect loop wants them shared.
+- `util.rs` is now `fp_core::uri` (`parse_url` fail-closed parser, `idn_host`, `decoded_path`, `unescape`,
+  `truncate_utf16`, `strict_https_parts`, ...); fp-modes uses it through `crate::util`. Tests: `fp-core/tests/uri.rs`.
+- IDNA: `fp_core::connect::allowed::normalized_entry` now converts Unicode entries (also `*.` ones) to punycode
+  like .NET `IdnMapping`; separators, whitespace and control characters in a Unicode name are refused. ASCII
+  entries pass through unchanged. `navigation::normalize_site` is `normalized_entry(site.trim())` (C# trims).
+- `shared_suffix_data` lives in `fp_core::connect::shared_suffix_data`, with `allowed::is_server_shared_suffix`
+  (the DKU server rule: exact list, single label, country second level, Blogger). It stays a separate function
+  from `allowed::is_shared_suffix` on purpose: that one also refuses every subdomain of a shared host.
+- `SiteRule` is `fp_core::site_rule::SiteRule` (one copy; fp-session had a second one). Fields are private,
+  use `host()`, `wildcard()`, `path_prefix()`.
+- `NetworkFailureKind` and `TLS_TEXT` are in `fp_core::network` (fp-modes re-exports them), so fp-windows'
+  `TransportError` can map onto one type.
+- VPN: `VpnWindowBudget`, `LoadRetryPolicy`, `NetworkEdge`, `signer_accepted`, `is_cisco_image_name` were deleted;
+  fp-modes re-exports `fp_core::vpn::{WindowBudget, LoadRetry, NetworkEdge, ...}` (milliseconds, `u64`). Added
+  `WindowBudget::can_open`, `LoadRetry::failures/prompted/PROMPT_AFTER`. The client list, `may_hold_front` and
+  `installed` stay here (they use `fp_core::vpn::approved_path`).
+
+## Stays in fp-modes
+
+All policies (navigation paths, download, dialogs, box, DKU, open-book, deny lists, mode table) and the
+native-request texts: no fp-core overlap.
