@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FairPlay</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#F3F5F7;color:#1B2533;font:15px "Segoe UI",system-ui,sans-serif}
+.top{position:absolute;top:32px;right:32px}
+.pill{display:inline-flex;align-items:center;gap:10px;border:0;border-radius:25px;background:#2F4BD8;color:#fff;font:600 16px "Segoe UI",system-ui,sans-serif;min-height:50px;padding:12px 29px;cursor:pointer;outline-offset:2px}
+.pill:hover{opacity:.9}.pill:disabled{opacity:.5;cursor:default}
+.pill.gold{background:#F5B700}
+.wrap{max-width:850px;margin:0 auto;padding:96px 32px 40px}
+.search{background:#fff;border:1px solid #D3D9E2;border-radius:23px;height:46px;display:flex}
+.search input{flex:1;border:0;background:transparent;font:16px "Segoe UI",system-ui,sans-serif;padding:0 20px;border-radius:23px;outline:none;color:#1B2533}
+.search:focus-within{border-color:#2F4BD8;box-shadow:0 0 0 2px #2F4BD833}
+#state{margin:10px 0 0 8px;font-size:13px;color:#586174}#state.bad{color:#C62828}
+#frequent{margin-top:22px}
+#fh{margin:0 0 8px 8px;font-size:13px;font-weight:600;color:#586174}
+.cards{display:flex;flex-wrap:wrap}
+.card{margin:0 10px 10px 0;padding:10px 16px;background:#fff;border:1px solid #E2E6EC;border-radius:4px;max-width:252px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:14px "Segoe UI",system-ui,sans-serif;color:#1B2533;cursor:pointer}
+.card:disabled{opacity:.6;cursor:default}
+.links{margin-top:18px}
+.quiet{border:0;background:transparent;color:#2F4BD8;font:13px "Segoe UI",system-ui,sans-serif;padding:4px 8px;margin-right:18px;cursor:pointer}
+.quiet:hover{text-decoration:underline}
+#honesty{margin:14px 0 0 8px;font-size:12px;color:#586174}
+#compat{margin:8px 0 0 8px;font-size:12px;color:#B5570A}
+.cols{display:flex;gap:56px;margin-top:36px;flex-wrap:wrap}
+.cols>div{flex:1;min-width:300px}
+.mark{width:64px;height:64px;margin-bottom:24px}
+h1{font-size:30px;font-weight:600;margin:0}
+.sub{margin:16px 0 24px;color:#586174}
+.panel{background:#fff;border:1px solid #E2E6EC;border-radius:20px;padding:30px}
+.panel h2{font-size:30px;font-weight:600;margin:0}
+.uni{margin:12px 0 8px;font-size:16px}.muted{color:#586174}
+#status{margin-top:18px;color:#586174}
+[hidden]{display:none!important}
+</style></head><body>
+<div class="top"><button class="pill gold" id="test" type="button" aria-label="Test my device">
+<svg width="22" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8"><rect x="4" y="4" width="16" height="12" rx="2"/><path d="M2 20h20"/></svg><span>Test my device</span></button></div>
+<div class="wrap">
+<div class="search"><input id="q" type="text" aria-label="Search or enter website" maxlength="2048" autocomplete="off" spellcheck="false" autofocus></div>
+<div id="state" hidden></div>
+<div id="frequent" hidden><div id="fh"></div><div class="cards" id="cards"></div></div>
+<div class="links" id="links"></div>
+<div id="honesty"></div>
+<div id="compat" hidden></div>
+<div class="cols"><div>
+<svg class="mark" viewBox="0 0 64 64" role="img" aria-label="FairPlay"><rect width="64" height="64" rx="12.3" fill="#2F4BD8"/><path fill="#fff" d="M29.7 13.64A18.5 18.5 0 0 0 29.7 50.36Z"/><path fill="#fff" d="M34.3 13.64A18.5 18.5 0 0 1 34.3 50.36Z"/></svg>
+<h1>Focus on your exam.</h1>
+<p class="sub">Your familiar DKU website, inside FairPlay.</p>
+<p>A locked workspace during your exam</p>
+<p>Sign in with your usual DKU OJ account.</p>
+</div><div class="panel">
+<h2>DKU OJ</h2><div class="uni">Duke Kunshan University</div>
+<p class="muted">Your courses, assignments and exams.</p>
+<button class="pill" id="continue" type="button">Continue with DKU OJ</button>
+<div id="status"></div>
+</div></div></div>
+<script>
+(function(){
+var post=function(o){window.chrome.webview.postMessage(JSON.stringify(o))};
+var q=document.getElementById('q');
+q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();var t=q.value.trim();if(t)post({t:'search',text:t})}});
+document.getElementById('test').addEventListener('click',function(){post({t:'link',id:'test_device'})});
+document.getElementById('continue').addEventListener('click',function(){post({t:'link',id:'continue_dku_oj'})});
+window.fpRender=function(m){
+ q.placeholder=m.placeholder;q.disabled=!!m.busy;
+ var s=document.getElementById('state');s.textContent=m.state.text;s.hidden=m.state.kind==='empty';s.className=m.state.kind==='bad_url'?'bad':'';
+ document.getElementById('fh').textContent=m.frequent_header;
+ var c=document.getElementById('cards');c.textContent='';
+ m.cards.forEach(function(k,i){var b=document.createElement('button');b.type='button';b.className='card';b.textContent=k.title;b.title=k.host;b.disabled=!!m.busy;b.addEventListener('click',function(){post({t:'card',i:i})});c.appendChild(b)});
+ document.getElementById('frequent').hidden=m.cards.length===0;
+ var l=document.getElementById('links');l.textContent='';
+ m.links.forEach(function(k){var b=document.createElement('button');b.type='button';b.className='quiet';b.textContent=k.title;b.addEventListener('click',function(){post({t:'link',id:k.id})});l.appendChild(b)});
+ document.getElementById('honesty').textContent=m.honesty;
+ var p=document.getElementById('compat');p.hidden=!m.compat;p.textContent=m.compat||'';
+ document.getElementById('status').textContent=m.status;
+};
+window.addEventListener('load',function(){post({t:'ready'});q.focus()});
+})();
+</script></body></html>

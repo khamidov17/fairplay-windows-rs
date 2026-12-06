@@ -425,7 +425,11 @@ name = "fp-shell"
 version = "0.1.0"
 dependencies = [
  "fp-core",
+ "fp-modes",
+ "fp-session",
  "fp-windows",
+ "serde_json",
+ "url",
  "webview2-com",
  "windows",
  "windows-sys",
