@@ -1,0 +1,53 @@
+# Packaging the Windows app (Rust)
+
+`build.ps1` builds the release exes and produces everything the exam server serves under `/app/windows/`.
+Run it on Windows (the CI image has Rust, .NET and PowerShell):
+
+    pwsh packaging/build.ps1 -Version 0.9.0 -ShellPackage fp-shell -ShellBin fairplay-shell-development
+
+Output in `out/packaging`:
+
+| File | Purpose |
+|---|---|
+| `FairPlay-Windows-Setup.exe` | Per-user installer (no admin). Carries the app and the WebView2 bootstrapper. Also installed as `Uninstall.exe`. |
+| `FairPlay-Windows.zip` | Portable copy; deterministic zip. |
+| `velopack/releases.win.json`, `velopack/FairPlay.Exam-<v>-full.nupkg` | Velopack-format feed made by `vpk pack`. Read by the old C# app (migration) and by the Rust updater. |
+| `SHA256SUMS.txt` | `<sha256>  <name>` for every served file. |
+| `package-report.json` | Sizes, MiB, SHA-256, `within_budget` (20 MiB, applies to the Setup). `fp-pack` exits 3 when over. |
+| `server-env.json` | The `FAIRPLAY_*_WINDOWS` values for the server. |
+
+## Serving it
+
+The server serves `FAIRPLAY_APP_FILES_DIR/windows/<name>` at `/app/windows/<name>` (Range and HEAD supported;
+names match `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`). Copy into `<dir>/windows/`:
+
+    FairPlay-Windows-Setup.exe
+    FairPlay-Windows.zip
+    FairPlay.Exam-<v>-full.nupkg
+    releases.win.json
+    SHA256SUMS.txt      (also at <dir>/SHA256SUMS.txt)
+    VERSION             (at <dir>/VERSION)
+
+Upload order: the nupkg first, `releases.win.json` last, so a client never sees a feed that points at a missing package.
+
+Set the environment values from `server-env.json`:
+
+    FAIRPLAY_LATEST_APP_VERSION_WINDOWS
+    FAIRPLAY_APP_UPDATE_URL_WINDOWS            /app/windows/
+    FAIRPLAY_APP_UPDATE_SETUP_URL_WINDOWS      /app/windows/FairPlay-Windows-Setup.exe
+    FAIRPLAY_APP_UPDATE_SHA256_WINDOWS         Setup hash
+    FAIRPLAY_APP_UPDATE_PACKAGES_WINDOWS       {"FairPlay.Exam-<v>-full.nupkg": "<sha256>"}
+
+The updater accepts a package only when its SHA-256 comes from the feed or from `package_sha256` (both must agree
+when both exist); with neither, the package is refused.
+
+## Migration of an existing C# (Velopack) install
+
+1. The old app asks `/api/app/update`, downloads the new `FairPlay.Exam-<v>-full.nupkg` (it contains the Rust app,
+   `FairPlay.Shell.exe` as main exe) and Velopack's `Update.exe` swaps it in. The new exe then runs
+   `--veloapp-updated <v>`, which registers the protocol and shortcuts and writes `migrated-to-rust.json`.
+2. Alternatively run the new Setup over the old install: `current\` is replaced, `Update.exe` and `packages\` are
+   removed, the uninstall entry is taken over, and a data inventory proves nothing under `%LocalAppData%\FairPlay`
+   (lock file, markers, logs) or `HKCU\Software\FairPlay\NativeLock` was touched.
+
+Code signing is not set up yet; SmartScreen will warn until the exes are signed.
