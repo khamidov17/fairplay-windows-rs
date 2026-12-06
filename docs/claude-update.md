@@ -17,13 +17,18 @@ Crate: `crates/fp-update`; packaging: `packaging/` (see `packaging/README.md`).
 
 - Mac: `cargo test -p fp-update` -> 135 passed (portable modules). `cargo check` and `cargo clippy -D warnings`
   for `x86_64-pc-windows-msvc` are clean.
-- Windows CI: NOT confirmed. The push to the private repo failed ("Invalid username or token"), so there is no run
-  id. Windows-only tests (`win/{known,registry,secure_dir,shortcuts,process,transport,setup}.rs`) are type-checked
-  and linted but have never been executed. They use an isolated registry prefix and temp folders only.
+- Windows CI (workflow "Windows native validation", windows-latest): run 47623566733 on branch claude/update.
+  fp-update: 159 passed, 0 failed (135 portable + 24 Windows-only, incl. real registry under a test prefix,
+  real .lnk read back by the shell, loopback streaming download with stop, 5 end-to-end setup tests).
+  The same run still shows the known failures outside this crate: 4 fp-windows transport tests and 1 fp-shell
+  profile test.
+- Earlier run 47622728467 found two real issues, both fixed: the shell test compared an 8.3 temp path with a long
+  path, and a stop request did not interrupt a blocked read on Windows (reads now poll the stop flag in 100 ms
+  slices and report ConnectionAborted; Interrupted is avoided because std readers retry it forever).
 
 ## Only a real PC can confirm
 
-- Windows tests above; real .lnk, HKCU writes, DACL on `staging\`, schannel pinned download against the real server.
+- Real HKCU writes outside the test prefix, DACL on `staging\`, schannel pinned download against the real server.
 - `vpk pack` output being accepted by the old C# Velopack updater (migration path 1) end to end.
 - WebView2 bootstrapper install on a machine without the runtime; SmartScreen/AV behaviour (unsigned).
 - The helper swap while the app exits (`--apply-update --wait-pid`) and health rollback in real timing.
