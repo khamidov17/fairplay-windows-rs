@@ -1,7 +1,7 @@
 # Packaging the Windows app (Rust)
 
 `build.ps1` builds the release exes and produces everything the exam server serves under `/app/windows/`.
-Run it on Windows (the CI image has Rust, .NET and PowerShell):
+Run it on Windows (the CI image has Rust, .NET, Python 3 and PowerShell):
 
     pwsh packaging/build.ps1 -Version 0.9.0
 
@@ -19,7 +19,8 @@ Output in `out/packaging`:
 | `FairPlay-Windows.zip` | Portable copy; deterministic zip. |
 | `velopack/releases.win.json`, `velopack/FairPlay.Exam-<v>-full.nupkg` | Velopack-format feed made by `vpk pack`. Read by the old C# app (migration) and by the Rust updater. |
 | `SHA256SUMS.txt` | `<sha256>  <name>` for every served file. |
-| `package-report.json` | Sizes, MiB, SHA-256, `within_budget` (20 MiB, applies to the Setup). `fp-pack` exits 3 when over. |
+| `package-report.json` | Sizes, MiB, SHA-256, `within_budget` (each Setup, portable ZIP and full update package must be strictly below 20,000,000 bytes, decimal 20 MB). `fp-pack` exits 3 at or above that exclusive maximum. |
+| `native-app-imports.json`, `native-package-imports.json` | Read-only PE import audit of staged binaries, final Setup, portable ZIP and full update package. Normal/delay imports and CLR headers must not require .NET/WPF, WebView2Loader.dll or the Visual C++ redistributable. |
 | `server-env.json` | The `FAIRPLAY_*_WINDOWS` values for the server. |
 
 ## Serving it
@@ -59,3 +60,13 @@ when both exist); with neither, the package is refused.
 Code signing is not set up yet; SmartScreen will warn until the exes are signed.
 
 Configured builds now compile the watchdog first, derive its actual SHA-256, then compile the shell with that pin (including `FAIRPLAY_BUILD_JSON` inputs). The temporary build environment is restored and the helper hash is rechecked. `-SkipBuild` refuses configured packaging because it cannot repair a stale embedded pin; it remains suitable for the unconfigured CI validation package. The configured two-pass PowerShell path still needs Windows execution with coordinator-provided build configuration; no configuration values are printed or added to the repository.
+
+The genuine C# migration test accepts only an explicit local fixture:
+
+    pwsh packaging/test-migration.ps1 -RustPackage out/packaging -FixtureSetup <local-csharp-setup.exe> -FixtureSha256 <64-hex-sha256>
+
+It requires a disposable, initially clean GitHub Windows runner and a genuine `vpk pack` feed. It refuses active native/managed lock state, validates unlocked Setup takeover and local Velopack package application as separate fixtures, and requires a fresh hook record for the second path. Scoped outbound firewall rules isolate the fixture executables and discovered WebView2 runtime during the test. It does not download or probe the production C# installer and does not collect C# idle memory. The coordinator supplies trusted fixture bytes and runs this acceptance gate; it has not been executed on this Mac.
+
+The x64 MSVC target statically links the CRT. The import auditor reads PE bytes without loading or executing them; malformed/unmapped import tables fail closed. Windows-provided `ucrtbase.dll`, `msvcp_win.dll` and API-set DLLs remain allowed because supported Windows versions provide them. The WebView2 loader is linked statically; the separately checked Evergreen WebView2 runtime remains an explicit application prerequisite. This import audit does not prove the absence of arbitrary runtime `LoadLibrary` calls, and actual clean-Windows startup remains required. Python is build/test tooling only and is not shipped.
+
+Known runtime-library basenames are also rejected when bundled, even if their own imports look native. This catches an accidentally included `coreclr.dll` that would only be loaded dynamically. The separately downloaded, Microsoft-signed Evergreen bootstrapper is intentionally outside this x64 FairPlay binary audit: Microsoft may distribute it as x86, and its certificate/hash prerequisite checks still apply. The final Setup executable is audited without treating its appended bootstrapper payload as part of the Setup import table. Any helper executable inserted into the portable/full-update archives by Velopack must pass the same deliberate x64 native dependency gate; there is no helper exemption. Both Windows workflows retain the import JSON evidence even when a subsequent packaging check fails.

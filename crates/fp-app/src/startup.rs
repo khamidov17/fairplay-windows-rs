@@ -16,14 +16,14 @@
 use crate::api::*;
 use crate::app::{App, button};
 use crate::config::{APP_VERSION, AppConfig};
-use crate::ports::Ports;
+use crate::ports::{Ports, UpdateCheck};
 use fp_core::config::ConfigError;
 use fp_core::update::{APPLY_ON_HOST_EXIT_CODE, UpdateContext};
 use fp_update::apply::{StartupAction, confirm_healthy, first_start_failures, startup_check};
 use fp_update::decision::{first_check_delay, recheck_delay};
 use rand_core::{OsRng, RngCore};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// The process exit code of a build that must not run.
@@ -38,6 +38,21 @@ pub fn refusal_text(_error: &ConfigError) -> &'static str {
     "This copy of FairPlay is not set up correctly and cannot start. Install FairPlay again from your teacher's link."
 }
 
+#[derive(Clone, Copy)]
+enum UpdateRequest {
+    Page(ViewId),
+    Native,
+}
+
+struct UpdateDownload {
+    request: UpdateRequest,
+    dialog: DialogId,
+    received: Arc<AtomicU64>,
+    total: u64,
+    shown: u64,
+    stop: Arc<AtomicBool>,
+}
+
 pub(crate) struct StartupState {
     first_start: Option<String>,
     first_start_ok: bool,
@@ -47,9 +62,14 @@ pub(crate) struct StartupState {
     recovery_complete: bool,
     pending_rollback: bool,
     pending_recovery: bool,
+    pending_setup: bool,
+    setup_notice_shown: bool,
     start_page_ready: bool,
     staged: Option<String>,
+    candidate: Option<fp_update::check::Found>,
+    download: Option<UpdateDownload>,
     checking: bool,
+    install_request: Option<UpdateRequest>,
     asked: bool,
     stop: Arc<AtomicBool>,
 }
@@ -65,9 +85,14 @@ impl StartupState {
             recovery_complete: false,
             pending_rollback: false,
             pending_recovery: false,
+            pending_setup: false,
+            setup_notice_shown: false,
             start_page_ready: false,
             staged: None,
+            candidate: None,
+            download: None,
             checking: false,
+            install_request: None,
             asked: false,
             stop: Arc::new(AtomicBool::new(false)),
         }
@@ -79,9 +104,16 @@ fn unit_random() -> f64 {
 }
 
 impl App {
+    pub(crate) fn startup_cancel_work(&mut self) {
+        self.startup.stop.store(true, Ordering::Release);
+        if let Some(download) = &self.startup.download {
+            download.stop.store(true, Ordering::Release);
+        }
+    }
+
     /// Run the startup sequence (once). Output is collected with `take_output`.
     pub fn start(&mut self) {
-        if self.started {
+        if self.started || self.terminal() {
             return;
         }
         self.started = true;
@@ -133,6 +165,9 @@ impl App {
                 }
                 StartupAction::RecoveryRequired => {
                     self.startup.pending_recovery = true;
+                }
+                StartupAction::SetupRecoveryRequired => {
+                    self.startup.pending_setup = true;
                 }
                 StartupAction::UpdaterBusy => {
                     self.notice("FairPlay is being updated. Please wait a moment.", false);
@@ -194,7 +229,7 @@ impl App {
     }
 
     fn startup_update_pending(&self) -> bool {
-        self.startup.pending_rollback || self.startup.pending_recovery
+        self.startup.pending_rollback || self.startup.pending_recovery || self.startup.pending_setup
     }
 
     fn startup_update_when_safe(&mut self) {
@@ -217,6 +252,19 @@ impl App {
             || !matches!(native, Some(None))
         {
             self.after(UPDATER_BUSY_RETRY, |app| app.startup_update_when_safe());
+            return;
+        }
+        if self.startup.pending_setup {
+            if !self.startup.setup_notice_shown {
+                self.startup.setup_notice_shown = true;
+                self.ask(
+                    crate::app::notice_dialog(
+                        "Finish repairing FairPlay",
+                        "A previous installation or removal was interrupted. Close FairPlay and run the FairPlay installer again from your teacher's link before starting another exam.",
+                    ),
+                    |app, _| app.quit(0),
+                );
+            }
             return;
         }
         let Some(update) = self.p.update.clone() else {
@@ -281,6 +329,7 @@ impl App {
             }
             Event::NavigationCompleted { ok: false, .. } => self.startup.view_failed = true,
             Event::Tick => {
+                self.update_download_tick();
                 self.confirm_first_start();
                 if self.startup.checking && !self.update_context().may_check() {
                     self.startup.stop.store(true, Ordering::Release);
@@ -313,6 +362,12 @@ impl App {
         match confirm_healthy(&update.layout(), &version, now) {
             Ok(()) => {
                 self.startup.confirmed = true;
+                if let Err(error) = update.refresh_registration() {
+                    self.log(
+                        "update",
+                        format!("version registration will retry at startup: {error}"),
+                    );
+                }
                 self.log("update", format!("{version} confirmed healthy"));
             }
             Err(error) => self.log("update", format!("could not confirm {version}: {error}")),
@@ -366,7 +421,7 @@ impl App {
                 || self.oj_active()
                 || self.connect_busy()
                 || self.external_active(),
-            exam_bound: false,
+            exam_bound: self.srv.session.exam_bound(),
             device_preview: self.p.lock.is_previewing(),
         }
     }
@@ -398,7 +453,7 @@ impl App {
             return;
         };
         let context = self.update_context();
-        if !context.may_check() || self.startup.checking {
+        if !context.may_check() || self.startup.checking || self.startup.download.is_some() {
             self.schedule_update_check(false);
             return;
         }
@@ -410,23 +465,258 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         self.startup.stop = stop.clone();
         self.spawn(
-            move || update.check_and_stage(context, &|| !stop.load(Ordering::Acquire)),
+            move || update.check(context, &|| !stop.load(Ordering::Acquire)),
             |app, result| {
                 app.startup.checking = false;
+                let request = app.startup.install_request.take();
+                let install_requested =
+                    request.is_some_and(|request| app.update_request_current(request));
+                if install_requested && app.update_context().may_install().is_err() {
+                    app.update_page_failed("locked");
+                    app.schedule_update_check(false);
+                    return;
+                }
                 match result {
-                    Ok(Some(version)) => {
-                        app.log("update", format!("{version} is staged"));
-                        app.startup.staged = Some(version.clone());
-                        app.offer_update(version);
+                    Ok(UpdateCheck::Available(found)) => {
+                        let version = found.version.clone();
+                        app.log("update", format!("{version} is available"));
+                        app.startup.candidate = Some(found);
+                        app.srv.session.set_update_version(Some(version.clone()));
+                        app.server_send(app.srv.session.state_message());
+                        if install_requested {
+                            app.startup.install_request = request;
+                            app.update_install_now();
+                        } else {
+                            app.offer_update(version);
+                        }
                     }
-                    Ok(None) => app.schedule_update_check(false),
+                    Ok(UpdateCheck::NoUpdate) => {
+                        app.startup.candidate = None;
+                        app.srv.session.set_update_version(None);
+                        app.server_send(app.srv.session.state_message());
+                        if install_requested {
+                            app.update_page_failed("no_update");
+                        }
+                        app.schedule_update_check(false);
+                    }
+                    Ok(UpdateCheck::Manual {
+                        version,
+                        url,
+                        sha256,
+                    }) => {
+                        if install_requested {
+                            app.update_page_failed("no_update");
+                        }
+                        app.offer_manual_update(version, url, sha256);
+                    }
                     Err(error) => {
                         app.log("update", format!("check failed: {error}"));
+                        if install_requested {
+                            app.update_page_failed("no_update");
+                        }
                         app.schedule_update_check(false);
                     }
                 }
             },
         );
+    }
+
+    fn update_request_current(&self, request: UpdateRequest) -> bool {
+        match request {
+            UpdateRequest::Native => true,
+            UpdateRequest::Page(view) => {
+                self.srv.view == Some(view)
+                    && self.views.get(&view).is_some_and(|info| {
+                        info.kind == ViewKind::ServerPage
+                            && url::Url::parse(&info.source)
+                                .is_ok_and(|url| crate::server::is_server(&self.cfg, &url))
+                    })
+            }
+        }
+    }
+
+    fn update_download_tick(&mut self) {
+        let blocked = self.update_context().may_install().is_err()
+            || self
+                .startup
+                .download
+                .as_ref()
+                .is_some_and(|download| !self.update_request_current(download.request));
+        let mut close = None;
+        let mut progress = None;
+        if let Some(download) = self.startup.download.as_mut() {
+            if blocked {
+                download.stop.store(true, Ordering::Release);
+                close = Some(download.dialog);
+            } else {
+                let received = download
+                    .received
+                    .load(Ordering::Acquire)
+                    .min(download.total);
+                if received != download.shown {
+                    download.shown = received;
+                    progress = Some((download.dialog, received, download.total));
+                }
+            }
+        }
+        if let Some(dialog) = close {
+            self.dismiss(dialog);
+        }
+        if let Some((id, downloaded, total)) = progress {
+            self.emit(UiCommand::UpdateDownloadProgress {
+                id,
+                downloaded,
+                total,
+            });
+        }
+    }
+
+    fn update_download(&mut self, found: fp_update::check::Found, request: UpdateRequest) {
+        if self.terminal() || self.startup.download.is_some() {
+            return;
+        }
+        let context = self.update_context();
+        if context.may_install().is_err() {
+            self.update_page_failed("locked");
+            return;
+        }
+        let Some(update) = self.p.update.clone() else {
+            self.update_page_failed("not_installed");
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        let received = Arc::new(AtomicU64::new(0));
+        let progress = received.clone();
+        let mut dialog = crate::app::notice_dialog(
+            "Updating FairPlay",
+            &format!("Downloading FairPlay {}…", found.version),
+        );
+        dialog.kind = DialogKind::UpdateDownload;
+        dialog.buttons = vec![button("cancel", "Cancel")];
+        dialog.default_button = Some("cancel".into());
+        let id = self.ask(dialog, move |app, _| {
+            cancel.store(true, Ordering::Release);
+            app.log("update", "update download cancelled");
+        });
+        self.startup.download = Some(UpdateDownload {
+            request,
+            dialog: id,
+            received,
+            total: found.size,
+            shown: u64::MAX,
+            stop: stop.clone(),
+        });
+        self.update_download_tick();
+        self.spawn(
+            move || update.stage(&found, context, &|| !stop.load(Ordering::Acquire), &|received, _| { progress.store(received, Ordering::Release); }),
+            |app, result| {
+                let Some(download) = app.startup.download.take() else { return; };
+                let cancelled = download.stop.load(Ordering::Acquire);
+                app.dismiss(download.dialog);
+                if !app.update_request_current(download.request) {
+                    app.schedule_update_check(false);
+                    return;
+                }
+                if app.update_context().may_install().is_err() {
+                    app.update_page_failed("locked");
+                    app.schedule_update_check(false);
+                    return;
+                }
+                if cancelled {
+                    app.update_page_failed("failed");
+                    app.schedule_update_check(false);
+                    return;
+                }
+                match result {
+                    Ok(version) => {
+                        app.startup.staged = Some(version);
+                        app.startup.install_request = Some(download.request);
+                        app.update_install_now();
+                    }
+                    Err(error) => {
+                        app.log("update", format!("download failed: {error}"));
+                        app.update_page_failed("failed");
+                        app.notice("The update could not be downloaded. Check the connection and try again.", true);
+                        app.schedule_update_check(false);
+                    }
+                }
+            },
+        );
+    }
+
+    fn update_page_failed(&mut self, reason: &str) {
+        self.server_send(serde_json::json!({"type":"updateFailed","reason":reason}));
+    }
+
+    pub(crate) fn update_install_from_page(&mut self) {
+        if self.terminal() {
+            return;
+        }
+        if self.update_context().may_install().is_err() || self.startup_update_pending() {
+            self.update_page_failed("locked");
+            return;
+        }
+        if self.p.update.is_none() {
+            self.update_page_failed("not_installed");
+            return;
+        }
+        self.server_send(serde_json::json!({"type":"updateProgress","stage":"downloading"}));
+        if self.startup.download.is_some() {
+            return;
+        }
+        self.startup.install_request = self.srv.view.map(UpdateRequest::Page);
+        if self.startup.checking {
+            return;
+        }
+        if self.startup.staged.is_some() || self.startup.candidate.is_some() {
+            self.update_install_now();
+            return;
+        }
+        self.update_check();
+    }
+
+    fn offer_manual_update(&mut self, version: String, url: String, sha256: Option<String>) {
+        if self.startup.asked || self.update_context().may_install().is_err() {
+            return;
+        }
+        let Some(url) = fp_core::update::resolve_url(&url, self.cfg.server_url(), false) else {
+            self.log("update", "manual installer URL refused");
+            self.schedule_update_check(false);
+            return;
+        };
+        if !fp_core::update::is_newer(&version, APP_VERSION)
+            || sha256
+                .as_ref()
+                .is_some_and(|hash| fp_core::update::normalize_sha256(hash).is_none())
+        {
+            self.schedule_update_check(false);
+            return;
+        }
+        let mut body = format!(
+            "FairPlay {version} is available as an installer. Open the school's download link, then close FairPlay and run the downloaded installer."
+        );
+        if let Some(hash) = sha256 {
+            body.push_str(&format!("\n\nPublished installer SHA-256: {hash}"));
+        }
+        let mut spec = crate::app::notice_dialog("Installer update available", &body);
+        spec.buttons = vec![
+            button("later", "Later"),
+            button("download", "Open download"),
+        ];
+        spec.default_button = Some("later".into());
+        self.startup.asked = true;
+        self.ask(spec, move |app, result| {
+            app.startup.asked = false;
+            if result.button.as_deref() == Some("download")
+                && app.update_context().may_install().is_ok()
+            {
+                app.emit(UiCommand::OpenSystemUrl {
+                    url: url.to_string(),
+                });
+            }
+            app.schedule_update_check(false);
+        });
     }
 
     fn offer_update(&mut self, version: String) {
@@ -439,11 +729,14 @@ impl App {
         }
         self.startup.asked = true;
         let mut spec = crate::app::notice_dialog(
-            "Update ready",
-            &format!("FairPlay {version} is ready. Restart now to install it?"),
+            "Update available",
+            &format!("FairPlay {version} is available. Download and restart to install it?"),
         );
         spec.kind = DialogKind::Question;
-        spec.buttons = vec![button("later", "Later"), button("now", "Restart now")];
+        spec.buttons = vec![
+            button("later", "Later"),
+            button("now", "Download and restart"),
+        ];
         spec.default_button = Some("later".into());
         self.ask(spec, |app, result| {
             app.startup.asked = false;
@@ -464,12 +757,42 @@ impl App {
         let Some(update) = self.p.update.clone() else {
             return;
         };
+        if self.startup.download.is_some() {
+            return;
+        }
+        if self.startup.checking {
+            if self.startup.install_request.is_none() {
+                self.startup.install_request = Some(UpdateRequest::Native);
+            }
+            return;
+        }
         let Some(version) = self.startup.staged.clone() else {
-            self.update_check();
+            if let Some(found) = self.startup.candidate.clone() {
+                let request = self
+                    .startup
+                    .install_request
+                    .take()
+                    .unwrap_or(UpdateRequest::Native);
+                self.update_download(found, request);
+            } else {
+                if self.startup.install_request.is_none() {
+                    self.startup.install_request = Some(UpdateRequest::Native);
+                }
+                self.update_check();
+            }
             return;
         };
+        let request = self
+            .startup
+            .install_request
+            .take()
+            .unwrap_or(UpdateRequest::Native);
+        if !self.update_request_current(request) {
+            return;
+        }
         let context = self.update_context();
         if context.may_install().is_err() {
+            self.update_page_failed("locked");
             self.notice(
                 "An update cannot be installed while an exam is running.",
                 true,
@@ -484,6 +807,8 @@ impl App {
             Err(error) => {
                 self.log("update", format!("apply failed: {error}"));
                 self.startup.staged = None;
+                self.srv.session.set_update_version(None);
+                self.update_page_failed("failed");
                 self.notice(
                     "The update could not be installed. FairPlay keeps working as it is.",
                     true,

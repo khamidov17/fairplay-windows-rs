@@ -259,7 +259,11 @@ fn recover_all_with(
     let policy = (|| {
         let mut journal = WindowsPolicyJournal::open(lease.directory().join(JOURNAL_FILE), &lease)?;
         configure(&mut journal);
-        journal.restore(owner)
+        let report = journal.restore(owner)?;
+        if report.remaining == 0 {
+            journal.restore_legacy()?;
+        }
+        Ok(report)
     })();
     let accessibility = accessibility(&lease);
     match (policy, accessibility, additional) {

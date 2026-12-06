@@ -336,6 +336,7 @@ fn embedded_image_resources_remain_available_without_becoming_document_navigatio
             rig.app.query(
                 view,
                 &Query::Resource {
+                    method: Some("GET".into()),
                     url: url.into(),
                     kind: ResourceKind::Subresource,
                     source: PAGE.into()
@@ -347,6 +348,7 @@ fn embedded_image_resources_remain_available_without_becoming_document_navigatio
             rig.app.query(
                 view,
                 &Query::Resource {
+                    method: Some("GET".into()),
                     url: url.into(),
                     kind: ResourceKind::Document,
                     source: PAGE.into()

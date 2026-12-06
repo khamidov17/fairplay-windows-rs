@@ -7,6 +7,9 @@ use crate::app::App;
 impl App {
     /// One event from the shell. Output is collected with [`App::take_output`].
     pub fn handle(&mut self, event: Event) {
+        if self.terminal() {
+            return;
+        }
         let event = match event {
             Event::NativeGuardEvent {
                 generation,
@@ -22,18 +25,24 @@ impl App {
             event => event,
         };
         self.startup_observe(&event);
+        self.cookie_event(&event);
         match &event {
             Event::Tick => {
                 self.run_due_timers();
-                self.tick_flows();
+                if !self.terminal() {
+                    self.tick_flows();
+                }
             }
             Event::ViewReady { view } => {
                 self.view_ready(*view);
+                self.cookie_tick();
                 self.route_view_event(*view, &event);
             }
-            Event::SiteDataCleared { view, .. }
+            Event::ScriptResult { view, .. }
+            | Event::SiteDataCleared { view, .. }
             | Event::ViewCloseRequested { view }
             | Event::ViewFailed { view, .. }
+            | Event::NavigationFailure { view, .. }
             | Event::NavigationCompleted { view, .. }
             | Event::SourceChanged { view, .. }
             | Event::ContentLoading { view }
@@ -51,34 +60,50 @@ impl App {
             }
             Event::DialogResult { id, result } => self.dialog_result(*id, result.clone()),
             _ => {
-                // Global events go to every flow; each ignores what it does not own.
-                self.server_event(&event);
-                self.oj_event(&event);
-                self.site_event(&event);
-                self.canvas_event(&event);
-                self.generic_event(&event);
-                self.boxv_event(&event);
-                self.homework_event(&event);
-                self.connect_event(&event);
+                for handle in [
+                    Self::server_event,
+                    Self::oj_event,
+                    Self::site_event,
+                    Self::canvas_event,
+                    Self::generic_event,
+                    Self::boxv_event,
+                    Self::homework_event,
+                    Self::connect_event,
+                ] {
+                    if self.terminal() {
+                        break;
+                    }
+                    handle(self, &event);
+                }
             }
         }
     }
 
     fn tick_flows(&mut self) {
-        self.server_tick();
-        self.oj_tick();
-        self.site_tick();
-        self.canvas_tick();
-        self.generic_tick();
-        self.boxv_tick();
-        self.homework_tick();
-        self.connect_tick();
+        for tick in [
+            Self::battery_tick,
+            Self::network_tick,
+            Self::server_tick,
+            Self::oj_tick,
+            Self::site_tick,
+            Self::canvas_tick,
+            Self::generic_tick,
+            Self::boxv_tick,
+            Self::homework_tick,
+            Self::connect_tick,
+        ] {
+            if self.terminal() {
+                break;
+            }
+            tick(self);
+        }
     }
 
     fn route_view_event(&mut self, view: ViewId, event: &Event) {
         let Some(kind) = self.views.get(&view).map(|info| info.kind) else {
             return;
         };
+        self.battery_event(event);
         match kind {
             ViewKind::ServerPage => self.server_event(event),
             ViewKind::OjNative => self.oj_event(event),
@@ -93,6 +118,9 @@ impl App {
 
     /// A synchronous WebView2 question. Anything on a view the app does not know is refused.
     pub fn query(&mut self, view: ViewId, query: &Query) -> Answer {
+        if self.terminal() {
+            return Answer::deny(query);
+        }
         let Some(kind) = self.views.get(&view).map(|info| info.kind) else {
             return Answer::deny(query);
         };
@@ -114,6 +142,45 @@ mod tests {
     use super::*;
     use crate::testkit::{Rig, SERVER, reply};
     use serde_json::json;
+
+    #[test]
+    fn quit_is_terminal_for_page_events_jobs_timers_and_commands() {
+        let mut rig = Rig::new();
+        let view = rig.app.server_view();
+        rig.pump();
+        rig.send(Event::ViewReady { view });
+        rig.app.after(std::time::Duration::ZERO, |app| app.quit(76));
+        rig.app.after(std::time::Duration::ZERO, |app| {
+            app.notice("timer after quit", true);
+        });
+        rig.app.spawn(
+            || (),
+            |app, ()| {
+                app.notice("job after quit", true);
+            },
+        );
+        let job = rig.app.take_jobs().pop().unwrap();
+        rig.take();
+        rig.send(Event::Tick);
+        rig.app.job_done(job.run());
+        rig.send(Event::PageMessage {
+            view,
+            source: format!("{SERVER}/student"),
+            json: json!({"action":"lock", "attempt_id":"a", "session":"s", "token":"t"})
+                .to_string(),
+        });
+        rig.send(Event::Toolbar(ToolbarAction::Address(
+            "https://example.org/".into(),
+        )));
+        rig.app.emit(UiCommand::Quit { code: 0 });
+        rig.pump();
+        assert_eq!(rig.app.quit_code(), Some(76));
+        let commands = rig.take();
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert!(matches!(commands[0], UiCommand::Quit { code: 76 }));
+        assert!(rig.app.take_jobs().is_empty());
+        assert_eq!(rig.helper.0.lock().unwrap().started, 0);
+    }
 
     #[test]
     fn delayed_native_guard_event_cannot_be_attributed_to_a_later_exam() {

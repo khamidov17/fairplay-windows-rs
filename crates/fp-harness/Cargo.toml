@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+fp-app = { path = "../fp-app", optional = true, features = ["headless-e2e"] }
 fp-core = { path = "../fp-core" }
 fp-session = { path = "../fp-session" }
 fp-update = { path = "../fp-update" }
@@ -19,3 +20,11 @@ time.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+
+[features]
+app-driver = ["dep:fp-app"]
+
+[[bin]]
+name = "app-driver"
+path = "src/bin/app-driver.rs"
+required-features = ["app-driver"]

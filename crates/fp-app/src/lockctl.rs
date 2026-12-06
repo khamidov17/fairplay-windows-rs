@@ -69,7 +69,8 @@ impl App {
         owner: LockOwner,
         options: LockOptions,
     ) -> Result<(), LockRefusal> {
-        if self.lockctl.owner.is_some()
+        if self.terminal()
+            || self.lockctl.owner.is_some()
             || self.lockctl.restore_timer.is_some()
             || self.p.lock.is_locked()
             || self.p.lock.status().restore_pending

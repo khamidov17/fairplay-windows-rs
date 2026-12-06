@@ -57,6 +57,9 @@ pub(crate) struct ViewInfo {
 }
 
 pub struct App {
+    pub(crate) cookies: crate::site_cookies::CookieState,
+    pub(crate) battery: crate::battery::BatteryState,
+    pub(crate) drafts: crate::drafts::DraftState,
     pub(crate) cfg: Arc<AppConfig>,
     pub(crate) p: Ports,
     out: Vec<UiCommand>,
@@ -71,6 +74,8 @@ pub struct App {
     next_view: ViewId,
     pub(crate) started: bool,
     pub(crate) quitting: Option<i32>,
+    stopped: bool,
+    pub(crate) network: crate::network::NetworkState,
     pub(crate) lockctl: crate::lockctl::LockCtl,
     pub(crate) srv: crate::server::ServerState,
     pub(crate) oj: crate::oj::OjState,
@@ -86,6 +91,7 @@ pub struct App {
 impl App {
     pub fn new(cfg: Arc<AppConfig>, ports: Ports) -> Self {
         Self {
+            cookies: crate::site_cookies::CookieState::new(&ports),
             srv: crate::server::ServerState::new(&cfg, &ports),
             oj: crate::oj::OjState::new(&cfg, &ports),
             site: crate::site::SiteState::new(&cfg, &ports),
@@ -109,6 +115,10 @@ impl App {
             next_view: 1,
             started: false,
             quitting: None,
+            stopped: false,
+            network: crate::network::NetworkState::default(),
+            drafts: Default::default(),
+            battery: Default::default(),
             lockctl: Default::default(),
         }
     }
@@ -132,6 +142,10 @@ impl App {
         self.quitting
     }
 
+    pub(crate) fn terminal(&self) -> bool {
+        self.stopped || self.quitting.is_some()
+    }
+
     // ---- machinery the flows use ----
 
     pub(crate) fn now(&self) -> Duration {
@@ -139,8 +153,12 @@ impl App {
     }
 
     pub(crate) fn emit(&mut self, command: UiCommand) {
+        if self.terminal() {
+            return;
+        }
         if let UiCommand::Quit { code } = command {
             self.quitting = Some(code);
+            self.shutdown_work();
         }
         self.out.push(command);
     }
@@ -148,7 +166,11 @@ impl App {
     pub(crate) fn log(&mut self, channel: &str, text: impl Into<String>) {
         self.emit(UiCommand::Log {
             channel: channel.to_owned(),
-            text: text.into(),
+            text: if channel == "input" {
+                "input metadata event (text omitted)".into()
+            } else {
+                fp_core::diagnostics::redact(&text.into())
+            },
         });
     }
 
@@ -165,6 +187,9 @@ impl App {
         work: impl FnOnce() -> R + Send + 'static,
         then: impl FnOnce(&mut App, R) + Send + 'static,
     ) {
+        if self.terminal() {
+            return;
+        }
         let id = self.next_job;
         self.next_job += 1;
         self.jobs.push(Job {
@@ -206,6 +231,9 @@ impl App {
 
     /// A finished job. Unknown ids (a job of an earlier run) are ignored.
     pub fn job_done(&mut self, done: JobDone) {
+        if self.terminal() {
+            return;
+        }
         if let Some(then) = self.pending.remove(&done.id) {
             then(self, done.result);
         }
@@ -216,6 +244,9 @@ impl App {
         delay: Duration,
         run: impl FnOnce(&mut App) + Send + 'static,
     ) -> TimerId {
+        if self.terminal() {
+            return TimerId(0);
+        }
         let id = self.next_timer;
         self.next_timer += 1;
         self.timers.push(Timer {
@@ -254,6 +285,19 @@ impl App {
         self.next_dialog += 1;
         self.dialogs.insert(id, Box::new(then));
         self.emit(UiCommand::ShowDialog { id, spec });
+        id
+    }
+
+    pub(crate) fn ask_menu(
+        &mut self,
+        title: String,
+        items: Vec<DialogButton>,
+        then: impl FnOnce(&mut App, DialogResult) + Send + 'static,
+    ) -> DialogId {
+        let id = self.next_dialog;
+        self.next_dialog += 1;
+        self.dialogs.insert(id, Box::new(then));
+        self.emit(UiCommand::ShowMenu { id, title, items });
         id
     }
 
@@ -322,6 +366,18 @@ impl App {
     }
 
     pub(crate) fn shutdown_work(&mut self) {
+        self.stopped = true;
+        self.startup_cancel_work();
+        self.homework_cancel_work();
+        self.p.transport.cancel_all();
+        self.p.system.cancel_diagnostics();
+        self.p.lock.vpn_end();
+        if let Some(gateway) = &self.oj.gateway {
+            gateway.cancel();
+        }
+        if !self.p.lock.is_locked() && self.p.lock.is_previewing() {
+            self.p.lock.stop_preview();
+        }
         self.timers.clear();
         self.pending.clear();
         self.jobs.clear();

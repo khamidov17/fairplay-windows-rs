@@ -16,12 +16,18 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::StationsAndDesktops::{
@@ -30,10 +36,10 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, CreateProcessW, GetCurrentProcessId, GetCurrentThreadId,
-    GetExitCodeProcess, GetProcessTimes, OpenEventW, OpenMutexW, OpenProcess, PROCESS_INFORMATION,
-    ResetEvent, STARTUPINFOW, SetEvent, TerminateProcess, WaitForMultipleObjects,
-    WaitForSingleObject,
+    CREATE_SUSPENDED, CreateEventW, CreateMutexW, CreateProcessW, GetCurrentProcessId,
+    GetCurrentThreadId, GetExitCodeProcess, GetProcessTimes, OpenEventW, OpenMutexW, OpenProcess,
+    PROCESS_INFORMATION, ResetEvent, ResumeThread, STARTUPINFOW, SetEvent, TerminateProcess,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
@@ -265,6 +271,7 @@ pub struct HostOutcome {
 struct StartedProcess {
     handle: Handle,
     pid: u32,
+    job: Option<Handle>,
 }
 
 fn exit_code_of(handle: HANDLE) -> i32 {
@@ -277,12 +284,41 @@ fn exit_code_of(handle: HANDLE) -> i32 {
 }
 
 fn start_on_desktop(exe_path: &str, args: &[String], desktop: &str) -> Result<StartedProcess, u32> {
+    start_on_desktop_mode(exe_path, args, desktop, false)
+}
+
+fn start_on_desktop_mode(
+    exe_path: &str,
+    args: &[String],
+    desktop: &str,
+    contained: bool,
+) -> Result<StartedProcess, u32> {
     if !Path::new(exe_path).is_absolute()
         || exe_path.contains('\0')
         || args.iter().any(|arg| arg.contains('\0'))
     {
         return Err(87);
     }
+    let job = if contained {
+        let job = Handle::new(unsafe { CreateJobObjectW(null(), null()) })
+            .ok_or_else(|| unsafe { GetLastError() })?;
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if unsafe {
+            SetInformationJobObject(
+                job.raw(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        } == 0
+        {
+            return Err(unsafe { GetLastError() });
+        }
+        Some(job)
+    } else {
+        None
+    };
     let application = wide(exe_path);
     let mut command = wide(&logic::build_command_line(exe_path, args));
     let desktop_path = wide(&format!(r"WinSta0\{desktop}"));
@@ -300,7 +336,7 @@ fn start_on_desktop(exe_path: &str, args: &[String], desktop: &str) -> Result<St
             null(),
             null(),
             0,
-            0,
+            if contained { CREATE_SUSPENDED } else { 0 },
             null(),
             directory.as_ref().map_or(null(), |d| d.as_ptr()),
             &startup,
@@ -310,14 +346,30 @@ fn start_on_desktop(exe_path: &str, args: &[String], desktop: &str) -> Result<St
     if ok == 0 {
         return Err(unsafe { GetLastError() });
     }
-    unsafe { CloseHandle(info.hThread) };
-    match Handle::new(info.hProcess) {
-        Some(handle) => Ok(StartedProcess {
-            handle,
-            pid: info.dwProcessId,
-        }),
-        None => Err(0),
+    let handle = Handle::new(info.hProcess).ok_or(0u32)?;
+    let Some(thread) = Handle::new(info.hThread) else {
+        unsafe {
+            TerminateProcess(handle.raw(), 1);
+            WaitForSingleObject(handle.raw(), 3000);
+        }
+        return Err(0);
+    };
+    if let Some(job) = job.as_ref()
+        && (unsafe { AssignProcessToJobObject(job.raw(), handle.raw()) } == 0
+            || unsafe { ResumeThread(thread.raw()) } == u32::MAX)
+    {
+        let error = unsafe { GetLastError() };
+        unsafe {
+            TerminateProcess(handle.raw(), 1);
+            WaitForSingleObject(handle.raw(), 3000);
+        }
+        return Err(error);
     }
+    Ok(StartedProcess {
+        handle,
+        pid: info.dwProcessId,
+        job,
+    })
 }
 
 /// Switches back to the original desktop and closes the exam desktop, on every path out of the
@@ -481,7 +533,11 @@ fn try_adopt(config: &HostConfig, dead_pid: u32) -> Option<StartedProcess> {
             if logic::is_adoptable(my_pid, dead_pid, candidate, unix_ms_now())
                 && matches_adopt_identity(config, pid, handle.raw())
             {
-                return Some(StartedProcess { handle, pid });
+                return Some(StartedProcess {
+                    handle,
+                    pid,
+                    job: None,
+                });
             }
         }
     }
@@ -672,7 +728,99 @@ pub fn run_host(config: &HostConfig) -> HostOutcome {
 /// "Check this PC": can the exam screen open here? Starts a copy of the app with `--selftest` on
 /// a hidden, separate desktop and waits until its page engine rendered a page there. Never
 /// switches the screen. Returns `(ok, detail)`.
+#[derive(Debug, PartialEq, Eq)]
+enum ScreenWait {
+    Rendered,
+    Stopped,
+    TimedOut,
+    Cancelled,
+}
+
+fn wait_screen_check(
+    ready: HANDLE,
+    child: HANDLE,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> ScreenWait {
+    let started = Instant::now();
+    loop {
+        if cancelled() {
+            return ScreenWait::Cancelled;
+        }
+        if started.elapsed() >= timeout {
+            return ScreenWait::TimedOut;
+        }
+        let remaining = timeout
+            .saturating_sub(started.elapsed())
+            .min(Duration::from_millis(100));
+        let handles = [ready, child];
+        let waited = unsafe {
+            WaitForMultipleObjects(
+                handles.len() as u32,
+                handles.as_ptr(),
+                0,
+                remaining.as_millis().max(1) as u32,
+            )
+        };
+        match waited {
+            WAIT_OBJECT_0 => {
+                return if cancelled() {
+                    ScreenWait::Cancelled
+                } else {
+                    ScreenWait::Rendered
+                };
+            }
+            result if result == WAIT_OBJECT_0 + 1 => return ScreenWait::Stopped,
+            windows_sys::Win32::Foundation::WAIT_TIMEOUT => {}
+            _ => return ScreenWait::Stopped,
+        }
+    }
+}
+
+fn active_job_processes(job: &Handle) -> Option<u32> {
+    let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+    (unsafe {
+        QueryInformationJobObject(
+            job.raw(),
+            JobObjectBasicAccountingInformation,
+            (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+            std::mem::size_of_val(&info) as u32,
+            null_mut(),
+        )
+    } != 0)
+        .then_some(info.ActiveProcesses)
+}
+
+fn stop_screen_check(child: &StartedProcess) -> bool {
+    if let Some(job) = child.job.as_ref() {
+        unsafe {
+            TerminateJobObject(job.raw(), 0);
+        }
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            if active_job_processes(job) == Some(0) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    } else {
+        false
+    }
+}
+
 pub fn self_test(exe_path: &str, timeout: Duration) -> (bool, String) {
+    self_test_cancellable(exe_path, timeout, &|| false)
+}
+
+pub fn self_test_cancellable(
+    exe_path: &str,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> (bool, String) {
+    if cancelled() {
+        return (false, "The screen check was cancelled.".into());
+    }
     let name = wide(SELF_TEST_DESKTOP);
     let Some(desktop) = Desktop::new(unsafe {
         CreateDesktopW(name.as_ptr(), null(), null(), 0, GENERIC_ALL, null())
@@ -688,7 +836,12 @@ pub fn self_test(exe_path: &str, timeout: Duration) -> (bool, String) {
         return (false, "could not create the test signal".to_owned());
     };
     unsafe { ResetEvent(ready.raw()) };
-    let child = match start_on_desktop(exe_path, &[SELF_TEST_ARG.to_owned()], SELF_TEST_DESKTOP) {
+    let child = match start_on_desktop_mode(
+        exe_path,
+        &[SELF_TEST_ARG.to_owned()],
+        SELF_TEST_DESKTOP,
+        true,
+    ) {
         Ok(child) => child,
         Err(error) => {
             return (
@@ -697,24 +850,130 @@ pub fn self_test(exe_path: &str, timeout: Duration) -> (bool, String) {
             );
         }
     };
-    let outcome = match wait_any(ready.raw(), child.handle.raw(), timeout) {
-        Some(0) => SelfTestOutcome::Rendered,
-        Some(_) => SelfTestOutcome::ChildStopped,
-        None => SelfTestOutcome::TimedOut,
-    };
+    let outcome = wait_screen_check(ready.raw(), child.handle.raw(), timeout, cancelled);
     let code = exit_code_of(child.handle.raw());
-    unsafe {
-        TerminateProcess(child.handle.raw(), 0);
-        WaitForSingleObject(child.handle.raw(), 3000);
-    }
+    let stopped = stop_screen_check(&child);
     drop(child);
     drop(desktop);
+    if !stopped {
+        return (
+            false,
+            "The screen-check processes did not stop in time.".into(),
+        );
+    }
+    let outcome = match outcome {
+        ScreenWait::Cancelled => return (false, "The screen check was cancelled.".into()),
+        ScreenWait::Rendered => SelfTestOutcome::Rendered,
+        ScreenWait::Stopped => SelfTestOutcome::ChildStopped,
+        ScreenWait::TimedOut => SelfTestOutcome::TimedOut,
+    };
     logic::self_test_message(outcome, code, timeout.as_secs())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_requested(name: &str) -> bool {
+        let args: Vec<_> = std::env::args().collect();
+        args.windows(2)
+            .any(|pair| pair[0] == "--exact" && pair[1] == name)
+    }
+
+    #[test]
+    fn screen_process_leaf_fixture() {
+        if fixture_requested("win::exam_desktop::tests::screen_process_leaf_fixture") {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn screen_process_parent_fixture() {
+        if fixture_requested("win::exam_desktop::tests::screen_process_parent_fixture") {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "win::exam_desktop::tests::screen_process_leaf_fixture",
+                    "--nocapture",
+                ])
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn assert_screen_stop_cleans_tree(cancel: bool) {
+        let exe = std::env::current_exe().unwrap();
+        let args = [
+            "--exact",
+            "win::exam_desktop::tests::screen_process_parent_fixture",
+            "--nocapture",
+        ]
+        .map(str::to_owned);
+        let child = start_on_desktop_mode(
+            exe.to_str().unwrap(),
+            &args,
+            &current_thread_desktop_name(),
+            true,
+        )
+        .unwrap();
+        let job = child.job.as_ref().unwrap();
+        let began = Instant::now();
+        while active_job_processes(job).unwrap() < 2 {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "fixture descendant did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ready = Handle::new(unsafe { CreateEventW(null(), 1, 0, null()) }).unwrap();
+        let began = Instant::now();
+        let outcome = wait_screen_check(
+            ready.raw(),
+            child.handle.raw(),
+            if cancel {
+                Duration::from_secs(45)
+            } else {
+                Duration::from_millis(30)
+            },
+            &|| cancel && began.elapsed() >= Duration::from_millis(50),
+        );
+        assert_eq!(
+            outcome,
+            if cancel {
+                ScreenWait::Cancelled
+            } else {
+                ScreenWait::TimedOut
+            }
+        );
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(stop_screen_check(&child));
+        assert_eq!(active_job_processes(job), Some(0));
+        assert_eq!(
+            unsafe { WaitForSingleObject(child.handle.raw(), 1000) },
+            WAIT_OBJECT_0
+        );
+    }
+
+    #[test]
+    fn cancelling_screen_wait_terminates_its_actual_process_and_descendant() {
+        assert_screen_stop_cleans_tree(true);
+    }
+
+    #[test]
+    fn screen_timeout_terminates_its_actual_process_and_descendant() {
+        assert_screen_stop_cleans_tree(false);
+    }
+
+    #[test]
+    fn screen_check_cancelled_before_start_creates_no_process() {
+        let (ok, detail) =
+            self_test_cancellable("not an executable", Duration::from_secs(45), &|| true);
+        assert!(!ok);
+        assert!(detail.contains("cancelled"));
+    }
 
     #[test]
     fn host_arguments_round_trip_through_windows_parser() {

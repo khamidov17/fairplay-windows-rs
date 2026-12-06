@@ -89,7 +89,7 @@ impl WindowsRegistryPolicy {
             Ok(j) => j,
             Err(_) => return false,
         };
-        match journal.pending() {
+        let restored = match journal.pending() {
             Ok(None) => true,
             Ok(Some(j)) => match journal.restore(j.owner()) {
                 Ok(report) => report.remaining == 0,
@@ -98,7 +98,8 @@ impl WindowsRegistryPolicy {
             },
             Err(RecoveryError::InvalidJournal) => self.restore_defaults(),
             Err(_) => false,
-        }
+        };
+        restored && journal.restore_legacy().is_ok()
     }
 }
 
@@ -134,6 +135,9 @@ impl WindowsRegistryPolicy {
             }
             Err(e) => return Err(format!("policy journal unreadable: {e:?}")),
         }
+        journal
+            .restore_legacy()
+            .map_err(|_| "legacy policy restoration is still pending".to_owned())?;
         let next = requested
             .or_else(|| generation.checked_add(1))
             .ok_or_else(|| "lock generation exhausted".to_owned())?;
@@ -166,6 +170,7 @@ impl RegistryPolicy for WindowsRegistryPolicy {
         let _held = self.lock();
         match self.open() {
             Err(_) => self.journal_path.exists(),
+            Ok(journal) if journal.legacy_pending() => true,
             Ok(journal) => match journal.pending() {
                 Ok(None) => false,
                 Ok(Some(j)) => j.pending_count() != 0,

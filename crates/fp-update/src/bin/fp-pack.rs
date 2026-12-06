@@ -17,7 +17,7 @@ fn main() {
             }
             if !packed.within_budget {
                 eprintln!(
-                    "fp-pack: the setup is over the size budget of {} bytes",
+                    "fp-pack: every download must be smaller than the exclusive budget of {} bytes",
                     parsed.budget
                 );
                 std::process::exit(3);

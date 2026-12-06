@@ -51,7 +51,6 @@ use fp_core::native_schedule::{PollPlan, RenewSchedule};
 use fp_core::native_trust::NativeSession;
 use fp_modes::download::{self, DownloadVerdict};
 use fp_modes::mode::ResourceKind as ModeResource;
-use fp_modes::open_book::MAX_TABS;
 use fp_modes::{
     DialogAction, ModePolicy, NavigationVerdict, NewWindowVerdict, TabContext, TabKind, TabState,
 };
@@ -71,6 +70,9 @@ pub(crate) struct Tab {
 
 /// A running native exam (the lock is held).
 pub(crate) struct Exam {
+    pub(crate) references: crate::oj_tabs::References,
+    pub(crate) held_view: bool,
+    pub(crate) vpn: crate::vpn::VpnState,
     pub session: NativeSession,
     pub policy: ModePolicy,
     pub failsafe: DeadlineFailsafe,
@@ -117,8 +119,6 @@ impl OjState {
     }
 }
 
-const NOTICE_LEFT_ALONE: &str = "Your PC remains locked.";
-
 impl App {
     pub fn request_native_relock(&mut self) {
         if !self.started {
@@ -139,6 +139,7 @@ impl App {
     pub(crate) fn oj_tick(&mut self) {
         self.oj_failsafe_tick();
         self.oj_clock_tick();
+        self.draft_tick();
     }
 
     // ---- shell events ----
@@ -147,12 +148,12 @@ impl App {
         if self.oj.exam.is_none() {
             return;
         }
+        self.oj_vpn_event(event);
+        self.draft_event(event);
+        self.oj_reference_event(event);
         match event {
-            Event::NavigationCompleted { view, ok, .. } => {
+            Event::NavigationCompleted { view, .. } => {
                 if self.oj_tab_exists(*view) {
-                    if !ok && self.oj.exam.as_ref().is_some_and(|e| e.main == *view) {
-                        self.oj_status(format!("The page did not load. {NOTICE_LEFT_ALONE}"), true);
-                    }
                     self.oj_close_forbidden_tabs();
                 }
             }
@@ -214,6 +215,15 @@ impl App {
     }
 
     fn oj_toolbar_action(&mut self, action: &ToolbarAction) {
+        if self
+            .oj
+            .exam
+            .as_ref()
+            .is_some_and(|exam| exam.session.on_hold() || exam.held_view)
+            && !matches!(action, ToolbarAction::Button(id) if id == "leave")
+        {
+            return;
+        }
         let Some(active) = self.oj.exam.as_ref().map(|e| e.active) else {
             return;
         };
@@ -225,7 +235,9 @@ impl App {
             ToolbarAction::Stop => {
                 self.view_command(active, UiCommand::StopLoading { view: active })
             }
-            ToolbarAction::Reload => self.view_command(active, UiCommand::Reload { view: active }),
+            ToolbarAction::Reload if !self.oj.exam.as_ref().is_some_and(|exam| exam.vpn.active) => {
+                self.view_command(active, UiCommand::Reload { view: active })
+            }
             ToolbarAction::Home => {
                 let Some(exam) = self.oj.exam.as_ref() else {
                     return;
@@ -240,7 +252,13 @@ impl App {
                     },
                 );
             }
+            ToolbarAction::Button(id) if id == "references" => self.oj_reference_menu(),
+            ToolbarAction::Button(id) if id == "close_reference" => self.oj_drop_tab(active),
+            ToolbarAction::Button(id) if id == "recover_draft" => self.draft_recover(),
             ToolbarAction::Button(id) if id == "leave" => self.oj_leave_dialog(None),
+            ToolbarAction::Button(id) if id == "vpn" => self.oj_vpn_open(),
+            ToolbarAction::Button(id) if id == "vpn_return" => self.oj_vpn_end(true),
+            ToolbarAction::Button(id) if id == "retry" => self.oj_retry_page(),
             ToolbarAction::Button(id) => {
                 if let Some(view) = id
                     .strip_prefix("tab:")
@@ -255,19 +273,12 @@ impl App {
     }
 
     /// Bring a tab to the front. Leaving the exam tab for a reference tab clears the clipboard once.
-    fn oj_show_tab(&mut self, view: ViewId) {
+    pub(crate) fn oj_show_tab(&mut self, view: ViewId) {
         let Some(exam) = self.oj.exam.as_mut() else {
             return;
         };
-        let order: Vec<ViewId> = exam.tabs.keys().copied().collect();
-        let from = order
-            .iter()
-            .position(|v| *v == exam.active)
-            .map_or(-1, |i| i as i32);
-        let to = order
-            .iter()
-            .position(|v| *v == view)
-            .map_or(-1, |i| i as i32);
+        let from = i32::from(exam.active != exam.main);
+        let to = i32::from(view != exam.main);
         let clear = exam.policy.on_tab_switch(from, to);
         exam.active = view;
         if clear {
@@ -285,11 +296,12 @@ impl App {
         };
         if exam.main != view {
             self.oj_drop_tab(view);
+            self.oj_reference_deferred();
             return;
         }
         let start = exam.policy.university().start().to_string();
         self.close_view(view, false);
-        let fresh = self.open_view(ViewKind::OjNative, ProfileKind::Private);
+        let fresh = self.open_view(ViewKind::OjNative, ProfileKind::University);
         if let Some(exam) = self.oj.exam.as_mut() {
             exam.tabs.remove(&view);
             exam.tabs.insert(
@@ -303,29 +315,51 @@ impl App {
             exam.active = fresh;
         }
         self.view_command(fresh, UiCommand::ShowView { view: fresh });
-        self.view_command(
-            fresh,
-            UiCommand::Navigate {
-                view: fresh,
-                url: start,
-            },
-        );
+        if self
+            .oj
+            .exam
+            .as_ref()
+            .is_some_and(|exam| exam.session.on_hold() || exam.held_view)
+        {
+            if let Some(exam) = self.oj.exam.as_mut() {
+                exam.held_view = true;
+                exam.tabs.get_mut(&fresh).unwrap().requested = None;
+            }
+            self.view_command(
+                fresh,
+                UiCommand::CoverView {
+                    view: fresh,
+                    text: Some(crate::oj_hold::HOLD_TEXT.into()),
+                },
+            );
+        } else {
+            self.view_command(
+                fresh,
+                UiCommand::Navigate {
+                    view: fresh,
+                    url: start,
+                },
+            );
+        }
         self.oj_toolbar();
     }
 
-    fn oj_drop_tab(&mut self, view: ViewId) {
+    pub(crate) fn oj_drop_tab(&mut self, view: ViewId) {
         let Some(exam) = self.oj.exam.as_mut() else {
             return;
         };
         if exam.main == view || exam.tabs.remove(&view).is_none() {
             return;
         }
+        exam.references.pending.remove(&view);
+        exam.references.automatic.remove(&view);
+        exam.references.titles.remove(&view);
         let fallback = exam.main;
         if exam.active == view {
             exam.active = fallback;
             self.view_command(fallback, UiCommand::ShowView { view: fallback });
         }
-        self.close_view(view, true);
+        self.close_view(view, false);
         self.oj_toolbar();
     }
 
@@ -375,32 +409,7 @@ impl App {
 
     /// Open a tab of its own (the shell was answered "handled").
     fn oj_open_tab(&mut self, url: &str, box_tab: bool) {
-        let open = self.oj.exam.as_ref().map_or(MAX_TABS, |e| e.tabs.len());
-        if open >= MAX_TABS {
-            return;
-        }
-        let view = self.open_view(ViewKind::OjNative, ProfileKind::Private);
-        if let Some(exam) = self.oj.exam.as_mut() {
-            exam.tabs.insert(
-                view,
-                Tab {
-                    kind: if box_tab {
-                        TabKind::Box
-                    } else {
-                        TabKind::Reference
-                    },
-                    requested: Some(url.to_owned()),
-                },
-            );
-        }
-        self.view_command(
-            view,
-            UiCommand::Navigate {
-                view,
-                url: url.to_owned(),
-            },
-        );
-        self.oj_show_tab(view);
+        self.oj_create_reference(url, box_tab, true, None);
     }
 
     // ---- toolbar and status ----
@@ -419,17 +428,51 @@ impl App {
         let mut buttons: Vec<ToolbarButton> = exam
             .tabs
             .iter()
+            .filter(|(view, _)| **view == exam.main)
+            .chain(exam.tabs.iter().filter(|(view, _)| **view != exam.main))
             .enumerate()
             .map(|(index, (view, tab))| ToolbarButton {
                 id: format!("tab:{view}"),
                 label: match tab.kind {
                     TabKind::Main => "Exam".to_owned(),
-                    TabKind::Box => "Box".to_owned(),
-                    TabKind::Reference => format!("Page {index}"),
+                    TabKind::Box => exam
+                        .references
+                        .titles
+                        .get(view)
+                        .cloned()
+                        .unwrap_or_else(|| "Box".into()),
+                    TabKind::Reference => exam
+                        .references
+                        .titles
+                        .get(view)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Page {index}")),
                 },
                 enabled: *view != exam.active,
             })
             .collect();
+        if !exam.policy.open_book_menu().is_empty() && !exam.session.on_hold() {
+            buttons.push(ToolbarButton {
+                id: "references".into(),
+                label: "Allowed websites".into(),
+                enabled: true,
+            });
+        }
+        if exam.active != exam.main {
+            buttons.push(ToolbarButton {
+                id: "close_reference".into(),
+                label: "Close tab".into(),
+                enabled: true,
+            });
+        }
+        buttons.extend(exam.vpn.buttons());
+        if self.draft_available() {
+            buttons.push(ToolbarButton {
+                id: "recover_draft".into(),
+                label: "Recover draft".into(),
+                enabled: true,
+            });
+        }
         buttons.push(ToolbarButton {
             id: "leave".into(),
             label: "Leave".into(),
@@ -439,8 +482,8 @@ impl App {
             mode: ToolbarMode::OjNative,
             address: None,
             address_editable: false,
-            can_back: true,
-            can_forward: true,
+            can_back: !exam.held_view,
+            can_forward: !exam.held_view,
             loading: None,
             status: exam.status.as_ref().map(|(text, _)| text.clone()),
             status_is_error: exam.status.as_ref().is_some_and(|(_, error)| *error),
@@ -492,6 +535,14 @@ impl App {
             return Answer::deny(query);
         };
         let owns = self.oj_owns_lock();
+        if self
+            .oj
+            .exam
+            .as_ref()
+            .is_some_and(|exam| exam.session.on_hold() || exam.held_view)
+        {
+            return Answer::deny(query);
+        }
         let source_of = |source: &str| {
             (!source.is_empty() && source != "about:blank").then(|| source.to_owned())
         };
@@ -516,7 +567,10 @@ impl App {
                     exam.policy.on_navigation(owns, &tab, &info.url)
                 };
                 match verdict {
-                    NavigationVerdict::Allow => Answer::Nav(NavDecision::Allow),
+                    NavigationVerdict::Allow => {
+                        self.oj_vpn_navigation_started(view, info.nav_id);
+                        Answer::Nav(NavDecision::Allow)
+                    }
                     NavigationVerdict::OpenInNewTab { box_tab, notice } => {
                         self.oj_open_tab(&info.url, box_tab);
                         Answer::Nav(NavDecision::Block {
@@ -546,6 +600,7 @@ impl App {
                 url,
                 kind: resource,
                 source,
+                ..
             } => {
                 let source = source_of(source);
                 let tab = TabContext {

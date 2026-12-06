@@ -87,6 +87,58 @@ impl WindowsPolicyJournal {
         recovery::restore(&mut self.transaction()?, expected)
     }
 
+    pub fn legacy_pending(&self) -> bool {
+        let Some(directory) = self.path.parent() else {
+            return true;
+        };
+        !matches!(
+            crate::state_files::StateFiles::new(directory.to_path_buf())
+                .read("policy-journal.json"),
+            Ok(None)
+        )
+    }
+
+    pub fn restore_legacy(&self) -> Result<(), RecoveryError> {
+        let mut transaction = self.transaction()?;
+        if let Some(journal) = transaction.load()?
+            && journal.pending_count() != 0
+        {
+            return Err(RecoveryError::PendingRecovery);
+        }
+        let directory = self.path.parent().ok_or(RecoveryError::Unavailable)?;
+        let files = crate::state_files::StateFiles::new(directory.to_path_buf());
+        let _parents = files
+            .directories()
+            .map_err(|_| RecoveryError::Unavailable)?;
+        let _legacy_gate = crate::protected_file::SharedFileGate::acquire(
+            &files
+                .path("legacy-policy.gate")
+                .map_err(|_| RecoveryError::Unavailable)?,
+        )
+        .map_err(|_| RecoveryError::Unavailable)?;
+        let Some((bytes, identity)) = files
+            .read_identified("policy-journal.json", fp_core::recovery::MAX_JOURNAL_BYTES)
+            .map_err(|_| RecoveryError::Unavailable)?
+        else {
+            return Ok(());
+        };
+        let entries = fp_core::legacy_policy::decode(&bytes)?;
+        let mut failed = false;
+        for (policy, value) in entries {
+            if transaction.write_value(policy, value.as_ref()).is_err()
+                || transaction.read_value(policy).ok().as_ref() != Some(&value)
+            {
+                failed = true;
+            }
+        }
+        if failed {
+            return Err(RecoveryError::Unavailable);
+        }
+        files
+            .remove_identified("policy-journal.json", &identity, &bytes)
+            .map_err(|_| RecoveryError::NotDurable)
+    }
+
     fn location(&self, policy: Policy) -> Result<(Vec<u16>, Vec<u16>), RecoveryError> {
         let (subkey, name) = policy.location();
         #[cfg(test)]
@@ -439,5 +491,89 @@ mod tests {
         child.0.wait().unwrap();
         assert_eq!(live, OwnerState::OtherLiveProcess);
         assert_eq!(tx.owner_state(child_owner), OwnerState::Dead);
+    }
+    #[test]
+    fn legacy_csharp_policy_values_restore_before_new_policy_capture() {
+        let fixture = Fixture::new();
+        let lease = ApplicationLease::acquire(&fixture.directory).unwrap();
+        let store = fixture.store(&lease);
+        let (key, name) = Policy::DisableTaskManager.location();
+        let raw=serde_json::to_vec(&serde_json::json!([{"SubKey":key,"Name":name,"Existed":true,"PriorKind":2,"PriorValue":"%ORIGINAL%"}])).unwrap();
+        std::fs::write(fixture.directory.join("policy-journal.json"), &raw).unwrap();
+        assert!(store.legacy_pending());
+        store.restore_legacy().unwrap();
+        assert!(!store.legacy_pending());
+        let value = store
+            .transaction()
+            .unwrap()
+            .read_value(Policy::DisableTaskManager)
+            .unwrap()
+            .unwrap();
+        assert_eq!(value.kind(), 2);
+        let expected: Vec<u8> = "%ORIGINAL%"
+            .encode_utf16()
+            .chain(Some(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(value.bytes(), expected);
+        let (owner, _) = store.apply(1, &[Policy::DisableTaskManager]).unwrap();
+        store.restore(owner).unwrap();
+        assert_eq!(
+            store
+                .transaction()
+                .unwrap()
+                .read_value(Policy::DisableTaskManager)
+                .unwrap(),
+            Some(value)
+        );
+    }
+
+    #[test]
+    fn corrupt_legacy_journal_retains_evidence_without_guessing_original_values() {
+        let fixture = Fixture::new();
+        let lease = ApplicationLease::acquire(&fixture.directory).unwrap();
+        let store = fixture.store(&lease);
+        store
+            .transaction()
+            .unwrap()
+            .write_value(
+                Policy::DisableTaskManager,
+                Some(&Policy::DisableTaskManager.applied_value()),
+            )
+            .unwrap();
+        let raw = b"corrupt source journal";
+        std::fs::write(fixture.directory.join("policy-journal.json"), raw).unwrap();
+        assert!(store.restore_legacy().is_err());
+        assert_eq!(
+            std::fs::read(fixture.directory.join("policy-journal.json")).unwrap(),
+            raw
+        );
+        assert_eq!(
+            store
+                .transaction()
+                .unwrap()
+                .read_value(Policy::DisableTaskManager)
+                .unwrap(),
+            Some(Policy::DisableTaskManager.applied_value())
+        );
+        assert!(store.legacy_pending());
+    }
+
+    #[test]
+    fn active_modern_policy_and_redirected_legacy_file_preserve_legacy_evidence() {
+        let fixture = Fixture::new();
+        let lease = ApplicationLease::acquire(&fixture.directory).unwrap();
+        let store = fixture.store(&lease);
+        let path = fixture.directory.join("policy-journal.json");
+        std::fs::write(&path, b"[]").unwrap();
+        let (owner, _) = store.apply(1, &[Policy::DisableTaskManager]).unwrap();
+        assert_eq!(store.restore_legacy(), Err(RecoveryError::PendingRecovery));
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+        store.restore(owner).unwrap();
+        let target = fixture.directory.join("source-original");
+        std::fs::rename(&path, &target).unwrap();
+        std::fs::hard_link(&target, &path).unwrap();
+        assert!(store.restore_legacy().is_err());
+        assert_eq!(std::fs::read(target).unwrap(), b"[]");
     }
 }

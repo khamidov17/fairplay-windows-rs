@@ -8,6 +8,7 @@
 
 use crate::error::{Result, UpdateError};
 use crate::paths::{Layout, PRODUCT_NAME, PUBLISHER};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -17,13 +18,14 @@ pub const UNINSTALL_KEY: &str =
 /// Keys that belong to the app's data and must survive install, update and uninstall.
 pub const PRESERVED_KEYS: &[&str] = &[r"Software\FairPlay", r"Software\FairPlay-Dev"];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Value {
     Str(String),
     Dword(u32),
+    Raw { kind: u32, bytes: Vec<u8> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyWrite {
     pub subkey: String,
     /// `None` = the key's (Default) value.
@@ -39,6 +41,10 @@ pub struct RegistryPlan {
 pub trait Registry {
     fn set(&mut self, subkey: &str, name: Option<&str>, value: &Value) -> Result<()>;
     fn get_string(&self, subkey: &str, name: Option<&str>) -> Result<Option<String>>;
+    fn get_value(&self, subkey: &str, name: Option<&str>) -> Result<Option<Value>>;
+    fn delete_value(&mut self, subkey: &str, name: Option<&str>) -> Result<()>;
+    fn read_tree(&self, subkey: &str) -> Result<Vec<KeyWrite>>;
+    fn flush(&self) -> Result<()>;
     fn has_value(&self, subkey: &str, name: Option<&str>) -> Result<bool> {
         self.get_string(subkey, name).map(|value| value.is_some())
     }
@@ -159,6 +165,63 @@ pub fn protocol_only_plan(layout: &Layout) -> Result<RegistryPlan> {
     })
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrySnapshot {
+    values: Vec<(String, Option<String>, Option<Value>)>,
+}
+
+impl RegistrySnapshot {
+    pub fn capture(plan: &RegistryPlan, registry: &dyn Registry) -> Result<Self> {
+        let mut values = Vec::new();
+        for write in &plan.writes {
+            for (name, _) in &write.values {
+                values.push((
+                    write.subkey.clone(),
+                    name.clone(),
+                    registry.get_value(&write.subkey, name.as_deref())?,
+                ));
+            }
+        }
+        Ok(Self { values })
+    }
+
+    pub fn validates(&self, plan: &RegistryPlan) -> bool {
+        let expected: Vec<_> = plan
+            .writes
+            .iter()
+            .flat_map(|write| {
+                write
+                    .values
+                    .iter()
+                    .map(move |(name, _)| (&write.subkey, name))
+            })
+            .collect();
+        self.values.len() == expected.len()
+            && self.values.iter().zip(expected).all(
+                |((key, name, value), (expected_key, expected_name))| {
+                    key == expected_key
+                        && name == expected_name
+                        && value.as_ref().is_none_or(Value::bounded)
+                },
+            )
+    }
+
+    pub fn restore(&self, registry: &mut dyn Registry) -> Result<()> {
+        let mut error = None;
+        for (key, name, value) in self.values.iter().rev() {
+            let result = match value {
+                Some(value) => registry.set(key, name.as_deref(), value),
+                None => registry.delete_value(key, name.as_deref()),
+            };
+            if let Err(failure) = result {
+                error.get_or_insert(failure);
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+}
+
 pub fn apply(plan: &RegistryPlan, registry: &mut dyn Registry) -> Result<()> {
     for write in &plan.writes {
         for (name, value) in &write.values {
@@ -220,6 +283,74 @@ pub fn remove(plan: &RemovePlan, registry: &mut dyn Registry) -> Result<()> {
     Ok(())
 }
 
+impl Value {
+    fn bounded(&self) -> bool {
+        match self {
+            Self::Str(value) => value.len() <= 1024 * 1024,
+            Self::Dword(_) => true,
+            Self::Raw { bytes, .. } => bytes.len() <= 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryTrees {
+    roots: Vec<String>,
+    writes: Vec<KeyWrite>,
+}
+
+impl RegistryTrees {
+    pub fn capture(plan: &RemovePlan, registry: &dyn Registry) -> Result<Self> {
+        let mut writes = Vec::new();
+        for root in &plan.delete_trees {
+            writes.extend(registry.read_tree(root)?);
+        }
+        let snapshot = Self {
+            roots: plan.delete_trees.clone(),
+            writes,
+        };
+        if !snapshot.validates() {
+            return Err(UpdateError::Registry("invalid uninstall snapshot".into()));
+        }
+        Ok(snapshot)
+    }
+
+    pub fn validates(&self) -> bool {
+        self.roots.len() <= 2
+            && self
+                .roots
+                .iter()
+                .all(|key| [PROTOCOL_KEY, UNINSTALL_KEY].contains(&key.as_str()))
+            && self.writes.len() <= 256
+            && self.writes.iter().all(|write| {
+                write.subkey.len() <= 1024
+                    && self.roots.iter().any(|root| {
+                        write.subkey == *root || write.subkey.starts_with(&format!("{root}\\"))
+                    })
+                    && !write.subkey.contains(['\0', '/'])
+                    && write.values.len() <= 256
+                    && write.values.iter().all(|(name, value)| {
+                        name.as_ref()
+                            .is_none_or(|name| name.len() <= 16_384 && !name.contains('\0'))
+                            && value.bounded()
+                    })
+            })
+    }
+
+    pub fn restore(&self, registry: &mut dyn Registry) -> Result<()> {
+        if !self.validates() {
+            return Err(UpdateError::Registry("invalid uninstall snapshot".into()));
+        }
+        apply(
+            &RegistryPlan {
+                writes: self.writes.clone(),
+            },
+            registry,
+        )
+    }
+}
+
 /// In-memory registry for tests.
 #[derive(Default, Debug)]
 pub struct MemoryRegistry {
@@ -253,10 +384,46 @@ impl Registry for MemoryRegistry {
         )
     }
 
+    fn get_value(&self, subkey: &str, name: Option<&str>) -> Result<Option<Value>> {
+        Ok(self
+            .values
+            .get(&(Self::norm(subkey), name.unwrap_or("").to_lowercase()))
+            .cloned())
+    }
+
+    fn delete_value(&mut self, subkey: &str, name: Option<&str>) -> Result<()> {
+        self.values
+            .remove(&(Self::norm(subkey), name.unwrap_or("").to_lowercase()));
+        Ok(())
+    }
+
     fn has_value(&self, subkey: &str, name: Option<&str>) -> Result<bool> {
         Ok(self
             .values
             .contains_key(&(Self::norm(subkey), name.unwrap_or("").to_lowercase())))
+    }
+
+    fn read_tree(&self, subkey: &str) -> Result<Vec<KeyWrite>> {
+        let key = Self::norm(subkey);
+        let below = format!("{key}\\");
+        let mut writes = BTreeMap::<String, Vec<(Option<String>, Value)>>::new();
+        for ((name, value_name), value) in &self.values {
+            if *name == key || name.starts_with(&below) {
+                let original = format!("{subkey}{}", &name[key.len()..]);
+                writes.entry(original).or_default().push((
+                    (!value_name.is_empty()).then(|| value_name.clone()),
+                    value.clone(),
+                ));
+            }
+        }
+        Ok(writes
+            .into_iter()
+            .map(|(subkey, values)| KeyWrite { subkey, values })
+            .collect())
+    }
+
+    fn flush(&self) -> Result<()> {
+        Ok(())
     }
 
     fn delete_tree(&mut self, subkey: &str) -> Result<()> {
@@ -441,6 +608,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn registration_snapshot_restores_raw_values_and_absence_without_removing_other_values() {
+        let mut registry = MemoryRegistry::default();
+        let plan = install_plan(&layout(), &info()).unwrap();
+        registry
+            .set(
+                UNINSTALL_KEY,
+                Some("DisplayVersion"),
+                &Value::Raw {
+                    kind: 7,
+                    bytes: vec![1, 0, 2, 0, 0, 0],
+                },
+            )
+            .unwrap();
+        registry
+            .set(UNINSTALL_KEY, Some("custom"), &Value::Dword(42))
+            .unwrap();
+        let before = registry.values.clone();
+        let saved = RegistrySnapshot::capture(&plan, &registry).unwrap();
+        apply(&plan, &mut registry).unwrap();
+        saved.restore(&mut registry).unwrap();
+        assert_eq!(registry.values, before);
     }
 
     #[test]

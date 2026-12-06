@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+regex = "1"
 httparse = "1.10"
 httpdate = "1"
 idna = "1"

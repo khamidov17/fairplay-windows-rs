@@ -5,9 +5,6 @@
 //! `fp_modes::BoxPolicy` enforces, and it closes with the lock, on a hand-in, when it fails to load or
 //! when its page leaves the shared folder twice within five seconds.
 //!
-//! Gaps the shell/api owners know about (see the handoff): `Query::Resource` carries no HTTP method, so a
-//! `blocked_requests` rule that names methods is judged as `GET`; the host strip's "Not part of this exam
-//! page" text is the app's `Notice`; the Close button reaches the app as `ToolbarAction::Button("close_box")`.
 
 use crate::api::*;
 use crate::app::{App, TimerId};
@@ -136,9 +133,11 @@ impl App {
                 }
                 Answer::Allow(ok)
             }
-            Query::Resource { url, kind, .. } => {
+            Query::Resource {
+                url, kind, method, ..
+            } => {
                 let document = !matches!(kind, ResourceKind::Subresource);
-                let refused = policy.refuses_request(url, None, document);
+                let refused = policy.refuses_request(url, method.as_deref(), document);
                 if refused {
                     self.box_report(url);
                 }

@@ -2,17 +2,19 @@ use crate::proxy::{ProxyRoute, resolve_proxy};
 use crate::proxy_credentials::WindowsDefaultCredentials;
 use crate::tls::ServerCertificateVerifier;
 use fp_core::config::{DevelopmentConfig, ReleaseConfig, ServerAddress};
-use fp_core::http::{ApiRequest, ApiResponse, Method, read_response};
+use fp_core::http::{ApiRequest, ApiResponse, Method, read_response_limited};
 use fp_core::proxy_auth::{TunnelError, open_tunnel};
 use fp_core::transport_policy::{MAX_CERTIFICATE_BYTES, MAX_CHAIN_CERTIFICATES, REQUEST_TIMEOUT};
+use schannel::cert_context::CertContext;
 use schannel::schannel_cred::{Direction, Protocol, SchannelCred};
 use schannel::tls_stream::{Builder, CertValidationResult, HandshakeError};
 use std::fmt;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
@@ -22,7 +24,7 @@ impl Cancellation {
         self.0.store(true, Ordering::Release);
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 }
@@ -222,6 +224,77 @@ impl Drop for BusyGuard {
     }
 }
 
+const MAX_API_WORKERS: usize = 16;
+
+struct WorkerSlot(Arc<AtomicUsize>);
+
+impl WorkerSlot {
+    fn acquire(workers: Arc<AtomicUsize>) -> Result<Self, TransportError> {
+        let mut count = workers.load(Ordering::Acquire);
+        loop {
+            if count >= MAX_API_WORKERS {
+                return Err(TransportError::Busy);
+            }
+            match workers.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Self(workers)),
+                Err(current) => count = current,
+            }
+        }
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn spawn_with_slot(
+    slot: WorkerSlot,
+    work: impl FnOnce() + Send + 'static,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) -> io::Result<()> {
+    spawn(Box::new(move || {
+        let _slot = slot;
+        work();
+    }))
+}
+
+pub(crate) enum TlsPolicy {
+    Pinned(Arc<ServerCertificateVerifier>),
+    Platform,
+    Native(Arc<fp_core::native_profile::NativeProfile>),
+}
+
+impl TlsPolicy {
+    fn verify(&self, result: CertValidationResult) -> io::Result<()> {
+        match self {
+            Self::Pinned(verifier) => verify_chain(verifier, result),
+            Self::Platform => result.result(),
+            Self::Native(profile) => {
+                let chain = result.chain().ok_or_else(tls_refused)?;
+                let leaf = chain.certificates().next().ok_or_else(tls_refused)?;
+                crate::tls::verify_native_certificate(profile, leaf.to_der(), true)
+                    .map_err(|_| tls_refused())
+            }
+        }
+    }
+}
+
+pub(crate) struct WireOperation {
+    pub url: url::Url,
+    pub wire: Zeroizing<Vec<u8>>,
+    pub head: bool,
+    pub policy: Option<TlsPolicy>,
+    pub certificate: Option<CertContext>,
+    pub maximum_body: usize,
+}
+
 fn execute(
     server: &ServerAddress,
     verifier: Option<Arc<ServerCertificateVerifier>>,
@@ -242,6 +315,40 @@ fn execute(
         .map_err(|_| TransportError::InvalidRequest)?;
     let head = request.method == Method::Head;
     drop(request);
+    execute_wire(
+        WireOperation {
+            url,
+            wire,
+            head,
+            policy: verifier.map(TlsPolicy::Pinned),
+            certificate: None,
+            maximum_body: fp_core::transport_policy::MAX_RESPONSE_BYTES,
+        },
+        busy,
+        cancel,
+        timeout,
+        route_override,
+    )
+}
+
+pub(crate) fn execute_wire(
+    request: WireOperation,
+    busy: Arc<AtomicBool>,
+    cancel: &Cancellation,
+    timeout: Duration,
+    route_override: Option<ProxyRoute>,
+) -> Result<TransportResponse, TransportError> {
+    let WireOperation {
+        url,
+        wire,
+        head,
+        policy: verifier,
+        certificate,
+        maximum_body,
+    } = request;
+    if cancel.is_cancelled() {
+        return Err(TransportError::Cancelled);
+    }
     if busy
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -249,6 +356,12 @@ fn execute(
         return Err(TransportError::Busy);
     }
     let guard = BusyGuard(busy);
+    static WORKERS: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+    let slot = WorkerSlot::acquire(
+        WORKERS
+            .get_or_init(|| Arc::new(AtomicUsize::new(0)))
+            .clone(),
+    )?;
     let operation = Arc::new(Operation {
         external: cancel.clone(),
         cancelled: AtomicBool::new(false),
@@ -259,9 +372,9 @@ fn execute(
     });
     let task_operation = operation.clone();
     let (sender, receiver) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("fairplay-api".into())
-        .spawn(move || {
+    spawn_with_slot(
+        slot,
+        move || {
             let _guard = guard;
             let result = (|| {
                 task_operation.check()?;
@@ -317,13 +430,17 @@ fn execute(
                         .request_application_protocols(&[b"http/1.1"]);
                     builder.verify_callback(move |result| {
                         callback_operation.io_check()?;
-                        verify_chain(&verifier, result)?;
+                        verifier.verify(result)?;
                         callback_operation.io_check()?;
                         callback_verified.store(true, Ordering::Release);
                         Ok(())
                     });
-                    let credentials = SchannelCred::builder()
-                        .enabled_protocols(&[Protocol::Tls12, Protocol::Tls13])
+                    let mut credentials = SchannelCred::builder();
+                    credentials.enabled_protocols(&[Protocol::Tls12, Protocol::Tls13]);
+                    if let Some(certificate) = certificate {
+                        credentials.cert(certificate);
+                    }
+                    let credentials = credentials
                         .acquire(Direction::Outbound)
                         .map_err(|_| TransportError::Tls)?;
                     let mut tls =
@@ -348,9 +465,10 @@ fn execute(
                         task_operation.classify_io(error, TransportError::Network)
                     })?;
                     let response =
-                        read_response(&mut BufReader::new(tls), head).map_err(|error| {
-                            task_operation.classify_io(error, TransportError::Response)
-                        })?;
+                        read_response_limited(&mut BufReader::new(tls), head, maximum_body)
+                            .map_err(|error| {
+                                task_operation.classify_io(error, TransportError::Response)
+                            })?;
                     task_operation.check()?;
                     let observation = response
                         .date
@@ -369,9 +487,10 @@ fn execute(
                         task_operation.classify_io(error, TransportError::Network)
                     })?;
                     let mut response =
-                        read_response(&mut BufReader::new(stream), head).map_err(|error| {
-                            task_operation.classify_io(error, TransportError::Response)
-                        })?;
+                        read_response_limited(&mut BufReader::new(stream), head, maximum_body)
+                            .map_err(|error| {
+                                task_operation.classify_io(error, TransportError::Response)
+                            })?;
                     response.date = None;
                     task_operation.check()?;
                     Ok(TransportResponse {
@@ -383,8 +502,15 @@ fn execute(
             })();
             drop(_guard);
             let _ = sender.send(result);
-        })
-        .map_err(|_| TransportError::Worker)?;
+        },
+        |work| {
+            std::thread::Builder::new()
+                .name("fairplay-api".into())
+                .spawn(work)
+                .map(|_| ())
+        },
+    )
+    .map_err(|_| TransportError::Worker)?;
     loop {
         let left = match operation.check() {
             Ok(left) => left,
@@ -501,6 +627,69 @@ mod tests {
     const VALID: &[u8] = include_bytes!("../tests/fixtures/transport/valid.pfx");
     const WRONG_HOST: &[u8] = include_bytes!("../tests/fixtures/transport/wrong-host.pfx");
     const EXPIRED: &[u8] = include_bytes!("../tests/fixtures/transport/expired.pfx");
+
+    #[test]
+    fn process_worker_budget_is_shared_across_independent_clients() {
+        let workers = Arc::new(AtomicUsize::new(0));
+        let slots: Vec<_> = (0..MAX_API_WORKERS)
+            .map(|_| WorkerSlot::acquire(workers.clone()).unwrap())
+            .collect();
+        for _ in 0..2 {
+            let client = Arc::new(AtomicBool::new(true));
+            let guard = BusyGuard(client.clone());
+            assert!(matches!(
+                WorkerSlot::acquire(workers.clone()),
+                Err(TransportError::Busy)
+            ));
+            drop(guard);
+            assert!(!client.load(Ordering::Acquire));
+        }
+        drop(slots);
+        assert_eq!(workers.load(Ordering::Acquire), 0);
+        drop(WorkerSlot::acquire(workers.clone()).unwrap());
+        assert_eq!(workers.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rejected_spawn_releases_worker_slot_and_client_guard() {
+        let workers = Arc::new(AtomicUsize::new(0));
+        let client = Arc::new(AtomicBool::new(true));
+        let guard = BusyGuard(client.clone());
+        let result = spawn_with_slot(
+            WorkerSlot::acquire(workers.clone()).unwrap(),
+            move || drop(guard),
+            |_| Err(io::Error::other("injected spawn failure")),
+        );
+        assert!(result.is_err());
+        assert_eq!(workers.load(Ordering::Acquire), 0);
+        assert!(!client.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn abandoned_worker_retains_process_slot_until_it_returns() {
+        let workers = Arc::new(AtomicUsize::new(0));
+        let (release, wait) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        spawn_with_slot(
+            WorkerSlot::acquire(workers.clone()).unwrap(),
+            move || {
+                let _ = wait.recv();
+            },
+            |work| {
+                std::thread::Builder::new()
+                    .spawn(move || {
+                        work();
+                        let _ = finished.send(());
+                    })
+                    .map(|_| ())
+            },
+        )
+        .unwrap();
+        assert_eq!(workers.load(Ordering::Acquire), 1);
+        release.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(workers.load(Ordering::Acquire), 0);
+    }
 
     fn pin() -> String {
         let value: serde_json::Value =
@@ -637,6 +826,106 @@ mod tests {
         request.session.push_str("private-session-sentinel");
         request.body.extend_from_slice(b"{}");
         request
+    }
+
+    fn native_tls_case(
+        mode: &str,
+    ) -> (Result<TransportResponse, TransportError>, serde_json::Value) {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/native-mtls-fixture.py");
+        let mut child = Command::new("python")
+            .arg("-B")
+            .arg(script)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Python is required for the native mTLS fixture");
+        let output = child.stdout.take().unwrap();
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(output).lines().take(2) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        struct Stop(std::process::Child);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Stop(child);
+        let port: u16 = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("fixture startup deadline")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let store = PfxImportOptions::new()
+            .password("fairplay-public-test")
+            .import(include_bytes!("../tests/fixtures/native/client.pfx"))
+            .unwrap();
+        let certificate = store
+            .certs()
+            .find(|cert| cert.to_der() == include_bytes!("../tests/fixtures/native/client.der"))
+            .expect("client fixture");
+        struct DeleteKey(CertContext);
+        impl Drop for DeleteKey {
+            fn drop(&mut self) {
+                delete_persisted_key(&self.0);
+            }
+        }
+        let certificate = DeleteKey(certificate);
+        let profile = Arc::new(
+            fp_core::native_profile::NativeProfile::parse(include_bytes!(
+                "../tests/fixtures/native/profile.json"
+            ))
+            .unwrap(),
+        );
+        let result = execute_wire(WireOperation {
+            url: url::Url::parse("https://10.200.31.64:8443/api/fairplay/native/session/test?nonce=abc").unwrap(),
+            wire: Zeroizing::new(b"GET /api/fairplay/native/session/test?nonce=abc HTTP/1.1\r\nHost: 10.200.31.64:8443\r\nCookie: private-cookie-sentinel\r\nX-CSRFToken: private-csrf-sentinel\r\nConnection: close\r\n\r\n".to_vec()),
+            head: false,
+            policy: Some(if mode == "platform" { TlsPolicy::Platform } else { TlsPolicy::Native(profile) }),
+            certificate: (!matches!(mode, "no-client" | "platform")).then(|| certificate.0.clone()),
+            maximum_body: 24_000,
+        }, Arc::new(AtomicBool::new(false)), &Cancellation::default(), Duration::from_secs(8), Some(ProxyRoute::HttpConnect { host: "127.0.0.1".into(), port }));
+        let observed: serde_json::Value = serde_json::from_str(
+            &receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("fixture result deadline")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(child.0.wait().unwrap().success());
+        reader.join().unwrap();
+        (result, observed)
+    }
+
+    #[test]
+    fn native_mutual_tls_sends_client_identity_and_cookies_only_to_verified_gateway() {
+        use sha2::{Digest, Sha256};
+        let (result, observed) = native_tls_case("valid");
+        assert_eq!(result.unwrap().response().status, 200);
+        let digest = Sha256::digest(include_bytes!("../tests/fixtures/native/client.der"));
+        let expected: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(observed["peer"].as_str(), Some(expected.as_str()));
+        assert!(
+            observed["request"].as_str().unwrap().contains(
+                "Cookie: private-cookie-sentinel\r\nX-CSRFToken: private-csrf-sentinel\r\n"
+            )
+        );
+        for mode in ["wrong-host", "no-client", "platform"] {
+            let (result, observed) = native_tls_case(mode);
+            assert!(result.is_err(), "{mode}");
+            assert_eq!(observed["request"], "", "{mode}");
+        }
     }
 
     #[test]

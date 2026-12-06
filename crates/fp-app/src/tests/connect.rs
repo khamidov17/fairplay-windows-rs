@@ -144,6 +144,59 @@ fn consent_precedes_the_attempt_and_cancel_has_no_lock_or_network_effects() {
 }
 
 #[test]
+fn disabled_or_ended_exams_and_failed_creations_never_lock_either_transport() {
+    for page in [PAGE, "http://10.200.31.64/quizzes/42"] {
+        for (status, body, text) in [
+            (
+                403,
+                json!({"code":"exam_off", "detail":"other"}),
+                "FairPlay is off for this exam",
+            ),
+            (
+                403,
+                json!({"detail":"FairPlay is off for this exam"}),
+                "FairPlay is off for this exam",
+            ),
+            (
+                403,
+                json!({"code":"exam_ended", "detail":"other"}),
+                "This exam has ended",
+            ),
+            (
+                403,
+                json!({"detail":"This exam has ended"}),
+                "This exam has ended",
+            ),
+            (
+                429,
+                json!({"code":"exam_off"}),
+                "FairPlay is busy right now",
+            ),
+            (410, json!({}), "This exam page expired"),
+            (409, json!({}), "This exam page was already used"),
+            (422, json!({}), "FairPlay could not check this exam page"),
+            (
+                500,
+                json!({"message":"untrusted text"}),
+                "FairPlay could not start this exam",
+            ),
+        ] {
+            let mut rig = Rig::new();
+            rig.net.on(move |request| {
+                (request.endpoint == "api/device/attempts").then(|| reply(status, body.clone()))
+            });
+            begin(&mut rig, page);
+            rig.answer("keep");
+            assert!(!rig.lock.is_locked());
+            assert!(!rig.app.connect_busy());
+            assert_eq!(rig.helper.0.lock().unwrap().started, 0);
+            assert!(rig.net.seen_to("/ticket").is_empty());
+            assert!(rig.saw(|command| matches!(command, UiCommand::ShowStart { notice: Some(notice), .. } if notice.starts_with(text) && notice.ends_with("Your PC is not locked."))));
+        }
+    }
+}
+
+#[test]
 fn signed_create_then_helper_lock_ticket_and_matching_http_transport() {
     for page in [PAGE, "http://10.200.31.64/quizzes/42"] {
         let (rig, view, _) = running(page);

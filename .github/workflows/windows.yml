@@ -27,9 +27,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Parse packaging and validation PowerShell
+        shell: pwsh
+        run: |
+          $scripts = @(Get-ChildItem packaging,tools -Filter *.ps1 -Recurse)
+          foreach ($script in $scripts) {
+            $tokens = $null
+            $parseErrors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors.Count -gt 0) {
+              $parseErrors | ForEach-Object { Write-Error "$($script.FullName): $($_.Message)" }
+              exit 1
+            }
+          }
+      - name: Test strict decimal download budget boundaries
+        shell: pwsh
+        run: ./packaging/test-size-budget.ps1
       - name: Test local fixture isolation rules
         shell: pwsh
         run: |
+          python -B packaging/test-pe-imports.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B tools/test-local-server.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B tools/test-server-e2e.py
@@ -38,12 +56,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B tools/test-e2e-all.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/test-app-server-e2e.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/test-native-mtls-fixture.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B tools/test-update-feed.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Type-check all Windows targets
         run: cargo check --locked --workspace --all-targets --target x86_64-pc-windows-msvc
       - name: Lint all Windows targets
         run: cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      - name: Type-check the isolated application test driver
+        run: cargo check --locked -p fp-harness --features app-driver --all-targets --target x86_64-pc-windows-msvc
       - name: Run portable, Windows adapter and WebView2 smoke tests
         shell: pwsh
         run: |
@@ -64,7 +88,15 @@ jobs:
         id: native_package
         shell: pwsh
         run: ./packaging/build.ps1 -Version 0.9.0 -BuildProfile release -SkipBuild -SkipVelopack
-      - name: Verify native package download budget
+      - name: Preserve native dependency audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fairplay-native-import-audit-windows-x64
+          path: out/packaging/native-*-imports.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Verify each native download is below 20,000,000 bytes
         shell: pwsh
         run: ./packaging/size-report.ps1
       - name: Test packaged install and uninstall

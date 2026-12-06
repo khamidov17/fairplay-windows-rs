@@ -60,6 +60,7 @@ thread_local! {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunMode {
     Normal,
+    SelfTest,
     /// The headless smoke: start page, site browser on a local page, Home, reuse, clean close.
     Smoke {
         site: String,
@@ -94,6 +95,9 @@ pub struct Shell {
     profile_ledger: RefCell<Option<Rc<crate::private_profiles::Ledger>>>,
     profile_deletions: RefCell<Vec<Rc<crate::private_profiles::Deletion>>>,
     profile_sweep: RefCell<VecDeque<String>>,
+    fallback_profile: RefCell<Option<Profile>>,
+    profile_retry_allowed: Cell<bool>,
+    profile_retry_attempted: Cell<bool>,
     pending_panes: RefCell<Vec<PendingPane>>,
     views: RefCell<Vec<Rc<View>>>,
     next_key: Cell<u32>,
@@ -110,6 +114,11 @@ pub struct Shell {
     me: RefCell<Weak<Shell>>,
     stage: Cell<&'static str>,
     application_surface: RefCell<Option<Arc<crate::surface::NativeSurface>>>,
+    native_browser: RefCell<Option<Arc<crate::native_browser::BrowserSession>>>,
+    native_gateway: RefCell<Option<Arc<fp_app::win::WinOjGateway>>>,
+    native_context: RefCell<Option<Rc<crate::native_context::Context>>>,
+    #[cfg(test)]
+    native_context_path: RefCell<Option<std::path::PathBuf>>,
     private_nonce: String,
     application_buttons: RefCell<Vec<(HWND, fp_app::api::ToolbarButton)>>,
     pending_popups: RefCell<HashMap<u32, crate::popup::PendingPopup>>,
@@ -156,6 +165,8 @@ impl Shell {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
+                hIcon: LoadIconW(Some(instance), PCWSTR(101usize as *const u16))
+                    .unwrap_or_default(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 lpszClassName: CLASS,
                 ..Default::default()
@@ -183,7 +194,7 @@ impl Shell {
                 hwnd,
                 instance,
                 w!("STATIC"),
-                &format!("{} {}", ui::APP_TITLE, env!("CARGO_PKG_VERSION")),
+                &format!("{} {}", ui::APP_TITLE, fp_app::config::APP_VERSION),
                 WS_VISIBLE | WINDOW_STYLE(SS_LEFT.0 | SS_NOPREFIX.0),
                 WINDOW_EX_STYLE::default(),
                 0,
@@ -202,6 +213,9 @@ impl Shell {
                 profile_ledger: RefCell::new(None),
                 profile_deletions: RefCell::new(Vec::new()),
                 profile_sweep: RefCell::new(VecDeque::new()),
+                fallback_profile: RefCell::new(None),
+                profile_retry_allowed: Cell::new(false),
+                profile_retry_attempted: Cell::new(false),
                 pending_panes: RefCell::new(Vec::new()),
                 views: RefCell::new(Vec::new()),
                 next_key: Cell::new(1),
@@ -218,6 +232,11 @@ impl Shell {
                 me: RefCell::new(Weak::new()),
                 stage: Cell::new("native window"),
                 application_surface: RefCell::new(None),
+                native_browser: RefCell::new(None),
+                native_gateway: RefCell::new(None),
+                native_context: RefCell::new(None),
+                #[cfg(test)]
+                native_context_path: RefCell::new(None),
                 private_nonce,
                 application_buttons: RefCell::new(Vec::new()),
                 pending_popups: RefCell::new(HashMap::new()),
@@ -235,6 +254,20 @@ impl Shell {
         }
     }
 
+    pub(crate) fn native_owner(brain: Box<dyn Brain>) -> Result<Rc<Shell>> {
+        let shell = Self::create(
+            brain,
+            RunMode::Normal,
+            Arc::new(Mutex::new(VecDeque::new())),
+            false,
+        )?;
+        unsafe {
+            KillTimer(Some(shell.hwnd), INIT)?;
+            KillTimer(Some(shell.hwnd), TICK)?;
+        }
+        Ok(shell)
+    }
+
     pub fn rc(&self) -> Rc<Shell> {
         self.me.borrow().upgrade().expect("the shell is alive")
     }
@@ -245,10 +278,21 @@ impl Shell {
 
     pub fn lifecycle_settled(&self) -> bool {
         self.poll_profile_deletions();
-        self.lifecycle.borrow().settled() && self.pending_controllers.get() == 0
+        self.lifecycle.borrow().settled()
+            && self.pending_controllers.get() == 0
+            && self
+                .native_context
+                .borrow()
+                .as_ref()
+                .is_none_or(|context| context.settled())
     }
 
     pub fn budget_expired(&self, budget: &mut crate::lifecycle::ShutdownBudget) -> bool {
+        if let Some(context) = self.native_context.borrow().as_ref()
+            && !context.settled()
+        {
+            return context.expired(budget, self.created.elapsed());
+        }
         budget.expired(&self.lifecycle.borrow(), self.created.elapsed())
     }
 
@@ -269,10 +313,13 @@ impl Shell {
     }
 
     pub fn fail(&self, error: Error) {
-        eprintln!(
-            "FairPlay failed at {} (HRESULT 0x{:08x}).",
-            self.stage.get(),
-            error.code().0 as u32
+        crate::diagnostics::write(
+            "error",
+            &format!(
+                "FairPlay failed at {} (HRESULT 0x{:08x}).",
+                self.stage.get(),
+                error.code().0 as u32
+            ),
         );
         self.result.set(1);
         self.finish(1);
@@ -281,6 +328,11 @@ impl Shell {
     // ---------------------------------------------------------------- engine
 
     pub fn start_engine(self: &Rc<Self>, profile: &Profile) -> Result<()> {
+        self.profile_retry_allowed.set(
+            profile.is_persistent()
+                && self.mode == RunMode::Normal
+                && !self.profile_retry_attempted.get(),
+        );
         let ledger = profile.ledger();
         *self.profile_sweep.borrow_mut() = ledger
             .names()
@@ -308,21 +360,79 @@ impl Shell {
                             return Ok(());
                         };
                         shell.lifecycle.borrow_mut().environment_completed();
-                        let result = status
+                        match status
                             .and_then(|()| environment.ok_or_else(|| Error::from(E_POINTER)))
-                            .and_then(|environment| shell.environment_ready(environment));
-                        if let Err(error) = result {
-                            shell.fail(error);
+                        {
+                            Ok(environment) => {
+                                shell.profile_retry_allowed.set(false);
+                                if let Err(error) = shell.environment_ready(environment) {
+                                    shell.fail(error);
+                                }
+                            }
+                            Err(error) => match shell.retry_profile(&error) {
+                                Ok(true) => {}
+                                Ok(false) => shell.fail(error),
+                                Err(retry_error) => shell.fail(retry_error),
+                            },
                         }
                         Ok(())
                     },
                 )),
             );
-            if result.is_err() {
+            if let Err(error) = &result {
                 self.lifecycle.borrow_mut().environment_completed();
+                if self.retry_profile(error)? {
+                    return Ok(());
+                }
             }
             result
         }
+    }
+
+    fn retry_profile(self: &Rc<Self>, error: &Error) -> Result<bool> {
+        if self.stopping.get()
+            || !self.profile_retry_allowed.replace(false)
+            || self.profile_retry_attempted.replace(true)
+        {
+            return Ok(false);
+        }
+        crate::diagnostics::write(
+            "webview-init",
+            &format!(
+                "persistent profile environment failed; retrying temporary profile (HRESULT 0x{:08x})",
+                error.code().0 as u32
+            ),
+        );
+        self.application_event(fp_app::api::Event::GuardEvent {
+            kind: "client_webview_profile_error".into(),
+            detail: "persistent browser profile unavailable".into(),
+        });
+        let mut profile = Profile::new().map_err(|_| Error::from(E_FAIL))?;
+        profile.browser_requested();
+        *self.fallback_profile.borrow_mut() = Some(profile);
+        let profile = self.fallback_profile.borrow();
+        self.start_engine(profile.as_ref().expect("temporary profile installed"))?;
+        Ok(true)
+    }
+
+    pub(crate) fn cleanup_fallback_profile(&self, stopped: bool) -> bool {
+        if let Some(context) = self.native_context.borrow().as_ref()
+            && (!stopped || !context.release())
+        {
+            return false;
+        }
+        let mut profile = self.fallback_profile.borrow_mut();
+        if let Some(profile) = profile.as_mut()
+            && profile.cleanup(stopped).is_err()
+        {
+            crate::diagnostics::write(
+                "webview",
+                "temporary fallback profile cleanup retained uncertain data",
+            );
+            return false;
+        }
+        profile.take();
+        true
     }
 
     fn environment_ready(self: &Rc<Self>, environment: ICoreWebView2Environment) -> Result<()> {
@@ -356,6 +466,28 @@ impl Shell {
     }
 
     pub fn create_pane(self: &Rc<Self>, parent: HWND, spec: PaneSpec, done: PaneDone) {
+        if self
+            .view_by_key(spec.params.view)
+            .is_some_and(|view| view.state.borrow().university_profile)
+        {
+            let context = match self.university_context() {
+                Ok(context) => context,
+                Err(error) => {
+                    done(self, Err(error));
+                    return;
+                }
+            };
+            let weak = Rc::downgrade(self);
+            context.environment(Box::new(move |environment| {
+                if let Some(shell) = weak.upgrade() {
+                    match environment {
+                        Ok(environment) => shell.make_pane_in(parent, spec, done, environment),
+                        Err(error) => done(&shell, Err(error)),
+                    }
+                }
+            }));
+            return;
+        }
         if self.env.borrow().is_some() {
             self.make_pane(parent, spec, done);
         } else {
@@ -365,6 +497,44 @@ impl Shell {
         }
     }
 
+    fn university_context(self: &Rc<Self>) -> Result<Rc<crate::native_context::Context>> {
+        if let Some(context) = self.native_context.borrow().clone() {
+            return Ok(context);
+        }
+        #[cfg(test)]
+        let override_path = self.native_context_path.borrow().clone();
+        #[cfg(not(test))]
+        let override_path: Option<std::path::PathBuf> = None;
+        let path = match override_path {
+            Some(path) => path,
+            None => fp_app::win::data_dir()
+                .map_err(|_| Error::from(E_FAIL))?
+                .join("university-browser"),
+        };
+        let weak = Rc::downgrade(self);
+        let context = crate::native_context::Context::new(
+            path,
+            Rc::new(move || {
+                if let Some(shell) = weak.upgrade().filter(|shell| !shell.stopping.get()) {
+                    let views: Vec<_> = shell
+                        .views()
+                        .into_iter()
+                        .filter(|view| view.state.borrow().university_profile)
+                        .map(|view| view.brain_id)
+                        .collect();
+                    for view in views {
+                        shell.application_event(fp_app::api::Event::ProcessFailed {
+                            view,
+                            kind: fp_app::api::ProcessFailure::Crashed,
+                        });
+                    }
+                }
+            }),
+        )?;
+        *self.native_context.borrow_mut() = Some(context.clone());
+        Ok(context)
+    }
+
     fn make_pane(self: &Rc<Self>, parent: HWND, spec: PaneSpec, done: PaneDone) {
         if self.stopping.get() {
             return;
@@ -372,6 +542,19 @@ impl Shell {
         let Some(environment) = self.env.borrow().clone() else {
             return;
         };
+        self.make_pane_in(parent, spec, done, environment);
+    }
+
+    fn make_pane_in(
+        self: &Rc<Self>,
+        parent: HWND,
+        spec: PaneSpec,
+        done: PaneDone,
+        environment: ICoreWebView2Environment,
+    ) {
+        if self.stopping.get() {
+            return;
+        }
         let id = self.next_pane.get();
         self.next_pane.set(id + 1);
         let popup_profile = self.view_by_key(spec.params.view).and_then(|view| {
@@ -661,8 +844,8 @@ impl Shell {
         let spec = PaneSpec {
             params: PaneParams {
                 view: view.key,
-                filter: if self.brain.borrow().application().is_some()
-                    && view.kind != ViewKind::Start
+                filter: if self.mode == RunMode::SelfTest
+                    || (self.brain.borrow().application().is_some() && view.kind != ViewKind::Start)
                 {
                     Filter::All
                 } else {
@@ -719,8 +902,13 @@ impl Shell {
                         if view.kind == ViewKind::Start {
                             shell.start_nav.borrow_mut().arm();
                             let _ = pane.navigate_to_string(pages::START_HTML);
-                        } else if let Some(url) = url {
-                            let _ = pane.navigate(&url);
+                        } else if let Some(url) = url
+                            && pane.navigate(&url).is_err()
+                        {
+                            shell.application_event(fp_app::api::Event::ViewFailed {
+                                view: view.brain_id,
+                                reason: "browser navigation failed".into(),
+                            });
                         }
                         shell.refresh_tabs(&view);
                         shell.layout();
@@ -889,7 +1077,7 @@ impl Shell {
         self.popup_parents.borrow_mut().remove(&view.brain_id);
         let panes: Vec<_> = view.panes.borrow_mut().drain(..).collect();
         for pane in panes {
-            if wipe {
+            if wipe && !view.state.borrow().university_profile {
                 self.wipe_pane(&pane);
             } else {
                 let _ = pane.close();
@@ -910,7 +1098,14 @@ impl Shell {
         let (w, mut h) = (rc.right, rc.bottom);
         {
             let buttons = self.application_buttons.borrow();
-            if !buttons.is_empty() {
+            let panel = self
+                .top_view()
+                .is_some_and(|view| crate::panel_policy::owns_controls(view.kind));
+            if panel {
+                for (hwnd, _) in buttons.iter() {
+                    hide(*hwnd);
+                }
+            } else if !buttons.is_empty() {
                 h = (h - 40).max(0);
                 let width = (w / buttons.len() as i32).max(40);
                 for (index, (hwnd, _)) in buttons.iter().enumerate() {
@@ -1269,14 +1464,39 @@ impl Shell {
         let poster = fp_app::host::Poster::new();
         let ports = fp_app::win::platform(&config, surface.clone(), poster.clone())
             .map_err(|error| error.to_string())?;
+        let native_browser = Arc::new(crate::native_browser::BrowserSession::default());
+        let native_gateway = match fp_app::win::WinOjGateway::new(
+            config.clone(),
+            ports.clock.clone(),
+            native_browser.clone(),
+        ) {
+            Ok(gateway) => Some(gateway),
+            Err(_) => {
+                crate::diagnostics::write(
+                    "identity",
+                    "native browser identity could not be prepared",
+                );
+                None
+            }
+        };
+        *self.native_browser.borrow_mut() = Some(native_browser);
+        *self.native_gateway.borrow_mut() = native_gateway.clone();
         let queue = crate::application::CommandQueue::default();
         let server_origin = fp_modes::file_access::origin(config.server_url());
-        let host = Arc::new(fp_app::host::Host::start_with_relock(
+        let remember_poster = poster.clone();
+        let remember = Arc::new(fp_app::win::WinRememberDevice::new(
+            fp_app::win::data_dir().map_err(|error| error.to_string())?,
+            self.hwnd.0 as isize,
+            Arc::new(move || remember_poster.send(fp_app::api::Event::RememberAvailabilityChanged)),
+        ));
+        let host = Arc::new(fp_app::host::Host::start_with_services(
             ports,
             config,
             crate::application::command_sink(queue.clone()),
             &poster,
             native_relock,
+            Some(remember),
+            native_gateway.map(|gateway| gateway as Arc<dyn fp_app::oj_gateway::OjGateway>),
         ));
         *self.brain.borrow_mut() = Box::new(crate::application::ApplicationBrain::new(
             host,
@@ -1288,8 +1508,14 @@ impl Shell {
     }
 
     pub fn application_event(self: &Rc<Self>, event: fp_app::api::Event) {
-        if matches!(event, fp_app::api::Event::StartPageReady) && self.mode == RunMode::Normal {
-            crate::desktop::rendered();
+        if matches!(event, fp_app::api::Event::StartPageReady) {
+            if self.mode == RunMode::SelfTest {
+                self.finish(0);
+                return;
+            }
+            if self.mode == RunMode::Normal {
+                crate::desktop::rendered();
+            }
         }
         let host = self.brain.borrow().application();
         if let Some(host) = host {
@@ -1299,7 +1525,9 @@ impl Shell {
     }
 
     fn application_toolbar(&self, state: fp_app::api::ToolbarState) {
-        if let Some(view) = self.top_view().filter(|view| view.kind != ViewKind::Start) {
+        if let Some(view) = self.top_view().filter(|view| {
+            view.kind != ViewKind::Start && !crate::panel_policy::owns_controls(view.kind)
+        }) {
             let mut current = view.state.borrow_mut();
             if let Some(address) = state.address {
                 current.full_address = address;
@@ -1393,15 +1621,18 @@ impl Shell {
                     fp_app::api::ViewKind::Box => ViewKind::Box,
                     fp_app::api::ViewKind::Homework => ViewKind::Homework,
                 };
-                self.open_view(ViewSpec {
-                    id: view,
-                    kind,
-                    title: ui::APP_TITLE.into(),
-                    first_url: None,
-                    site_name: String::new(),
-                    rules,
-                    profile,
-                });
+                self.open_view_with_visibility(
+                    ViewSpec {
+                        id: view,
+                        kind,
+                        title: ui::APP_TITLE.into(),
+                        first_url: None,
+                        site_name: String::new(),
+                        rules,
+                        profile,
+                    },
+                    false,
+                );
             }
             UiCommand::CloseView { view, wipe } => {
                 if let Some(view) = self.view_by_brain(view) {
@@ -1478,13 +1709,86 @@ impl Shell {
                     pane.stop();
                 }
             }
+            UiCommand::ReadScript {
+                view,
+                request,
+                script,
+            } => {
+                let pane = self
+                    .view_by_brain(view)
+                    .and_then(|owner| owner.active_pane());
+                let host = self.brain.borrow().application();
+                let issued = host.as_ref().zip(pane).is_some_and(|(host, pane)| {
+                    host.with_draft_script(view, request, |expected| {
+                        if pane.source().as_deref() != Some(expected) {
+                            return false;
+                        }
+                        let returned = host.clone();
+                        pane.read_script(
+                            &script,
+                            Box::new(move |source, result| {
+                                returned.script_result(view, request, source, result);
+                            }),
+                        );
+                        true
+                    })
+                });
+                if !issued {
+                    self.application_event(Event::ScriptResult {
+                        view,
+                        request,
+                        source: String::new(),
+                        result: Err("page unavailable".into()),
+                    });
+                }
+            }
             UiCommand::RunScript { view, script } => {
                 if let Some(view) = self.view_by_brain(view) {
                     self.view_command(&view, ViewCommand::Script(script));
                 }
             }
+            UiCommand::ClearOtherCookies {
+                view,
+                request,
+                keep_host,
+            } => {
+                let host = self.brain.borrow().application();
+                if let (Some(host), Some(pane)) = (
+                    host,
+                    self.view_by_brain(view).and_then(|owner| owner.main_pane()),
+                ) {
+                    let weak = Rc::downgrade(self);
+                    pane.clear_other_cookies(
+                        view,
+                        request,
+                        keep_host,
+                        host,
+                        Box::new(move |ok| {
+                            if let Some(shell) =
+                                weak.upgrade().filter(|shell| !shell.stopping.get())
+                            {
+                                shell.application_event(Event::OtherCookiesCleared {
+                                    view,
+                                    request,
+                                    ok,
+                                });
+                            }
+                        }),
+                    );
+                } else {
+                    self.application_event(Event::OtherCookiesCleared {
+                        view,
+                        request,
+                        ok: false,
+                    });
+                }
+            }
             UiCommand::ClearSiteData { view, keep_hosts } => {
                 if let Some(owner) = self.view_by_brain(view) {
+                    if owner.state.borrow().university_profile {
+                        self.application_event(Event::SiteDataCleared { view, ok: false });
+                        return;
+                    }
                     let panes: Vec<_> = owner.panes.borrow().iter().cloned().collect();
                     if keep_hosts.is_empty() {
                         let children: Vec<_> = self
@@ -1530,6 +1834,17 @@ impl Shell {
                     self.application_event(Event::SiteDataCleared { view, ok: false });
                 }
             }
+            UiCommand::ShowMenu { id, title, items } => {
+                let button = crate::app_dialog::menu(self, id, &title, &items);
+                self.application_event(Event::DialogResult {
+                    id,
+                    result: fp_app::api::DialogResult {
+                        button,
+                        text: None,
+                        checked: Vec::new(),
+                    },
+                });
+            }
             UiCommand::ShowDialog { id, spec } => {
                 if crate::app_dialog::show(self, id, spec).is_err() {
                     self.application_event(Event::DialogResult {
@@ -1543,6 +1858,13 @@ impl Shell {
                 }
             }
             UiCommand::CloseDialog { id } => crate::app_dialog::close(id),
+            UiCommand::UpdateDownloadProgress {
+                id,
+                downloaded,
+                total,
+            } => {
+                crate::app_dialog::update_download_progress(id, downloaded, total);
+            }
             UiCommand::SetToolbar(state) => self.application_toolbar(state),
             UiCommand::Notice { text, error } => {
                 if let Some(view) = self.top_view() {
@@ -1569,6 +1891,7 @@ impl Shell {
             }
             UiCommand::WindowMode { locked, .. } => {
                 if locked {
+                    crate::app_dialog::close_device_checks();
                     for view in self.views() {
                         for pane in view.panes.borrow().iter() {
                             pane.execute_script(&fp_modes::file_access::set_script(false));
@@ -1607,7 +1930,7 @@ impl Shell {
                 }
             }
             UiCommand::Quit { code } => self.finish(code),
-            UiCommand::Log { channel, text } => eprintln!("[{channel}] {text}"),
+            UiCommand::Log { channel, text } => crate::diagnostics::write(&channel, &text),
         }
     }
 
@@ -1829,11 +2152,19 @@ impl Shell {
     // ---------------------------------------------------------------- exam views
 
     fn open_view(self: &Rc<Self>, spec: ViewSpec) {
+        self.open_view_with_visibility(spec, true);
+    }
+
+    fn open_view_with_visibility(self: &Rc<Self>, spec: ViewSpec, show: bool) {
         match self.create_view(spec.kind, spec.id, spec.rules.clone(), &spec.title) {
             Ok(view) => {
                 {
                     let mut st = view.state.borrow_mut();
-                    st.shared_profile = spec.profile == fp_app::api::ProfileKind::Shared;
+                    st.shared_profile = matches!(
+                        spec.profile,
+                        fp_app::api::ProfileKind::Shared | fp_app::api::ProfileKind::University
+                    );
+                    st.university_profile = spec.profile == fp_app::api::ProfileKind::University;
                     st.title = if spec.site_name.is_empty() {
                         spec.title.clone()
                     } else {
@@ -1841,7 +2172,9 @@ impl Shell {
                     };
                 }
                 self.add_pane(&view, TabKind::Main, spec.first_url);
-                self.show_view(&view);
+                if show {
+                    self.show_view(&view);
+                }
                 self.update_history_buttons(&view);
             }
             Err(error) => self.fail(error),
@@ -1885,6 +2218,10 @@ impl Shell {
     fn view_command(self: &Rc<Self>, view: &Rc<View>, command: ViewCommand) {
         match command {
             ViewCommand::Navigate(url) => {
+                if let Some(host) = crate::panel_policy::host_label(view.kind, &url) {
+                    view.state.borrow_mut().title = host;
+                    self.layout();
+                }
                 if view.spec.loading_bar {
                     let mut state = view.state.borrow_mut();
                     state.bar.start();
@@ -1893,7 +2230,12 @@ impl Shell {
                     self.layout();
                 }
                 if let Some(pane) = view.active_pane() {
-                    let _ = pane.navigate(&url);
+                    if pane.navigate(&url).is_err() {
+                        self.application_event(fp_app::api::Event::ViewFailed {
+                            view: view.brain_id,
+                            reason: "browser navigation failed".into(),
+                        });
+                    }
                 } else {
                     view.state.borrow_mut().pending_url = Some(url);
                 }
@@ -2288,7 +2630,10 @@ impl Shell {
                     view: view.brain_id,
                     url: url.clone(),
                 });
-                if view.kind == ViewKind::Site && is_http(&url) {
+                if let Some(host) = crate::panel_policy::host_label(view.kind, &url) {
+                    view.state.borrow_mut().title = host;
+                    self.layout();
+                } else if view.kind == ViewKind::Site && is_http(&url) {
                     view.state.borrow_mut().full_address = url;
                     self.layout();
                 }
@@ -2346,6 +2691,9 @@ impl Shell {
                     self.ask(|b| b.view_event(id, ViewEvent::PageFailed));
                 }
             },
+            PaneEvent::Asset { kind, detail } => {
+                self.application_event(fp_app::api::Event::GuardEvent { kind, detail });
+            }
             PaneEvent::Policy(event) => {
                 let id = view.brain_id;
                 self.ask(|b| b.view_event(id, ViewEvent::Policy(event)));
@@ -2613,6 +2961,15 @@ impl Shell {
     }
 
     pub fn close_everything(&self) {
+        if let Some(context) = self.native_context.borrow().as_ref() {
+            context.stop();
+        }
+        if let Some(browser) = self.native_browser.borrow_mut().take() {
+            browser.cancel();
+        }
+        if let Some(gateway) = self.native_gateway.borrow_mut().take() {
+            gateway.cancel();
+        }
         self.profile_sweep.borrow_mut().clear();
         let pending = std::mem::take(&mut *self.pending_popups.borrow_mut());
         drop(pending);
@@ -2640,6 +2997,7 @@ impl Shell {
     }
 
     fn on_tick(self: &Rc<Self>) {
+        crate::asset_server::poll();
         self.poll_profile_deletions();
         if self.stopping.get() {
             return;
@@ -2651,6 +3009,25 @@ impl Shell {
         for raw in queued {
             if let Some(target) = crate::link_pipe::parse_message(raw.as_bytes()) {
                 self.ask(|b| b.fairplay_link(&target));
+            }
+        }
+        if let Some(browser) = self.native_browser.borrow().as_ref() {
+            for request in browser.take() {
+                let host = self.brain.borrow().application();
+                let pane = host
+                    .as_ref()
+                    .and_then(|host| host.native_browser_main())
+                    .and_then(|view| self.view_by_brain(view))
+                    .and_then(|view| view.main_pane());
+                if let (Some(host), Some(pane)) = (host, pane) {
+                    if let Some(view) = self.view_by_key(pane.view) {
+                        pane.native_session(view.brain_id, request, host);
+                    } else {
+                        request.complete(Err(fp_app::ports::NetFailure::Cancelled));
+                    }
+                } else {
+                    request.complete(Err(fp_app::ports::NetFailure::Cancelled));
+                }
             }
         }
         self.ask(|b| b.tick());
@@ -2670,9 +3047,19 @@ impl Shell {
         }
         if self.brain.borrow().application().is_some() {
             let mut processes = std::collections::BTreeSet::new();
-            if let Some(environment) = self.env.borrow().as_ref()
-                && let Ok(environment) = environment.cast::<ICoreWebView2Environment8>()
+            let mut environments: Vec<_> = self.env.borrow().clone().into_iter().collect();
+            if let Some(environment) = self
+                .native_context
+                .borrow()
+                .as_ref()
+                .and_then(|context| context.current())
             {
+                environments.push(environment);
+            }
+            for environment in environments {
+                let Ok(environment) = environment.cast::<ICoreWebView2Environment8>() else {
+                    continue;
+                };
                 unsafe {
                     if let Ok(infos) = environment.GetProcessInfos() {
                         let mut count = 0;
@@ -2807,7 +3194,12 @@ impl Shell {
                             .get(index as usize)
                             .map(|(_, button)| button.clone())
                     })
-                    .filter(|button| button.enabled)
+                    .filter(|button| {
+                        button.enabled
+                            && !self
+                                .top_view()
+                                .is_some_and(|view| crate::panel_policy::owns_controls(view.kind))
+                    })
                 {
                     self.application_event(fp_app::api::Event::Toolbar(
                         fp_app::api::ToolbarAction::Button(button.id),
@@ -2859,9 +3251,10 @@ impl Shell {
                 Some(LRESULT(0))
             }
             WM_TIMER if wparam.0 == INIT => {
-                if self
-                    .view_of_kind(ViewKind::Start)
-                    .is_none_or(|v| v.panes.borrow().is_empty())
+                if self.mode == RunMode::SelfTest
+                    || self
+                        .view_of_kind(ViewKind::Start)
+                        .is_none_or(|v| v.panes.borrow().is_empty())
                 {
                     eprintln!("FairPlay did not finish starting within 30 seconds.");
                     self.result.set(1);
@@ -2890,6 +3283,26 @@ thread_local! {
 }
 
 impl PaneSink for Shell {
+    fn client_certificate(
+        &self,
+        pane: &Rc<Pane>,
+        host: &str,
+        port: i32,
+        proxy: bool,
+    ) -> Option<Vec<u8>> {
+        if self.stopping.get()
+            || !crate::native_browser_policy::certificate_target(host, port, proxy)
+        {
+            return None;
+        }
+        let application = self.brain.borrow().application()?;
+        let view = self.view_by_key(pane.view)?;
+        if !application.native_browser_authorized(view.brain_id) {
+            return None;
+        }
+        let identity = self.native_gateway.borrow().as_ref()?.certificate()?;
+        Some(identity.der().to_vec())
+    }
     fn pane_event(&self, pane: &Rc<Pane>, event: PaneEvent) {
         let shell = self.rc();
         shell.handle_pane(pane, event);

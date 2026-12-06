@@ -7,7 +7,7 @@ use crate::error::{Result, UpdateError};
 use crate::extract::{Expected, Manifest, Source, extract, verify_tree};
 use crate::fsutil::{read_limited, remove_dir_all_if_exists, remove_file_if_exists, write_atomic};
 use crate::migration;
-use crate::paths::{InstallKind, Layout, MAIN_EXE, PRODUCT_NAME, UNINSTALLER_EXE, detect_install};
+use crate::paths::{InstallKind, Layout, MAIN_EXE, PRODUCT_NAME, detect_install};
 use crate::payload;
 use crate::registry_plan::{self, Registry, UninstallInfo};
 use crate::stage::SecureDirs;
@@ -38,10 +38,52 @@ pub struct InstallRecord {
 const RECORD_FILE: &str = "install.json";
 
 pub fn read_installed_version(layout: &Layout) -> Option<String> {
+    match apply::Journal::load(layout) {
+        Ok(Some(journal)) => match journal.state {
+            apply::State::Confirmed | apply::State::Swapped | apply::State::RollingBack => {
+                return Some(journal.to);
+            }
+            apply::State::RolledBack => return Some(journal.from),
+            apply::State::Staged | apply::State::Swapping => {}
+        },
+        Err(_) => return None,
+        Ok(None) => {}
+    }
     let bytes = read_limited(&layout.root().join(RECORD_FILE), 4096).ok()?;
     serde_json::from_slice::<InstallRecord>(&bytes)
         .ok()
         .map(|r| r.version)
+        .filter(|version| crate::paths::valid_version_component(version))
+}
+
+pub(crate) fn record_updated_version(layout: &Layout, version: &str, now: u64) -> Result<()> {
+    if !crate::paths::valid_version_component(version) {
+        return Err(UpdateError::Install("installed version is invalid"));
+    }
+    let prior = read_limited(&layout.root().join(RECORD_FILE), 4096)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<InstallRecord>(&bytes).ok());
+    let record = InstallRecord {
+        version: version.to_owned(),
+        installed_unix: prior.map_or(now, |record| record.installed_unix),
+    };
+    let bytes = serde_json::to_vec(&record).map_err(|_| UpdateError::Install("record"))?;
+    write_atomic(&layout.root().join(RECORD_FILE), &bytes)?;
+    Ok(())
+}
+
+fn refuse_pending_update(layout: &Layout) -> Result<()> {
+    if apply::Journal::load(layout)?.is_some_and(|journal| {
+        !matches!(
+            journal.state,
+            apply::State::Confirmed | apply::State::RolledBack
+        )
+    }) {
+        return Err(UpdateError::Journal(
+            "an update must finish recovery before setup can continue",
+        ));
+    }
+    Ok(())
 }
 
 pub struct InstallRequest<'a> {
@@ -107,17 +149,92 @@ fn dir_size_kb(dir: &Path) -> u32 {
 
 /// Install the payload for this user. Safe over nothing, over this app, over a Velopack (C# app) install, and over a
 /// half-removed one. On any failure after the folders were swapped the old folder is put back.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RegistrationFiles(Vec<(std::path::PathBuf, Option<Vec<u8>>)>);
+
+impl RegistrationFiles {
+    pub(crate) fn capture(layout: &Layout) -> Result<Self> {
+        let mut saved = Vec::new();
+        for path in [
+            layout.uninstaller(),
+            layout.root().join(RECORD_FILE),
+            layout.start_menu_shortcut(),
+            layout.desktop_shortcut(),
+            layout.data_dir().join(migration::MIGRATION_RECORD),
+        ] {
+            let value = match fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        if metadata.file_attributes() & 0x400 != 0 {
+                            return Err(UpdateError::Install(
+                                "registration file is a reparse point",
+                            ));
+                        }
+                    }
+                    if !metadata.is_file() || metadata.file_type().is_symlink() {
+                        return Err(UpdateError::Install(
+                            "registration file is not a plain file",
+                        ));
+                    }
+                    Some(read_limited(&path, 32 * 1024 * 1024)?)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            saved.push((path, value));
+        }
+        Ok(Self(saved))
+    }
+
+    pub(crate) fn validates(&self, layout: &Layout) -> bool {
+        let paths = [
+            layout.uninstaller(),
+            layout.root().join(RECORD_FILE),
+            layout.start_menu_shortcut(),
+            layout.desktop_shortcut(),
+            layout.data_dir().join(migration::MIGRATION_RECORD),
+        ];
+        self.0.len() == paths.len()
+            && self.0.iter().zip(paths).all(|((path, value), expected)| {
+                *path == expected
+                    && value
+                        .as_ref()
+                        .is_none_or(|bytes| bytes.len() <= 32 * 1024 * 1024)
+            })
+    }
+
+    pub(crate) fn restore(&self) -> Result<()> {
+        let mut error = None;
+        for (path, bytes) in &self.0 {
+            let result = match bytes {
+                Some(bytes) => write_atomic(path, bytes),
+                None => remove_file_if_exists(path),
+            };
+            if let Err(failure) = result {
+                error.get_or_insert(failure);
+            }
+        }
+        error.map_or(Ok(()), |error| Err(error.into()))
+    }
+}
+
 pub fn install(
     layout: &Layout,
     request: &InstallRequest<'_>,
     services: &mut InstallServices<'_>,
 ) -> Result<Installed> {
+    refuse_pending_update(layout)?;
     refuse_saved_native_registry(services.registry)?;
     services
         .activity
         .context()
         .may_install()
         .map_err(UpdateError::Refused)?;
+    #[cfg(windows)]
+    let _root = crate::win::secure_dir::InstallRootGuard::acquire(&layout.root())?;
+    crate::setup_transaction::recover(layout, services.registry, services.sleeper)?;
     let info = payload::read_info(request.payload)?;
     let version = info.version.clone();
     if !crate::paths::valid_version_component(&version) || !is_newer(&version, "0.0.0") {
@@ -131,6 +248,17 @@ pub fn install(
     }
     let data_before = migration::inventory(layout)?;
     let plan = migration::plan(previous_kind, false);
+    let prior_files = RegistrationFiles::capture(layout)?;
+    let registration = registry_plan::install_plan(
+        layout,
+        &UninstallInfo {
+            version: &version,
+            install_date: request.today,
+            estimated_size_kb: 0,
+        },
+    )?;
+    let prior_registry =
+        registry_plan::RegistrySnapshot::capture(&registration, services.registry)?;
 
     // 1. Unpack into the private staging folder and hash-verify before anything is replaced.
     services.dirs.create_private(&layout.staging())?;
@@ -138,6 +266,9 @@ pub fn install(
     remove_dir_all_if_exists(&version_dir)?;
     let app = version_dir.join("app");
     let had_current = layout.current().exists();
+    let mut transaction = None;
+    let mut prior_files = Some(prior_files);
+    let mut prior_registry = Some(prior_registry);
     let placed = (|| -> Result<()> {
         let manifest: Manifest = extract(
             Cursor::new(request.payload),
@@ -156,8 +287,20 @@ pub fn install(
             .may_install()
             .map_err(UpdateError::Refused)?;
         // 2. Place it: current -> previous, staged -> current (or just staged -> current on a fresh install).
-        fs::create_dir_all(layout.root())?;
+        services.dirs.create_private(&layout.root())?;
         remove_dir_all_if_exists(&layout.previous())?;
+        transaction = Some(crate::setup_transaction::Transaction::install(
+            layout,
+            manifest,
+            had_current,
+            previous_kind == InstallKind::Velopack,
+            prior_files
+                .take()
+                .ok_or(UpdateError::Install("missing setup snapshot"))?,
+            prior_registry
+                .take()
+                .ok_or(UpdateError::Install("missing registry snapshot"))?,
+        )?);
         if had_current {
             apply::swap(layout, &version, services.sleeper)
         } else {
@@ -165,6 +308,9 @@ pub fn install(
         }
     })();
     if let Err(error) = placed {
+        if transaction.is_some() {
+            crate::setup_transaction::recover(layout, services.registry, services.sleeper)?;
+        }
         let _ = remove_dir_all_if_exists(&layout.staging());
         if !had_current {
             let _ = fs::remove_dir(layout.root());
@@ -209,35 +355,31 @@ pub fn install(
         Ok(())
     })();
     if let Err(error) = result {
-        if had_current {
-            let _ = apply::swap_back(layout, services.sleeper);
-        } else {
-            let _ = remove_dir_all_if_exists(&layout.current());
-            let _ = remove_file_if_exists(&layout.uninstaller());
-        }
-        let _ = remove_dir_all_if_exists(&layout.staging());
+        crate::setup_transaction::recover(layout, services.registry, services.sleeper)?;
         return Err(error);
     }
+    let finalized = (|| -> Result<()> {
+        if previous_kind == InstallKind::Velopack {
+            migration::write_record(layout, &version, &data_before)?;
+        }
+        let data_after = migration::inventory(layout)?;
+        if !migration::data_lost(&data_before, &data_after).is_empty() {
+            return Err(UpdateError::Install(
+                "per-user data changed during the install",
+            ));
+        }
+        services.registry.flush()?;
+        transaction
+            .as_mut()
+            .ok_or(UpdateError::Install("setup transaction missing"))?
+            .commit(layout)
+    })();
+    if let Err(error) = finalized {
+        crate::setup_transaction::recover(layout, services.registry, services.sleeper)?;
+        return Err(error);
+    }
+    crate::setup_transaction::recover(layout, services.registry, services.sleeper)?;
 
-    // 4. Cleanup of what the old install left behind.
-    let _ = remove_dir_all_if_exists(&layout.previous());
-    let _ = remove_dir_all_if_exists(&layout.staging());
-    let _ = remove_dir_all_if_exists(&layout.helper_dir());
-    let _ = remove_file_if_exists(&layout.journal());
-    let _ = remove_file_if_exists(&layout.health_file());
-    if previous_kind == InstallKind::Velopack {
-        // Velopack's updater and package cache are dead weight once this app owns the entry.
-        let _ = remove_file_if_exists(&layout.velopack_update_exe());
-        let _ = remove_dir_all_if_exists(&layout.root().join("packages"));
-        migration::write_record(layout, &version, &data_before)?;
-    }
-    let data_after = migration::inventory(layout)?;
-    let lost = migration::data_lost(&data_before, &data_after);
-    if !lost.is_empty() {
-        return Err(UpdateError::Install(
-            "per-user data changed during the install",
-        ));
-    }
     Ok(Installed {
         version,
         previous_kind,
@@ -260,47 +402,48 @@ pub fn uninstall(
     registry: &mut dyn Registry,
     activity: &dyn ExamActivity,
 ) -> Result<Uninstalled> {
+    refuse_pending_update(layout)?;
     refuse_saved_native_registry(registry)?;
     activity
         .context()
         .may_install()
         .map_err(UpdateError::Refused)?;
-    // The program folder goes first: while the app (or the watchdog) runs, its files cannot be removed, and then
-    // nothing else is touched, so a failed uninstall leaves a working install behind.
-    // Renaming first is all-or-nothing (it fails while any file in it is open), so a running app is never half deleted.
+    #[cfg(windows)]
+    let root = crate::win::secure_dir::InstallRootGuard::acquire(&layout.root())?;
+    crate::setup_transaction::recover(layout, registry, &crate::download::ThreadSleeper)?;
+    let removal = registry_plan::removal_plan(registry, layout, true)?;
+    let saved = registry_plan::RegistryTrees::capture(&removal, registry)?;
+    let files = RegistrationFiles::capture(layout)?;
+    let had_current = apply::directory_present(&layout.current())?;
     let trash = layout.root().join("removing");
     remove_dir_all_if_exists(&trash)?;
-    if layout.current().exists() && fs::rename(layout.current(), &trash).is_err() {
-        return Err(UpdateError::Install(
-            "FairPlay is still running: close it and try again",
-        ));
-    }
-    let removal = registry_plan::removal_plan(registry, layout, true)?;
-    registry_plan::remove(&removal, registry)?;
-    let _ = remove_file_if_exists(&layout.start_menu_shortcut());
-    let _ = remove_file_if_exists(&layout.desktop_shortcut());
-    let mut left = false;
-    if let Ok(entries) = fs::read_dir(layout.root()) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_self = entry
-                .file_name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(UNINSTALLER_EXE);
-            let removed = match entry.file_type() {
-                Ok(t) if t.is_dir() => remove_dir_all_if_exists(&path).is_ok(),
-                _ => remove_file_if_exists(&path).is_ok(),
-            };
-            if is_self && !removed {
-                left = true;
-            }
+    let mut transaction =
+        crate::setup_transaction::Transaction::uninstall(layout, had_current, files, saved)?;
+    let result = (|| -> Result<()> {
+        if had_current {
+            fs::rename(layout.current(), &trash)?;
         }
+        registry_plan::remove(&removal, registry)?;
+        remove_file_if_exists(&layout.start_menu_shortcut())?;
+        remove_file_if_exists(&layout.desktop_shortcut())?;
+        registry.flush()?;
+        transaction.commit(layout)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        crate::setup_transaction::recover(layout, registry, &crate::download::ThreadSleeper)?;
+        return Err(error);
     }
-    if !left {
-        let _ = fs::remove_dir(layout.root());
+    crate::setup_transaction::recover(layout, registry, &crate::download::ThreadSleeper)?;
+    #[cfg(windows)]
+    drop(root);
+    match fs::remove_dir(layout.root()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     Ok(Uninstalled {
-        self_left_behind: left || layout.uninstaller().exists(),
+        self_left_behind: layout.uninstaller().exists(),
     })
 }
 
@@ -630,6 +773,48 @@ mod tests {
     }
 
     #[test]
+    fn setup_uses_the_committed_update_version_and_preserves_unfinished_transactions() {
+        let mut f = fx();
+        run(&mut f, "0.9.0", false).unwrap();
+        let mut journal = apply::Journal {
+            state: apply::State::Confirmed,
+            from: "0.9.0".into(),
+            to: "0.9.2".into(),
+            starts: 1,
+            updated: 1,
+            reason: None,
+        };
+        journal.write(&f.layout).unwrap();
+        fs::write(f.layout.main_exe(), b"rust shell 0.9.2").unwrap();
+        assert!(matches!(
+            run(&mut f, "0.9.1", false),
+            Err(UpdateError::NotNewer)
+        ));
+        assert_eq!(fs::read(f.layout.main_exe()).unwrap(), b"rust shell 0.9.2");
+        for state in [
+            apply::State::Staged,
+            apply::State::Swapping,
+            apply::State::Swapped,
+            apply::State::RollingBack,
+        ] {
+            journal.state = state;
+            journal.write(&f.layout).unwrap();
+            assert!(matches!(
+                run(&mut f, "0.9.3", false),
+                Err(UpdateError::Journal(_))
+            ));
+            let activity = MarkerActivity {
+                data_dir: f.layout.data_dir(),
+            };
+            assert!(matches!(
+                uninstall(&f.layout, &mut f.reg, &activity),
+                Err(UpdateError::Journal(_))
+            ));
+            assert_eq!(apply::Journal::load(&f.layout).unwrap().unwrap(), journal);
+        }
+    }
+
+    #[test]
     fn older_setup_does_not_downgrade() {
         let mut f = fx();
         run(&mut f, "0.9.1", true).unwrap();
@@ -735,12 +920,26 @@ mod tests {
     fn a_failure_after_the_swap_restores_the_old_version() {
         let mut f = fx();
         run(&mut f, "0.9.0", true).unwrap();
+        let registry = f.reg.values.clone();
+        fs::write(f.layout.uninstaller(), b"original uninstaller").unwrap();
+        fs::create_dir_all(f.layout.start_menu_shortcut().parent().unwrap()).unwrap();
+        fs::write(f.layout.start_menu_shortcut(), b"original shortcut").unwrap();
         f.sc = RecordingShortcuts {
             fail: true,
             ..Default::default()
         };
         assert!(run(&mut f, "0.9.1", true).is_err());
         assert_eq!(fs::read(f.layout.main_exe()).unwrap(), b"rust shell 0.9.0");
+        assert_eq!(f.reg.values, registry);
+        assert_eq!(
+            fs::read(f.layout.uninstaller()).unwrap(),
+            b"original uninstaller"
+        );
+        assert_eq!(
+            fs::read(f.layout.start_menu_shortcut()).unwrap(),
+            b"original shortcut"
+        );
+        assert_eq!(read_installed_version(&f.layout).as_deref(), Some("0.9.0"));
         assert!(!f.layout.previous().exists() && !f.layout.staging().exists());
     }
 
@@ -753,6 +952,163 @@ mod tests {
         };
         assert!(run(&mut f, "0.9.0", true).is_err());
         assert!(!f.layout.current().exists());
+        assert!(!f.layout.uninstaller().exists());
+        assert!(!f.layout.start_menu_shortcut().exists());
+        assert!(f.reg.values.is_empty());
+    }
+
+    struct FailingRemoval {
+        inner: MemoryRegistry,
+        failed: bool,
+        fail_flush: std::cell::Cell<bool>,
+    }
+
+    impl Registry for FailingRemoval {
+        fn set(&mut self, key: &str, name: Option<&str>, value: &Value) -> Result<()> {
+            self.inner.set(key, name, value)
+        }
+        fn get_string(&self, key: &str, name: Option<&str>) -> Result<Option<String>> {
+            self.inner.get_string(key, name)
+        }
+        fn get_value(&self, key: &str, name: Option<&str>) -> Result<Option<Value>> {
+            self.inner.get_value(key, name)
+        }
+        fn delete_value(&mut self, key: &str, name: Option<&str>) -> Result<()> {
+            self.inner.delete_value(key, name)
+        }
+        fn read_tree(&self, key: &str) -> Result<Vec<registry_plan::KeyWrite>> {
+            self.inner.read_tree(key)
+        }
+        fn flush(&self) -> Result<()> {
+            if self.fail_flush.replace(false) {
+                return Err(UpdateError::Registry("injected flush failure".into()));
+            }
+            self.inner.flush()
+        }
+        fn delete_tree(&mut self, key: &str) -> Result<()> {
+            self.inner.delete_tree(key)?;
+            if !self.failed {
+                self.failed = true;
+                return Err(UpdateError::Registry("injected post-delete failure".into()));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_partial_uninstall_registry_failure_restores_the_original_installation() {
+        let mut f = fx();
+        run(&mut f, "0.9.0", true).unwrap();
+        f.reg
+            .set(
+                &format!("{}\\Custom", registry_plan::UNINSTALL_KEY),
+                Some("blob"),
+                &Value::Raw {
+                    kind: 3,
+                    bytes: vec![0, 255, 1],
+                },
+            )
+            .unwrap();
+        let expected = f.reg.values.clone();
+        let mut registry = FailingRemoval {
+            inner: f.reg,
+            failed: false,
+            fail_flush: std::cell::Cell::new(false),
+        };
+        let activity = MarkerActivity {
+            data_dir: f.layout.data_dir(),
+        };
+        assert!(uninstall(&f.layout, &mut registry, &activity).is_err());
+        assert_eq!(registry.inner.values, expected);
+        assert_eq!(fs::read(f.layout.main_exe()).unwrap(), b"rust shell 0.9.0");
+        assert!(f.layout.uninstaller().is_file());
+        assert!(!crate::setup_transaction::pending(&f.layout));
+        uninstall(&f.layout, &mut registry, &activity).unwrap();
+        assert!(!f.layout.root().exists());
+    }
+
+    #[test]
+    fn failed_final_registration_flush_restores_the_prior_install() {
+        let mut f = fx();
+        run(&mut f, "0.9.0", true).unwrap();
+        let expected = f.reg.values.clone();
+        let mut registry = FailingRemoval {
+            inner: f.reg,
+            failed: true,
+            fail_flush: std::cell::Cell::new(true),
+        };
+        let payload = payload_zip("0.9.1");
+        let activity = MarkerActivity {
+            data_dir: f.layout.data_dir(),
+        };
+        let result = install(
+            &f.layout,
+            &InstallRequest {
+                payload: &payload,
+                stub: b"new uninstaller",
+                desktop_shortcut: false,
+                today: "20261206",
+                now_unix: 1,
+            },
+            &mut InstallServices {
+                registry: &mut registry,
+                shortcuts: &f.sc,
+                dirs: &PlainDirs,
+                activity: &activity,
+                sleeper: &NoSleep,
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(f.layout.main_exe()).unwrap(), b"rust shell 0.9.0");
+        assert_eq!(registry.inner.values, expected);
+        assert_eq!(read_installed_version(&f.layout).as_deref(), Some("0.9.0"));
+        assert!(!crate::setup_transaction::pending(&f.layout));
+        assert!(!f.layout.previous().exists());
+    }
+
+    struct InterruptedShortcut;
+    impl Shortcuts for InterruptedShortcut {
+        fn create(&self, _: &Path, _: &Path, _: &str, _: &Path, _: &str) -> Result<()> {
+            panic!("simulated installer termination");
+        }
+    }
+
+    #[test]
+    fn a_later_setup_run_recovers_a_registration_interruption_from_disk() {
+        let mut f = fx();
+        run(&mut f, "0.9.0", true).unwrap();
+        let expected = f.reg.values.clone();
+        let payload = payload_zip("0.9.1");
+        let activity = MarkerActivity {
+            data_dir: f.layout.data_dir(),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            install(
+                &f.layout,
+                &InstallRequest {
+                    payload: &payload,
+                    stub: b"new uninstaller",
+                    desktop_shortcut: false,
+                    today: "20261206",
+                    now_unix: 1,
+                },
+                &mut InstallServices {
+                    registry: &mut f.reg,
+                    shortcuts: &InterruptedShortcut,
+                    dirs: &PlainDirs,
+                    activity: &activity,
+                    sleeper: &NoSleep,
+                },
+            )
+        }));
+        assert!(result.is_err());
+        assert!(crate::setup_transaction::pending(&f.layout));
+        assert_eq!(fs::read(f.layout.main_exe()).unwrap(), b"rust shell 0.9.1");
+        crate::setup_transaction::recover(&f.layout, &mut f.reg, &NoSleep).unwrap();
+        assert_eq!(fs::read(f.layout.main_exe()).unwrap(), b"rust shell 0.9.0");
+        assert_eq!(f.reg.values, expected);
+        run(&mut f, "0.9.1", true).unwrap();
+        assert_eq!(fs::read(f.layout.main_exe()).unwrap(), b"rust shell 0.9.1");
     }
 
     #[test]

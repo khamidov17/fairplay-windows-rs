@@ -1,0 +1,36 @@
+# Round 9 watchdog reporting and outbox concurrency
+
+The source mapping is `FairPlay.Watchdog/Program.cs`: `MarkerRemoved`, `ReportEventAsync`, `ReportKillAsync` and `SendTarget`. The source reports `win_watchdog_missing` with `lock marker removed while locked`, keeps watching, reports `watchdog_app_killed` after death, and uses its own embedded server/pins. The existing creation-bound parent, ordered inherited-pipe intent, restoration and pinned fixed-path relaunch remain the authority for the Rust helper. A marker URL never selects the destination.
+
+## Implemented
+
+- The helper now observes a missing managed marker after a valid live snapshot and records one notice per observed missing episode. A new valid marker permits a later missing episode. Wrong-owner/generation/corrupt markers do not replace the cached authority. Prelock, Site, Native, disarmed and released supervision cannot acquire managed reporting authority. No marker or network result releases the exam.
+- Missing and crash notices use separate durable owner/episode receipts in the existing encrypted outbox. Both preserve exact attempt, token, session, event text and observed client timestamp. Queue insertion/readback precedes network dispatch. A failed missing-notice write retains that notice for retry; recovery also retries it after proven parent death before recording the separate crash notice. The kill write is attempted even if the missing-notice write still fails. Restoring a valid marker does not erase a pending unwritten notice.
+- A configured helper performs its own POST through `fp_windows::transport::ApiClient`, retaining the existing chain/hostname/pin-before-credentials and no-redirect behavior. `fp-watchdog` invokes the same build script as `fp-app`, through Cargo's `build` path; there is no dependency on the app crate. Only build-time config is accepted. The first packaging pass embeds the server and pins; the second pass builds only shell/updater against the actual helper hash, so there is no helper hash recursion. Missing or invalid embedded config leaves records available for the app instead of selecting a runtime URL or unpinned fallback.
+- Direct delivery runs on one helper worker. The supervision loop polls the parent/release channel while it runs and cancels the request after ten seconds. An outbox due time reserves that notice for fifteen seconds, preventing ordinary app delivery during the bounded direct attempt. Failure releases the reservation for app retry; if the helper dies before doing so, the reservation expires. On successful HTTP delivery, a freshly loaded, gate-held transaction removes only the exact notice and credentials that were sent. Its receipt remains, preventing an uncertain retry from recreating it. Other records are preserved. Non-2xx results, including 401 and redirects, stay queued for the existing source-compatible app retry/discard policy.
+- Physical recovery finishes before waiting for a crash network attempt or relaunching. Live reporting does not block the supervision loop on network I/O. File I/O remains synchronous and can fail; no success is inferred from a failed queue/readback/ack.
+- The ordinary outbox no longer evicts records carrying fresh watchdog evidence to make room for ordinary events. Existing capacity/eviction results still report dropped ordinary records. Duplicate notice identities, conflicting retry credentials and kind/episode mismatches refuse decoding or mutation.
+- `Outbox::refresh()` reconciles disk changes while preserving exact in-flight entries and pending batch splitting. `complete()` refreshes before applying the immutable response, preserving concurrent helper appends/acks. Changed in-flight authority fails closed. The coordinator's app slice uses this API for safe enqueue retry and idle queue discovery; a successful component method alone is not the app integration evidence.
+
+## Executed evidence
+
+- `cargo test --profile dev -p fp-core --lib --test outbox`: 24 library tests and 20 outbox integration tests passed. Eight new portable tests cover event wire contents, concurrent append/ack, flight and split preservation, deadline reservation, exact ack and receipt survival, separate missing/crash events, malformed/conflicting identities, and queue pressure.
+- `cargo test --profile dev -p fp-watchdog`: the portable argument test passed. Windows-only targets contain no native-Mac cases and are not counted as executed Windows evidence.
+- `cargo clippy --profile dev -p fp-core --all-targets -- -D warnings`: passed.
+- `cargo check --profile dev --target x86_64-pc-windows-msvc -p fp-watchdog -p fp-windows --all-targets`: passed during implementation.
+- `cargo clippy --profile dev --target x86_64-pc-windows-msvc -p fp-watchdog -p fp-windows --all-targets -- -D warnings`: passed after the final recovery regression.
+- Scoped rustfmt and whitespace checks passed. The coordinator runs the final integrated checks after merging parallel edits.
+
+## Windows tests added, awaiting execution
+
+Three delivery tests exercise the actual loopback-only development transport behind a test-only endpoint variant: success/failure exact acknowledgment and source wire fields; stalled-response cancellation while monitor polls stay responsive; and absent/invalid embedded config refusal. Production only has the release endpoint variant.
+
+Three reporter tests exercise live missing-marker deduplication/reappearance, protected queueing and exact ack, corruption followed by retry, and failed missing persistence followed by parent death/recovery without losing either notice. Existing tests still cover death-only credentials, wrong lease, wrong generation and cached authority after marker deletion.
+
+The process harness now has seven cases: prelock, Site, Native, Managed, Native-disarmed, Managed marker removal while the parent lives followed by death, and Managed-disarmed marker removal/death. The tamper case requires a durable missing notice before killing the parent and then a distinct kill notice; the disarmed case requires no report or relaunch. These run via the normal Windows workspace tests.
+
+## Remaining limits
+
+The latest coordinator report changed during this work to run `47661946348`, checkpoint `49665a7ea64d6d265d8e6f776ef0db483994d2a3`, with a packaging failure. It does not execute these uncommitted additions. Current Windows runtime, configured helper TLS/production-server end-to-end, genuine desktop crash/relaunch and production packaging acceptance remain required.
+
+There is still a best-effort capture window if the parent dies before the helper has seen a valid managed marker. Corrupt/full/unwritable storage and failure to acquire the recovery lease can prevent reporting; they never cause credential redirection or false restoration success. Repeated marker disappearances during one prolonged storage failure retain the pending notice and can collapse multiple episodes into that evidence. End-to-end exactly-once server ingestion is not promised: a successful server write followed by lost acknowledgment can be retried, as in the source outbox. The temporary reservation uses the existing outbox wall-clock model. A clock jump can change when the app retries; no lock-release authority depends on it.

@@ -1,22 +1,25 @@
 # Native Rust architecture and migration plan
 
-Round-3 implementation note: `fp-windows` now includes CNG, protected stores, native clocks, process watches and an ownership lease. `fp-shell` exists as an offline development-only Win32/WebView2 host. `fp-core` additionally supplies configuration/pin, signed-session deadline and process-consent policy. The runtime flows below remain the target architecture; none of these additions establishes production exam integration. See `PROGRESS.md` for acceptance state.
+Round9 assembles one production Windows application from ten crates. The source-mapped design is implemented across the App, native shell, Windows adapters and helper; portable and cross-target validation is recorded in validation-round-9.md. Actual Windows runtime, configured installer migration, institutional integration and footprint acceptance remain open. Older round-specific documents are historical checkpoints.
 
-This is the target architecture derived from the C# 0.8.9 source snapshot and the Mac 0.9.0 Connect requirements. It is a design record, not a claim that all crates or runtime paths already exist. `PROGRESS.md` is the implementation status; `parity-windows.md`, `parity-connect.md` and `parity-protocol.md` supply acceptance criteria.
+The required behavior is the union of the current C# app and Mac0.9.1 Connect/generic/browser behavior, including the concurrent site-declared extension recorded in source-refresh-round-9.md. PROGRESS.md and the Windows/Connect/protocol checklists determine completion; implementation alone does not establish runtime parity.
 
 ## Crates and responsibilities
 
 | Crate | Platform | Responsibility | Boundary |
 |---|---|---|---|
-| `fp-core` | Portable | Bounded wire types, signing/verification, URL policy, attempt and Connect states, exit policies, clock/scheduling, update policy, file/asset policy, deterministic checks decisions | No Win32 or COM; no ambient environment authority; inject clock, entropy, key store and transport |
-| `fp-windows` | Windows | Implemented first adapter: NCrypt/CNG named P-256 device keys; future shared Windows primitives for shell and guard | RAII handles, thread-bound key ownership; Windows tests must run before runtime parity is checked |
-| `fp-shell` | Windows | Win32 top-level window and controls, WebView2 COM STA host, input/UI, browser profiles, bridge provenance, native-home/start page, visible Exit, orchestration of effects | Owns UI thread and authoritative lifecycle; consumes typed verified core results |
-| `fp-guard` | Windows library | Hooks, desktop host, check collection, process policy effects, capture/clipboard/foreground, journaled registry/window restoration, device secure stores and CNG adapters | Narrow unsafe wrappers with RAII handles; never grant release from page state |
-| `fp-watchdog` | Windows executable | Parent handle/creation-time liveness, native release pipe, legacy marker proof where required, restore/relaunch and durable kill-event delivery | Separate failure domain; immutable pinned config; no trust in marker destinations |
-| `fp-updater` | Portable policy plus Windows adapter/library | Server update answer/cache, feed/package integrity, installed-state detection and Velopack lifecycle/apply on normal desktop | No autonomous install while lock/binding/preview or another instance exists |
-| `fp-harness` | Portable executable/test target | Headless full-flow driver against local copied FairPlay FastAPI server, controllable time/transport failures, diagnostics that do not expose secrets | Development/test artifact; cannot be mistaken for proctoring app |
+| fp-core | Portable | Wire types, cryptography, configuration, URL/bridge policy, Connect/native verification, schedules, recovery codecs, assets and deterministic checks | No Win32/COM; explicit clocks, stores, keys and transport |
+| fp-session | Portable | Managed/native session ownership, sealed answers/outbox, generic leave, parked site browser and homework policies | Typed signed results and attempt/generation checks; no OS effects |
+| fp-modes | Portable | Per-mode navigation/resource/download/file/clipboard policy, reference tabs and university sign-in scope | View purpose and validated scope determine permissions |
+| fp-app | Portable orchestration plus Windows adapters | App event loop, jobs/timers, lock ownership, all exam modes, bridge, diagnostics, drafts/remember, VPN and update UI | Host mutex serializes authorization; deferred work rechecks owner/source/generation; terminal shutdown discards callbacks |
+| fp-windows | Windows | CNG/DPAPI, certificate/identity/mTLS/API transport, private files, journals, process/lease identity, clock/check observations and helper primitives | Narrow unsafe/RAII boundary; cancellation and process/file lifetime checks |
+| fp-lockdown | Portable effects engine plus Windows adapters | Hooks, desktop host, foreground/window/process guards, clipboard/capture, settings and ordered restoration | OS changes have restoration evidence; page state never grants release |
+| fp-shell | Windows executable and UI library | Win32 controls/dialogs, WebView2 STA, source/frame provenance, persistent/private profiles, certificate/cookie broker, asset streaming, loading and parking | COM stays on the UI thread; map shell IDs to App IDs and recheck App authority at sensitive effect boundaries |
+| fp-watchdog | Windows executable | Parent image/session/creation-bound liveness, inherited release pipe, restoration/relaunch and durable missing/kill reports | Independent process; embedded pinned destination and helper identity; marker URLs carry no destination authority |
+| fp-update | Portable policy plus Windows package/apply adapters | Answer/cache/feed/hash checks, public/dev sources, consented stage/apply, setup/uninstall/migration/rollback transactions | Installed copies only; lock/bound/preview/instance gates, authenticated transport, verified package and original-desktop handoff |
+| fp-harness | Portable test executables | Core/coordinator/flow drivers and explicitly opt-in actual-App driver for isolated copied-server scenarios | Simulated OS/browser/storage clearly disclosed; never packaged as the production app |
 
-A separate guard process is not a prerequisite for parity: the C# `FairPlay.Guard` project is a library referenced by shell and watchdog, while `FairPlay.Watchdog` is the helper executable. A future managed LocalSystem service is outside the implemented baseline. Keep OS adapters separate enough to run fault-injected tests without activating real lockdown.
+A separate guard process is not a prerequisite for parity: the C# `FairPlay.Guard` project is a library referenced by shell and watchdog, while `FairPlay.Watchdog` is the helper executable. A managed LocalSystem service is outside the baseline. Keep OS adapters separate enough to run fault-injected tests without activating real lockdown.
 
 Prefer one reusable WebView2 environment per compatible profile and the minimum set of controllers. WebView2's Evergreen runtime remains external/shared; the Rust host removes .NET/WPF but does not remove Chromium child-process memory. Native controls can use standard Win32 controls and custom drawing for the small toolbar/dialog surface. Avoid embedding a second web UI engine or a large GUI runtime just for the toolbar.
 
@@ -25,9 +28,10 @@ Prefer one reusable WebView2 environment per compatible profile and the minimum 
 ```mermaid
 flowchart TD
     Page[Untrusted exam page and subframes] -->|bounded messages with origin/frame provenance| UI[Win32 shell STA]
-    UI --> Core[Portable policy and verification]
-    Core -->|typed lock or release decision| UI
-    UI --> Guard[Win32 guard effects]
+    UI --> App[App event loop and Host authorization]
+    App --> Core[Portable policy and verification]
+    Core -->|typed lock or release decision| App
+    App --> Guard[Win32 guard effects]
     Guard --> Journal[Durable restore journal]
     UI -->|authenticated native API| API[FairPlay / OJ / Connect server]
     API -->|signed envelope| Core
@@ -101,7 +105,7 @@ Run the real FastAPI server **from a workspace-local copy** with fixture credent
 
 Headless scenarios must drive start/discovery/ticket, preflight/lock, progress/heartbeat, signed completion, Exit rules before/after submission, instructor release, offline signed leave queue/replay, process restart, revoked/expired connection policy and update answer/cache. A core harness cannot demonstrate actual Windows UI enforcement. Follow with native WebView2 tests and real Windows PC checks for keyboard, desktop, capture, clipboard, VM/remote/display, IME/SSO/VPN, process/helper kills, shutdown/reboot and installer migration.
 
-Measure four separate sizes: total installed payload, portable ZIP, installer bootstrap download and full update package. The C# baseline supplied by the user is approximately 192 MB installed / 79 MB download; record it as supplied until measured under the same method. This source snapshot's bundled app-assets occupy approximately 17 MiB on disk. The target is **<20 MB download including required parity assets**, not merely the stripped Rust executable. Build-time use of .NET vpk tooling does not imply shipping .NET.
+Measure four separate sizes: total installed payload, portable ZIP, installer bootstrap download and full update package. The C# baseline supplied by the user is approximately 192 MB installed / 79 MB download; record it as supplied until measured under the same method. This source snapshot's bundled app-assets occupy approximately 17 MiB on disk. The target is **<20,000,000 bytes (decimal 20 MB) per download including required parity assets**, not merely the stripped Rust executable. Build-time use of .NET vpk tooling does not imply shipping .NET.
 
 For memory, report shell private bytes/working set, watchdog, normal-desktop host and WebView2 child-process totals separately at cold start, stable idle home, loaded exam and sustained native polling. Use identical server, pages, runtime, account and warm-up intervals for C# and Rust; include cold/warm runs and note shared pages. No footprint win should be reported until Windows binaries and comparable measurements exist.
 

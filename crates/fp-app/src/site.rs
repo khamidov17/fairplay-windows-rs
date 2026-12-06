@@ -302,21 +302,7 @@ impl App {
                 self.site_wipe();
                 self.server_open_my_exams();
             }
-            "check" => {
-                let displays = self.p.system.displays();
-                let body = format!(
-                    "Screens: {}{}{}\n{}",
-                    displays.count,
-                    if displays.mirrored { ", mirrored" } else { "" },
-                    if displays.remote {
-                        ", remote session"
-                    } else {
-                        ""
-                    },
-                    self.p.lock.check_summary()
-                );
-                self.ask(notice_dialog("Check this PC", &body), |_, _| {});
-            }
+            "check" => self.native_device_check(),
             "about" => {
                 let body = self.site_about_text();
                 self.ask(notice_dialog("What this app does", &body), |_, _| {});
@@ -458,8 +444,8 @@ impl App {
         self.site.address = Some(short_address(url.as_str()));
         self.site.title = None;
         self.site.bar.start();
+        self.emit(UiCommand::ShowView { view });
         self.site_refresh_toolbar();
-        self.view_command(view, UiCommand::ShowView { view });
         self.view_command(
             view,
             UiCommand::Navigate {

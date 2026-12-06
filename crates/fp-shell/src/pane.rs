@@ -43,6 +43,10 @@ pub struct PaneSpec {
 
 #[derive(Debug)]
 pub enum PaneEvent {
+    Asset {
+        kind: String,
+        detail: String,
+    },
     ApplicationPopup {
         view: u32,
         request: crate::popup::PendingPopup,
@@ -84,6 +88,15 @@ pub enum PaneEvent {
 }
 
 pub trait PaneSink {
+    fn client_certificate(
+        &self,
+        _pane: &Rc<Pane>,
+        _host: &str,
+        _port: i32,
+        _proxy: bool,
+    ) -> Option<Vec<u8>> {
+        None
+    }
     fn pane_event(&self, pane: &Rc<Pane>, event: PaneEvent);
 }
 
@@ -91,6 +104,7 @@ pub struct Pane {
     pub id: PaneId,
     pub view: u32,
     controller: RefCell<Option<ICoreWebView2Controller>>,
+    assets: RefCell<Option<Rc<crate::asset_server::AssetServer>>>,
     profile: ICoreWebView2Profile,
     data_cleared: Cell<bool>,
     webview: RefCell<Option<ICoreWebView2>>,
@@ -113,6 +127,66 @@ fn strip_fragment(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
 }
 
+fn guard_navigation(
+    args: &ICoreWebView2NavigationStartingEventArgs,
+    decide: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    unsafe { args.SetCancel(true)? };
+    let allowed = decide()?;
+    unsafe { args.SetCancel(!allowed) }
+}
+
+pub(crate) fn other_cookies(
+    list: &ICoreWebView2CookieList,
+    keep_host: &str,
+) -> Result<Vec<ICoreWebView2Cookie>> {
+    unsafe {
+        let mut count = 0;
+        list.Count(&mut count)?;
+        if count > 4096 {
+            return Err(E_FAIL.into());
+        }
+        let mut cookies = Vec::new();
+        for index in 0..count {
+            let cookie = list.GetValueAtIndex(index)?;
+            let mut domain = PWSTR::null();
+            cookie.Domain(&mut domain)?;
+            let domain = take_pwstr(domain);
+            if !fp_modes::file_access::site_data::keeps(Some(&domain), keep_host) {
+                cookies.push(cookie);
+            }
+        }
+        Ok(cookies)
+    }
+}
+
+fn guard_client_certificate(
+    args: &ICoreWebView2ClientCertificateRequestedEventArgs,
+    decide: impl FnOnce() -> Result<Option<ICoreWebView2ClientCertificate>>,
+) -> Result<()> {
+    unsafe {
+        args.SetCancel(true)?;
+        args.SetHandled(true)?;
+        if let Some(certificate) = decide()? {
+            args.SetSelectedCertificate(&certificate)?;
+            args.SetCancel(false)?;
+        }
+    }
+    Ok(())
+}
+
+fn guard_resource(
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+    blocked: &ICoreWebView2WebResourceResponse,
+    decide: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    unsafe { args.SetResponse(blocked)? };
+    if decide()? {
+        unsafe { args.SetResponse(None::<&ICoreWebView2WebResourceResponse>)? };
+    }
+    Ok(())
+}
+
 impl Pane {
     pub(crate) fn create(
         id: PaneId,
@@ -127,6 +201,7 @@ impl Pane {
             id,
             view: spec.view,
             controller: RefCell::new(Some(controller.clone())),
+            assets: RefCell::new(None),
             profile: unsafe { webview.cast::<ICoreWebView2_13>()?.Profile()? },
             data_cleared: Cell::new(false),
             webview: RefCell::new(Some(webview.clone())),
@@ -181,7 +256,27 @@ impl Pane {
             )))?;
         }
         pane.register(&webview, environment, spec.filter)?;
-        let scripts = pane.policy.borrow().document_scripts();
+        let mut scripts = pane.policy.borrow().document_scripts();
+        let asset_origin = pane.policy.borrow().asset_origin().map(str::to_owned);
+        if let Some(origin) = asset_origin {
+            let weak = Rc::downgrade(&pane);
+            let server = crate::asset_server::AssetServer::register(
+                &webview,
+                environment,
+                Rc::new(move |kind, detail| {
+                    if let Some(pane) = weak.upgrade() {
+                        pane.emit(PaneEvent::Asset {
+                            kind: kind.into(),
+                            detail: detail.into(),
+                        });
+                    }
+                }),
+            )?;
+            if let Some(script) = server.script(&origin) {
+                scripts.push(script);
+            }
+            *pane.assets.borrow_mut() = Some(server);
+        }
         pane.script_pending.set(scripts.len());
         for script in scripts {
             let weak = Rc::downgrade(&pane);
@@ -257,37 +352,45 @@ impl Pane {
             let weak = Rc::downgrade(self);
             webview.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
-                    let (Some(pane), Some(args)) = (weak.upgrade(), args) else {
+                    let Some(args) = args else {
                         return Ok(());
                     };
-                    pane.on_navigation_starting(sender, &args)
+                    guard_navigation(&args, || match weak.upgrade() {
+                        Some(pane) => pane.on_navigation_starting(sender, &args),
+                        None => Ok(false),
+                    })
                 })),
                 &mut token,
             )?;
             let weak = Rc::downgrade(self);
             webview.add_FrameNavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
-                    let (Some(pane), Some(args)) = (weak.upgrade(), args) else {
+                    let Some(args) = args else {
                         return Ok(());
                     };
-                    if pane.parked.get() {
-                        args.SetCancel(true)?;
-                        return Ok(());
-                    }
-                    let info = pane.nav_info(sender.as_ref(), &args, false)?;
-                    let allowed = pane.policy.borrow_mut().frame_navigation(&info);
-                    args.SetCancel(!allowed)?;
-                    Ok(())
+                    guard_navigation(&args, || {
+                        let Some(pane) = weak.upgrade() else {
+                            return Ok(false);
+                        };
+                        if pane.parked.get() {
+                            return Ok(false);
+                        }
+                        let info = pane.nav_info(sender.as_ref(), &args, false)?;
+                        Ok(pane.policy.borrow_mut().frame_navigation(&info))
+                    })
                 })),
                 &mut token,
             )?;
             let weak = Rc::downgrade(self);
             webview.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
-                    let (Some(pane), Some(args)) = (weak.upgrade(), args) else {
+                    let Some(args) = args else {
                         return Ok(());
                     };
                     args.SetHandled(true)?;
+                    let Some(pane) = weak.upgrade() else {
+                        return Ok(());
+                    };
                     if pane.parked.get() {
                         return Ok(());
                     }
@@ -397,7 +500,10 @@ impl Pane {
                             if state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS
                                 && !completed.replace(true)
                             {
-                                reservation.borrow_mut().take();
+                                if let Some(reservation) = reservation.borrow_mut().take() {
+                                    reservation
+                                        .finish(state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED);
+                                }
                                 if let Some(pane) = weak.upgrade() {
                                     pane.policy.borrow_mut().download_finished(
                                         pane.id as u64,
@@ -442,36 +548,144 @@ impl Pane {
                 let weak = Rc::downgrade(self);
                 webview.add_WebResourceRequested(
                     &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-                        let (Some(pane), Some(args)) = (weak.upgrade(), args) else {
+                        let Some(args) = args else {
                             return Ok(());
                         };
-                        if pane.parked.get() {
-                            args.SetResponse(&blocked)?;
-                            return Ok(());
-                        }
-                        let request = args.Request()?;
-                        let mut uri = PWSTR::null();
-                        request.Uri(&mut uri)?;
-                        let uri = take_pwstr(uri);
-                        let mut method = PWSTR::null();
-                        request.Method(&mut method)?;
-                        let method = take_pwstr(method);
-                        let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
-                        args.ResourceContext(&mut context)?;
-                        let document = context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
-                        if filter == Filter::All
-                            && !pane
-                                .policy
-                                .borrow_mut()
-                                .resource(&uri, document, Some(&method))
-                        {
-                            args.SetResponse(&blocked)?;
-                        }
-                        Ok(())
+                        guard_resource(&args, &blocked, || {
+                            let Some(pane) = weak.upgrade() else {
+                                return Ok(false);
+                            };
+                            if pane.parked.get() {
+                                return Ok(false);
+                            }
+                            let request = args.Request()?;
+                            let mut uri = PWSTR::null();
+                            request.Uri(&mut uri)?;
+                            let uri = take_pwstr(uri);
+                            let mut method = PWSTR::null();
+                            request.Method(&mut method)?;
+                            let method = take_pwstr(method);
+                            let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+                            args.ResourceContext(&mut context)?;
+                            let document = context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
+                            Ok(filter != Filter::All
+                                || pane
+                                    .policy
+                                    .borrow_mut()
+                                    .resource(&uri, document, Some(&method)))
+                        })
                     })),
                     &mut token,
                 )?;
             }
+            let weak = Rc::downgrade(self);
+            webview
+                .cast::<ICoreWebView2_5>()?
+                .add_ClientCertificateRequested(
+                    &ClientCertificateRequestedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        guard_client_certificate(&args, || {
+                            let Some(pane) = weak.upgrade().filter(|pane| !pane.parked.get())
+                            else {
+                                return Ok(None);
+                            };
+                            let Some(sink) = pane.sink.upgrade() else {
+                                return Ok(None);
+                            };
+                            let mut host = PWSTR::null();
+                            args.Host(&mut host)?;
+                            let host = take_pwstr(host);
+                            let mut port = 0;
+                            args.Port(&mut port)?;
+                            let mut proxy = BOOL(1);
+                            args.IsProxy(&mut proxy)?;
+                            let Some(own) =
+                                sink.client_certificate(&pane, &host, port, proxy.as_bool())
+                            else {
+                                return Ok(None);
+                            };
+                            let fingerprint =
+                                fp_windows::native_identity::device_fingerprint(&own).ok();
+                            let profile = fp_core::native_profile::NativeProfile::bundled().ok();
+                            let mut renewed = None;
+                            let candidates = args.MutuallyTrustedCertificates()?;
+                            let mut count = 0;
+                            candidates.Count(&mut count)?;
+                            if count > 256 {
+                                return Ok(None);
+                            }
+                            for index in 0..count {
+                                let candidate = candidates.GetValueAtIndex(index)?;
+                                let mut pem = PWSTR::null();
+                                candidate.ToPemEncoding(&mut pem)?;
+                                if let Some(der) =
+                                    crate::browser_events::certificate_der(&take_pwstr(pem))
+                                {
+                                    if der == own {
+                                        return Ok(Some(candidate));
+                                    }
+                                    if renewed.is_none()
+                                        && fingerprint.is_some()
+                                        && fp_windows::native_identity::device_fingerprint(&der)
+                                            .ok()
+                                            == fingerprint
+                                        && profile.as_ref().is_some_and(|profile| {
+                                            fp_windows::tls::verify_native_certificate(
+                                                profile, &der, false,
+                                            )
+                                            .is_ok()
+                                        })
+                                    {
+                                        renewed = Some(candidate);
+                                    }
+                                }
+                            }
+                            Ok(renewed)
+                        })
+                    })),
+                    &mut token,
+                )?;
+            let weak = Rc::downgrade(self);
+            webview.cast::<ICoreWebView2_14>()?.add_ServerCertificateErrorDetected(
+                &ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()); };
+                    args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)?;
+                    let Some(pane) = weak.upgrade().filter(|pane| !pane.parked.get()) else { return Ok(()); };
+                    let mut uri = PWSTR::null();
+                    args.RequestUri(&mut uri)?;
+                    let uri = take_pwstr(uri);
+                    let mut status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                    args.ErrorStatus(&mut status)?;
+                    let certificate = args.ServerCertificate()?;
+                    let mut pem = PWSTR::null();
+                    certificate.ToPemEncoding(&mut pem)?;
+                    let Some(leaf) = crate::browser_events::certificate_der(&take_pwstr(pem)) else { return Ok(()); };
+                    let chain = certificate.PemEncodedIssuerCertificateChain()?;
+                    let mut count = 0;
+                    chain.Count(&mut count)?;
+                    if count as usize >= fp_core::transport_policy::MAX_CHAIN_CERTIFICATES { return Ok(()); }
+                    let mut issuers = Vec::with_capacity(count as usize);
+                    for index in 0..count {
+                        let mut pem = PWSTR::null();
+                        chain.GetValueAtIndex(index, &mut pem)?;
+                        let Some(der) = crate::browser_events::certificate_der(&take_pwstr(pem)) else { return Ok(()); };
+                        issuers.push(der);
+                    }
+                    let action = pane.policy.borrow_mut().certificate_error(
+                        &uri, &leaf, &issuers,
+                        status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
+                    );
+                    args.SetAction(match action {
+                        fp_app::api::CertificateAction::Cancel => COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL,
+                        fp_app::api::CertificateAction::Default => COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_DEFAULT,
+                        fp_app::api::CertificateAction::Allow => COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
+                    })?;
+                    Ok(())
+                })),
+                &mut token,
+            )?;
             let weak = Rc::downgrade(self);
             webview.add_ContentLoading(
                 &ContentLoadingEventHandler::create(Box::new(move |sender, _| {
@@ -596,7 +810,27 @@ impl Pane {
                     } else {
                         String::new()
                     };
-                    pane.policy.borrow_mut().ended(&url, id, success.as_bool());
+                    let mut status = 0;
+                    let http_status = args
+                        .cast::<ICoreWebView2NavigationCompletedEventArgs2>()
+                        .ok()
+                        .and_then(|args| args.HttpStatusCode(&mut status).ok())
+                        .and_then(|()| u16::try_from(status).ok())
+                        .filter(|status| *status >= 100);
+                    if !success.as_bool() {
+                        let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                        let _ = args.WebErrorStatus(&mut error);
+                        let (connection, cancelled, tls) = navigation_failure(error);
+                        pane.policy
+                            .borrow_mut()
+                            .navigation_failure(&url, id, connection, cancelled, tls);
+                    }
+                    pane.policy.borrow_mut().navigation_result(
+                        &url,
+                        id,
+                        success.as_bool(),
+                        http_status,
+                    );
                     pane.emit(PaneEvent::Completed {
                         url,
                         title,
@@ -710,22 +944,22 @@ impl Pane {
         &self,
         sender: Option<ICoreWebView2>,
         args: &ICoreWebView2NavigationStartingEventArgs,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let info = self.nav_info(sender.as_ref(), args, true)?;
+        if fp_core::app_assets::is_asset_url(&info.url) {
+            return Ok(false);
+        }
         if self.blank_pending.get() && info.url == "about:blank" {
             self.blank_pending.set(false);
             self.blank_id.set(info.id);
-            return Ok(());
+            return Ok(true);
         }
         if self.parked.get() {
-            unsafe {
-                args.SetCancel(true)?;
-            }
-            return Ok(());
+            return Ok(false);
         }
         let verdict = self.policy.borrow_mut().navigation(&info);
-        unsafe { args.SetCancel(!verdict.is_allow())? };
-        if verdict.is_allow() {
+        let allowed = verdict.is_allow();
+        if allowed {
             let generation = self
                 .navigation_generation
                 .get()
@@ -738,7 +972,7 @@ impl Pane {
             self.emit(PaneEvent::Verdict(verdict));
         }
         self.flush_policy_events();
-        Ok(())
+        Ok(allowed)
     }
 
     // ---------------------------------------------------------------- commands
@@ -761,6 +995,64 @@ impl Pane {
 
     fn webview(&self) -> Option<ICoreWebView2> {
         self.webview.borrow().clone()
+    }
+
+    pub(crate) fn native_session(
+        self: &Rc<Self>,
+        app_view: u32,
+        request: crate::native_browser::Request,
+        host: std::sync::Arc<fp_app::host::Host>,
+    ) {
+        let fail = |request: crate::native_browser::Request| {
+            request.complete(Err(fp_app::ports::NetFailure::Cancelled))
+        };
+        let Some(webview) = self.webview().filter(|_| {
+            !self.parked.get() && request.live() && host.native_browser_main() == Some(app_view)
+        }) else {
+            fail(request);
+            return;
+        };
+        let generation = self.navigation_generation.get();
+        let weak = Rc::downgrade(self);
+        let target = request.target.clone();
+        let pending = Rc::new(RefCell::new(Some(request)));
+        let callback_pending = pending.clone();
+        let result = unsafe {
+            webview
+                .cast::<ICoreWebView2_2>()
+                .and_then(|webview| webview.CookieManager())
+                .and_then(|manager| {
+                    manager.GetCookies(
+                        &HSTRING::from(target),
+                        &GetCookiesCompletedHandler::create(Box::new(move |status, cookies| {
+                            let Some(request) = callback_pending.borrow_mut().take() else {
+                                return Ok(());
+                            };
+                            let allowed = weak.upgrade().is_some_and(|pane| {
+                                !pane.parked.get()
+                                    && pane.webview().is_some()
+                                    && pane.navigation_generation.get() == generation
+                                    && host.native_browser_main() == Some(app_view)
+                            });
+                            let result = if allowed && request.live() {
+                                status
+                                    .and_then(|()| cookies.ok_or_else(|| Error::from(E_FAIL)))
+                                    .and_then(|list| crate::native_browser::cookies(&list))
+                                    .map_err(|_| fp_app::ports::NetFailure::Refused)
+                            } else {
+                                Err(fp_app::ports::NetFailure::Cancelled)
+                            };
+                            request.complete(result);
+                            Ok(())
+                        })),
+                    )
+                })
+        };
+        if result.is_err()
+            && let Some(request) = pending.borrow_mut().take()
+        {
+            fail(request);
+        }
     }
 
     #[cfg(test)]
@@ -875,6 +1167,70 @@ impl Pane {
         self.data_cleared.set(ok);
     }
 
+    pub(crate) fn clear_other_cookies(
+        self: &Rc<Self>,
+        app_view: u32,
+        request: u64,
+        keep_host: String,
+        host: std::sync::Arc<fp_app::host::Host>,
+        done: Box<dyn FnOnce(bool)>,
+    ) {
+        let Some(webview) = self.webview().filter(|_| {
+            !self.parked.get()
+                && host.with_other_cookie_cleanup(app_view, request, &keep_host, || true)
+        }) else {
+            done(false);
+            return;
+        };
+        let completed = Rc::new(RefCell::new(Some(done)));
+        let returned = completed.clone();
+        let weak = Rc::downgrade(self);
+        let result = unsafe {
+            webview
+                .cast::<ICoreWebView2_2>()
+                .and_then(|webview| webview.CookieManager())
+                .and_then(|manager| {
+                    let deleting = manager.clone();
+                    manager.GetCookies(
+                        w!(""),
+                        &GetCookiesCompletedHandler::create(Box::new(move |status, list| {
+                            let Some(done) = returned.borrow_mut().take() else {
+                                return Ok(());
+                            };
+                            let candidates = status
+                                .and_then(|()| list.ok_or_else(|| Error::from(E_FAIL)))
+                                .and_then(|list| other_cookies(&list, &keep_host));
+                            let ok = weak
+                                .upgrade()
+                                .filter(|pane| !pane.parked.get() && pane.webview().is_some())
+                                .is_some_and(|_| {
+                                    let Ok(candidates) = candidates else {
+                                        return false;
+                                    };
+                                    host.with_other_cookie_cleanup(
+                                        app_view,
+                                        request,
+                                        &keep_host,
+                                        || {
+                                            candidates
+                                                .iter()
+                                                .all(|cookie| deleting.DeleteCookie(cookie).is_ok())
+                                        },
+                                    )
+                                });
+                            done(ok);
+                            Ok(())
+                        })),
+                    )
+                })
+        };
+        if result.is_err()
+            && let Some(done) = completed.borrow_mut().take()
+        {
+            done(false);
+        }
+    }
+
     pub fn clear_site_data(&self, keep_hosts: &[String]) {
         let Some(webview) = self.webview() else {
             return;
@@ -967,6 +1323,52 @@ impl Pane {
     }
 
     /// Runs a script and hands its JSON result to `done`.
+    pub(crate) fn read_script(
+        &self,
+        script: &str,
+        done: Box<dyn FnOnce(String, std::result::Result<String, String>)>,
+    ) {
+        let Some(webview) = self.webview().filter(|_| !self.parked.get()) else {
+            done(String::new(), Err("page unavailable".into()));
+            return;
+        };
+        let source = self.source().unwrap_or_default();
+        let generation = self.generation();
+        let weak = self.self_ref.borrow().clone();
+        let callback = Rc::new(RefCell::new(Some(done)));
+        let completion = callback.clone();
+        let expected = source.clone();
+        let result = unsafe {
+            webview.ExecuteScript(
+                &HSTRING::from(script),
+                &ExecuteScriptCompletedHandler::create(Box::new(move |status, result| {
+                    let Some(done) = completion.borrow_mut().take() else {
+                        return Ok(());
+                    };
+                    let valid = weak.upgrade().is_some_and(|pane| {
+                        !pane.parked.get()
+                            && pane.core().is_some()
+                            && pane.generation() == generation
+                            && pane.source().as_deref() == Some(expected.as_str())
+                    });
+                    let result =
+                        if valid && status.is_ok() && result.len() <= fp_core::draft::MAX_PLAIN {
+                            Ok(result)
+                        } else {
+                            Err("page changed or script failed".into())
+                        };
+                    done(expected, result);
+                    Ok(())
+                })),
+            )
+        };
+        if result.is_err()
+            && let Some(done) = callback.borrow_mut().take()
+        {
+            done(source, Err("script unavailable".into()));
+        }
+    }
+
     pub fn eval(&self, script: &str, done: Box<dyn FnOnce(String)>) {
         if let Some(webview) = self.webview() {
             unsafe {
@@ -1033,6 +1435,9 @@ impl Pane {
 
     /// Closing the controller ends the private profile with it: cookies, storage and cache of this pane go.
     pub fn close(&self) -> Result<()> {
+        if let Some(assets) = self.assets.borrow_mut().take() {
+            assets.close();
+        }
         let controller = self.controller.borrow_mut().take();
         let _ = self.webview.borrow_mut().take();
         match controller {
@@ -1046,4 +1451,292 @@ fn source_of(webview: &ICoreWebView2) -> Option<String> {
     let mut source = PWSTR::null();
     unsafe { webview.Source(&mut source).ok()? };
     Some(take_pwstr(source))
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+    use windows::Win32::System::Com::IStream;
+    use windows::core::{PCWSTR, Ref, implement};
+
+    #[implement(ICoreWebView2NavigationStartingEventArgs)]
+    struct BrokenNavigation {
+        cancelled: Rc<Cell<bool>>,
+    }
+
+    impl ICoreWebView2NavigationStartingEventArgs_Impl for BrokenNavigation_Impl {
+        fn Uri(&self, _: *mut PWSTR) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+        fn IsUserInitiated(&self, _: *mut BOOL) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+        fn IsRedirected(&self, _: *mut BOOL) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+        fn RequestHeaders(&self) -> Result<ICoreWebView2HttpRequestHeaders> {
+            Err(E_FAIL.into())
+        }
+        fn Cancel(&self, value: *mut BOOL) -> Result<()> {
+            unsafe {
+                *value = self.cancelled.get().into();
+            }
+            Ok(())
+        }
+        fn SetCancel(&self, value: BOOL) -> Result<()> {
+            self.cancelled.set(value.as_bool());
+            Ok(())
+        }
+        fn NavigationId(&self, _: *mut u64) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+    }
+
+    #[implement(ICoreWebView2WebResourceResponse)]
+    struct BlockedResponse;
+
+    impl ICoreWebView2WebResourceResponse_Impl for BlockedResponse_Impl {
+        fn Content(&self) -> Result<IStream> {
+            Err(E_FAIL.into())
+        }
+        fn SetContent(&self, _: Ref<IStream>) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+        fn Headers(&self) -> Result<ICoreWebView2HttpResponseHeaders> {
+            Err(E_FAIL.into())
+        }
+        fn StatusCode(&self, value: *mut i32) -> Result<()> {
+            unsafe {
+                *value = 403;
+            }
+            Ok(())
+        }
+        fn SetStatusCode(&self, _: i32) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+        fn ReasonPhrase(&self, _: *mut PWSTR) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+        fn SetReasonPhrase(&self, _: &PCWSTR) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+    }
+
+    #[implement(ICoreWebView2WebResourceRequestedEventArgs)]
+    struct BrokenResource {
+        response: Rc<RefCell<Option<ICoreWebView2WebResourceResponse>>>,
+    }
+
+    impl ICoreWebView2WebResourceRequestedEventArgs_Impl for BrokenResource_Impl {
+        fn Request(&self) -> Result<ICoreWebView2WebResourceRequest> {
+            Err(E_FAIL.into())
+        }
+        fn Response(&self) -> Result<ICoreWebView2WebResourceResponse> {
+            self.response
+                .borrow()
+                .clone()
+                .ok_or_else(|| E_POINTER.into())
+        }
+        fn SetResponse(&self, response: Ref<ICoreWebView2WebResourceResponse>) -> Result<()> {
+            *self.response.borrow_mut() = response.as_ref().cloned();
+            Ok(())
+        }
+        fn GetDeferral(&self) -> Result<ICoreWebView2Deferral> {
+            Err(E_FAIL.into())
+        }
+        fn ResourceContext(&self, _: *mut COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+    }
+
+    #[test]
+    fn navigation_getter_errors_remain_cancelled_and_only_explicit_allow_clears() {
+        let cancelled = Rc::new(Cell::new(false));
+        let args: ICoreWebView2NavigationStartingEventArgs = BrokenNavigation {
+            cancelled: cancelled.clone(),
+        }
+        .into();
+        assert!(
+            guard_navigation(&args, || {
+                let mut uri = PWSTR::null();
+                unsafe {
+                    args.Uri(&mut uri)?;
+                }
+                Ok(true)
+            })
+            .is_err()
+        );
+        assert!(cancelled.get());
+        guard_navigation(&args, || Ok(false)).unwrap();
+        assert!(cancelled.get());
+        guard_navigation(&args, || Ok(true)).unwrap();
+        assert!(!cancelled.get());
+    }
+
+    #[test]
+    fn resource_getter_errors_keep_403_and_only_explicit_allow_clears() {
+        let response = Rc::new(RefCell::new(None));
+        let args: ICoreWebView2WebResourceRequestedEventArgs = BrokenResource {
+            response: response.clone(),
+        }
+        .into();
+        let blocked: ICoreWebView2WebResourceResponse = BlockedResponse.into();
+        assert!(
+            guard_resource(&args, &blocked, || {
+                unsafe {
+                    args.Request()?;
+                }
+                Ok(true)
+            })
+            .is_err()
+        );
+        let mut status = 0;
+        unsafe {
+            args.Response().unwrap().StatusCode(&mut status).unwrap();
+        }
+        assert_eq!(status, 403);
+        guard_resource(&args, &blocked, || Ok(false)).unwrap();
+        assert!(response.borrow().is_some());
+        guard_resource(&args, &blocked, || Ok(true)).unwrap();
+        assert!(response.borrow().is_none());
+    }
+}
+
+fn navigation_failure(error: COREWEBVIEW2_WEB_ERROR_STATUS) -> (bool, bool, bool) {
+    let connection = matches!(
+        error,
+        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
+            | COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT
+            | COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT
+            | COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
+    );
+    let cancelled = error == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED;
+    let tls = matches!(
+        error,
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS
+    );
+    (connection, cancelled, tls)
+}
+
+#[cfg(test)]
+mod navigation_failure_tests {
+    use super::*;
+    #[test]
+    fn tls_cancellation_and_unknown_errors_never_offer_network_recovery() {
+        assert_eq!(
+            navigation_failure(COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT),
+            (true, false, false)
+        );
+        assert_eq!(
+            navigation_failure(COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID),
+            (false, false, true)
+        );
+        assert_eq!(
+            navigation_failure(COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED),
+            (false, true, false)
+        );
+        assert_eq!(
+            navigation_failure(COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN),
+            (false, false, false)
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_http_response_does_not_invite_vpn_recovery() {
+    assert_eq!(
+        navigation_failure(COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE),
+        (false, false, false)
+    );
+}
+
+#[cfg(test)]
+mod client_certificate_tests {
+    use super::*;
+    use windows::core::{Ref, implement};
+
+    #[implement(ICoreWebView2ClientCertificateRequestedEventArgs)]
+    struct BrokenRequest {
+        cancelled: Rc<Cell<bool>>,
+        handled: Rc<Cell<bool>>,
+    }
+    impl ICoreWebView2ClientCertificateRequestedEventArgs_Impl for BrokenRequest_Impl {
+        fn Host(&self, _: *mut PWSTR) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+        fn Port(&self, _: *mut i32) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+        fn IsProxy(&self, _: *mut BOOL) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+        fn AllowedCertificateAuthorities(&self) -> Result<ICoreWebView2StringCollection> {
+            Err(E_FAIL.into())
+        }
+        fn MutuallyTrustedCertificates(&self) -> Result<ICoreWebView2ClientCertificateCollection> {
+            Err(E_FAIL.into())
+        }
+        fn SelectedCertificate(&self) -> Result<ICoreWebView2ClientCertificate> {
+            Err(E_FAIL.into())
+        }
+        fn SetSelectedCertificate(&self, _: Ref<ICoreWebView2ClientCertificate>) -> Result<()> {
+            Err(E_FAIL.into())
+        }
+        fn Cancel(&self, value: *mut BOOL) -> Result<()> {
+            unsafe {
+                value.write(self.cancelled.get().into());
+            }
+            Ok(())
+        }
+        fn SetCancel(&self, value: BOOL) -> Result<()> {
+            self.cancelled.set(value.as_bool());
+            Ok(())
+        }
+        fn Handled(&self, value: *mut BOOL) -> Result<()> {
+            unsafe {
+                value.write(self.handled.get().into());
+            }
+            Ok(())
+        }
+        fn SetHandled(&self, value: BOOL) -> Result<()> {
+            self.handled.set(value.as_bool());
+            Ok(())
+        }
+        fn GetDeferral(&self) -> Result<ICoreWebView2Deferral> {
+            Err(E_FAIL.into())
+        }
+    }
+
+    #[test]
+    fn getter_failure_and_missing_identity_never_show_personal_certificate_picker() {
+        let cancelled = Rc::new(Cell::new(false));
+        let handled = Rc::new(Cell::new(false));
+        let args: ICoreWebView2ClientCertificateRequestedEventArgs = BrokenRequest {
+            cancelled: cancelled.clone(),
+            handled: handled.clone(),
+        }
+        .into();
+        assert!(
+            guard_client_certificate(&args, || {
+                unsafe {
+                    args.Host(&mut PWSTR::null())?;
+                }
+                Ok(None)
+            })
+            .is_err()
+        );
+        assert!(cancelled.get() && handled.get());
+        cancelled.set(false);
+        handled.set(false);
+        guard_client_certificate(&args, || Ok(None)).unwrap();
+        assert!(cancelled.get() && handled.get());
+    }
 }

@@ -260,7 +260,6 @@ struct Shared {
     teacher: Arc<TeacherAllowed>,
     vpn: Arc<VpnFront>,
     hidden_apps: Arc<HiddenApps>,
-    self_keys: Arc<AtomicU64>,
     locked: AtomicBool,
     allow_copy_paste: AtomicBool,
     machine_policy: AtomicBool,
@@ -319,7 +318,6 @@ impl Lockdown {
             teacher: Arc::new(TeacherAllowed::default()),
             vpn: Arc::new(VpnFront::new()),
             hidden_apps: Arc::new(HiddenApps::new()),
-            self_keys: Arc::new(AtomicU64::new(0)),
             locked: AtomicBool::new(false),
             allow_copy_paste: AtomicBool::new(false),
             machine_policy: AtomicBool::new(false),
@@ -467,7 +465,6 @@ impl Lockdown {
         s.allow_copy_paste
             .store(options.allow_copy_paste, Ordering::SeqCst);
         s.tap_reinstall_reported.store(false, Ordering::SeqCst);
-        s.self_keys.store(0, Ordering::SeqCst);
         s.next_wake_ms.store(0, Ordering::SeqCst);
         // Until the first check cycle finishes (it runs on its own thread) the beat must not
         // carry an empty or previous-lock summary: say "pending" and count it as blocking.
@@ -550,7 +547,6 @@ impl Lockdown {
                 explorer_present: !separate,
                 passive: false,
             },
-            self_keys: s.self_keys.clone(),
             sweep_soon,
         })
         .with_workers(s.workers.clone());
@@ -664,6 +660,15 @@ impl Lockdown {
             .apps_in_the_way(&self.shared.teacher.current())
     }
 
+    pub fn preflight_apps(&self) -> crate::process_guard::PreflightApps {
+        crate::process_guard::preflight_apps(
+            &self
+                .shared
+                .process_guard()
+                .scan(&self.shared.teacher.current()),
+        )
+    }
+
     /// The page's "quitApps" before the lock: close what the lock would close, politely, then
     /// (DKU only) by force; returns the friendly names still alive after `total`.
     pub fn quit_apps(&self, total: Duration) -> Vec<String> {
@@ -716,7 +721,6 @@ impl Lockdown {
                 explorer_present: !s.ports.exam_desktop.is_current_process_on_exam_desktop(),
                 passive: true,
             },
-            self_keys: Arc::new(AtomicU64::new(0)),
             sweep_soon: Arc::new(AtomicBool::new(false)),
         })
         .with_workers(s.workers.clone());
@@ -1253,8 +1257,7 @@ impl Shared {
                 .mouse_lock()
                 .as_ref()
                 .map_or(0, |m| m.synthetic_count());
-            let own = self.self_keys.load(Ordering::SeqCst);
-            let synthetic = keyboard_synthetic.saturating_sub(own).saturating_add(mouse);
+            let synthetic = keyboard_synthetic.saturating_add(mouse);
             if synthetic > state.last_synthetic {
                 state.last_synthetic = synthetic;
                 self.event(
@@ -1993,13 +1996,11 @@ mod tests {
         let r = rig(false, false);
         r.lock.lock(OPTS).unwrap();
         after_first_check(&r);
-        // the shell guard sent one Esc itself: the hook counted it, the lock discounts it
-        r.lock.shared.self_keys.fetch_add(1, Ordering::SeqCst);
-        r.kb.lock().unwrap().synthetic = 1;
+        r.kb.lock().unwrap().synthetic = 0;
         r.lock.request_check();
         thread::sleep(Duration::from_millis(300));
         assert!(r.events.of(events::SYNTHETIC_INPUT).is_empty());
-        r.kb.lock().unwrap().synthetic = 3;
+        r.kb.lock().unwrap().synthetic = 2;
         r.mouse.store(2, Ordering::SeqCst);
         r.lock.request_check();
         wait_for("synthetic event", || {

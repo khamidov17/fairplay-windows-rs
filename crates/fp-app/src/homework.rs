@@ -31,6 +31,7 @@ pub(crate) const CLOSE_BUTTON: &str = "close_homework";
 
 /// Windows Hello (or the Windows sign-in prompt) and the protected token store, from the host.
 pub trait RememberDevice: Send + Sync {
+    fn cancel(&self);
     /// The PC can show Windows Hello or the sign-in prompt.
     fn can_gate(&self) -> bool;
     /// The protected store works.
@@ -107,6 +108,21 @@ impl App {
             device: device.clone(),
             logic: HomeworkRemember::new(DeviceStore(device), move || gate.can_gate()),
         });
+        self.homework_refresh_remember(false);
+    }
+
+    pub(crate) fn homework_cancel_work(&self) {
+        if let Some(remember) = &self.homework.remember {
+            remember.device.cancel();
+        }
+    }
+
+    pub(crate) fn homework_refresh_remember(&mut self, send: bool) {
+        let value = self.homework_remember_state();
+        self.srv.session.set_homework_remember(Some(value));
+        if send && self.srv.view.is_some() {
+            self.server_send(self.srv.session.state_message());
+        }
     }
 
     /// The `homeworkRemember` value of the exam page's state message (never the token).
@@ -130,6 +146,7 @@ impl App {
 
     pub(crate) fn homework_event(&mut self, event: &Event) {
         match event {
+            Event::RememberAvailabilityChanged => self.homework_refresh_remember(true),
             Event::Toolbar(ToolbarAction::Button(id))
                 if id == CLOSE_BUTTON && self.homework.view.is_some() =>
             {
@@ -303,6 +320,7 @@ impl App {
                 if let Some(r) = self.homework.remember.as_mut() {
                     r.logic.forget();
                 }
+                self.homework_refresh_remember(true);
             }
             actions::REMEMBER_UNLOCK => self.remember_unlock(),
             _ => {}
@@ -366,6 +384,7 @@ impl App {
             None => false,
         };
         self.send_to_exam_page(&HomeworkRemember::<DeviceStore>::save_result(saved));
+        self.homework_refresh_remember(true);
     }
 
     fn remember_unlock(&mut self) {

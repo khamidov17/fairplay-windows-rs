@@ -192,6 +192,7 @@ class FlowFixture(shared.Fixture):
         super().run()
         self.update_fetches, self.tamper = [], False
         self.connect_switch()
+        self.site_declared_exam()
         self.native_exit_flows()
         self.native_release_flows()
         self.generic_flows()
@@ -200,6 +201,72 @@ class FlowFixture(shared.Fixture):
         return self.results
 
     # ------------------------------------------------------------------ 3. Connect v2 per-exam switch (real coordinator)
+    def site_declared_exam(self):
+        key, page = "/site-exam/e2e_student", "/student/participation"
+        start, end = int(time.time()) - 60, int(time.time()) + 600
+        def challenge(until):
+            doc = {"k": self.kid, "e": key, "n": shared.b64(secrets.token_bytes(16)), "t": int(time.time()), "o": self.origin, "p": page, "s": 1, "b": start, "u": until}
+            payload = shared.b64(json.dumps(doc, separators=(",", ":")).encode())
+            return "fpx1." + payload + "." + shared.mac(shared.derive(self.secret, b"fairplay-connect v2 exam challenge"), "v2-challenge\n" + payload)
+        driver = self.connect_driver()
+        request = driver.call("create", page=self.origin + page, challenge=challenge(end), wall_ms=self.ts(), now_ms=0)["request"]
+        status, created, _ = self.real(request)
+        self.check("site-declared challenge creates an attempt without a teacher switch", status == 201)
+        self.check("site-declared attempt uses the student's own signed end", created["deadline"] == end)
+        driver.call("reply", id=request["id"], status=status, body=created, now_ms=0, wall_seconds=int(time.time()))
+        driver.call("lock", now_ms=0)
+        request = driver.call("ticket", wall_ms=self.ts(), now_ms=0)["request"]
+        status, ticket, _ = self.real(request)
+        url = driver.call("reply", id=request["id"], status=status, body=ticket, now_ms=0, wall_seconds=int(time.time()))["load"]
+        self.check("site-declared ticket returns to the requested page rather than synthetic exam key", urllib.parse.urlsplit(url).path == page)
+        value = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["fp_ticket"][0]
+        ref = shared.b64(hashlib.sha256(key.encode()).digest())[:22]
+        status, redeemed = self.site_call("redeem", {"ticket": value, "exam": ref})
+        self.check("site-declared ticket redeems for the synthetic exam reference", status == 200)
+        session = {"session": redeemed["session"], "exam": ref}
+        self.check("site-declared exam progress is recorded", self.site_call("progress", session)[0] == 200)
+        later = end + 1800
+        status, extension = self.site_call("extend", {**session, "end": datetime.fromtimestamp(later, timezone.utc).isoformat()})
+        self.check("site extra time extends an open attempt", status == 200 and extension["extended"])
+        request = driver.call("poll", wall_ms=self.ts(), now_ms=6000)["request"]
+        status, state, _ = self.real(request)
+        result = driver.call("reply", id=request["id"], status=status, body=state, now_ms=6000, wall_seconds=int(time.time()))
+        self.check("Rust consumes the signed extended deadline and retains the progressed lock", state["deadline"] == later and state["state"] == "progress" and not result.get("release") and driver.call("inspect", now_ms=6000)["phase"] == "Locked")
+        status, shorter = self.site_call("extend", {**session, "end": datetime.fromtimestamp(end, timezone.utc).isoformat()})
+        self.check("a shorter site extension never shortens the existing deadline", status == 200 and not shorter["extended"] and shorter["deadline"] == extension["deadline"])
+        status, capped = self.site_call("extend", {**session, "end": datetime.fromtimestamp(start + 7 * 86400, timezone.utc).isoformat()})
+        started_at, stored_deadline = self.sql("SELECT started_at, deadline_at FROM connect_device_attempts WHERE id = ?", (created["attempt_id"],))[0]
+        started_at = datetime.fromisoformat(started_at).replace(tzinfo=timezone.utc)
+        stored_deadline = datetime.fromisoformat(stored_deadline).replace(tzinfo=timezone.utc)
+        capped_deadline = datetime.fromisoformat(capped["deadline"].replace("Z", "+00:00"))
+        wire_deadline = stored_deadline.replace(microsecond=(stored_deadline.microsecond // 1000) * 1000)
+        self.check("site extra time is exactly capped at twenty-four hours from persisted attempt start", status == 200 and capped["extended"] and stored_deadline == started_at + timedelta(hours=24) and capped_deadline == wire_deadline)
+        teacher = self.teacher_headers()
+        status, catalog, _ = self.request("/api/connect/exams", headers=teacher)
+        exam = next(exam for exam in catalog["exams"] if exam["site_origin"] == self.origin and exam["key"] == key)
+        status, _, _ = self.request(f"/api/connect/exams/{exam['id']}", {"protected": False}, teacher, method="PATCH")
+        self.check("teacher API refuses overriding a site-declared exam", status == 409)
+        status, _ = self.site_call("submitted", {**session, "source": "site", "event_id": secrets.token_hex(16), "at": datetime.now(timezone.utc).isoformat()})
+        self.check("the site's authoritative hand-in is accepted", status == 200)
+        request = driver.call("poll", wall_ms=self.ts(), now_ms=12000)["request"]
+        status, state, _ = self.real(request)
+        result = driver.call("reply", id=request["id"], status=status, body=state, now_ms=12000, wall_seconds=int(time.time()))
+        self.check("signed site hand-in releases the same attempt", status == 200 and state["state"] == "submitted" and result.get("release", {}).get("attempt_id") == created["attempt_id"])
+        driver.call("released")
+        status, ended = self.site_call("extend", {**session, "end": datetime.fromtimestamp(start + 14 * 86400, timezone.utc).isoformat()})
+        ended_state, ended_deadline = self.sql("SELECT state, deadline_at FROM connect_device_attempts WHERE id = ?", (created["attempt_id"],))[0]
+        self.check("extra time never reopens a submitted attempt or changes its persisted deadline", status == 200 and not ended["extended"] and ended["deadline"] == capped["deadline"] and ended_state == "submitted" and datetime.fromisoformat(ended_deadline).replace(tzinfo=timezone.utc) == stored_deadline)
+        request = driver.call("create", page=self.origin + page, challenge=challenge(later), wall_ms=self.ts(), now_ms=13000)["request"]
+        status, reopened, _ = self.real(request)
+        self.check("site reopening creates a distinct reentry attempt", status == 201 and reopened["reentry"] and reopened["attempt_id"] != created["attempt_id"])
+        driver.call("reply", id=request["id"], status=status, body=reopened, now_ms=13000, wall_seconds=int(time.time()))
+        expired = self.connect_driver()
+        request = expired.call("create", page=self.origin + page, challenge=challenge(int(time.time()) - 1), wall_ms=self.ts(), now_ms=0)["request"]
+        status, refusal, _ = self.real(request)
+        self.check("an expired personal site window refuses before lock", status == 409 and refusal.get("code") == "exam_ended")
+        expired.call("reply", expected_error="InvalidReply", id=request["id"], status=status, body=refusal, now_ms=0, wall_seconds=int(time.time()))
+        self.check("expired site challenge leaves the Rust coordinator idle", expired.call("inspect", now_ms=0)["phase"] == "Idle")
+
     def connect_switch(self):
         # exam that is off: the server refuses creation with exam_off, the coordinator never reaches a lock
         self.discover("/e2e/off", protected=False)

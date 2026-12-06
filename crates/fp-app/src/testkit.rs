@@ -52,6 +52,10 @@ impl ManualClock {
             wall: Mutex::new(1_800_000_000_000),
         })
     }
+    #[cfg(feature = "headless-e2e")]
+    pub fn set_wall_ms(&self, now: i64) {
+        *self.wall.lock().unwrap() = now;
+    }
     pub fn advance(&self, by: Duration) {
         *self.mono.lock().unwrap() += by;
         *self.wall.lock().unwrap() += by.as_millis() as i64;
@@ -155,6 +159,8 @@ impl FakeTransport {
 }
 
 impl ApiTransport for FakeTransport {
+    fn cancel_all(&self) {}
+
     fn execute(&self, request: ApiRequest) -> Result<ApiResponse, NetFailure> {
         let mut net = self.0.lock().unwrap();
         net.log.push(Seen {
@@ -184,12 +190,18 @@ impl ApiTransport for FakeTransport {
 
 #[derive(Default)]
 pub struct LockLog {
+    pub vpn_client: Option<String>,
+    pub vpn_connected: bool,
+    pub vpn_active: Option<(u64, u64)>,
+    pub vpn_fail_launch: bool,
     pub calls: Vec<String>,
     pub locked: bool,
+    pub previewing: bool,
     pub fail_lock: bool,
     pub fail_lock_pending: bool,
     pub restore_pending: bool,
     pub apps: Vec<AppInWay>,
+    pub preflight: fp_lockdown::process_guard::PreflightApps,
     pub teacher: Vec<String>,
 }
 
@@ -206,6 +218,10 @@ impl FakeLock {
 }
 
 impl LockHost for FakeLock {
+    fn ensure_restore_run_once(&self) -> bool {
+        self.0.lock().unwrap().calls.push("restore_run_once".into());
+        true
+    }
     fn recover_on_start(&self) -> RecoverReport {
         let mut state = self.0.lock().unwrap();
         state.calls.push("recover_on_start".into());
@@ -236,7 +252,7 @@ impl LockHost for FakeLock {
     fn status(&self) -> LockStatus {
         LockStatus {
             locked: self.is_locked(),
-            previewing: false,
+            previewing: self.is_previewing(),
             summary: "vm=0,disp=1".into(),
             blocking: None,
             lock_mode: None,
@@ -256,6 +272,14 @@ impl LockHost for FakeLock {
     }
     fn apps_in_the_way(&self) -> Vec<AppInWay> {
         self.0.lock().unwrap().apps.clone()
+    }
+    fn preflight_apps(&self) -> fp_lockdown::process_guard::PreflightApps {
+        let log = self.0.lock().unwrap();
+        let mut result = log.preflight.clone();
+        result
+            .close
+            .extend(log.apps.iter().map(|app| app.name.clone()));
+        result
     }
     fn quit_apps(&self, _: Duration) -> Vec<String> {
         self.0.lock().unwrap().calls.push("quit_apps".into());
@@ -279,15 +303,56 @@ impl LockHost for FakeLock {
     fn check_summary(&self) -> String {
         "vm=0".into()
     }
-    fn clear_clipboard(&self) {}
+    fn clear_clipboard(&self) {
+        self.0.lock().unwrap().calls.push("clear_clipboard".into());
+    }
     fn set_reload_allowed(&self, _: bool, _: LockOptions) {}
     fn close_blocked_now(&self) {}
     fn start_preview(&self) -> bool {
+        let mut log = self.0.lock().unwrap();
+        if log.locked || log.previewing {
+            return false;
+        }
+        log.previewing = true;
+        log.calls.push("start_preview".into());
         true
     }
-    fn stop_preview(&self) {}
+    fn stop_preview(&self) {
+        let mut log = self.0.lock().unwrap();
+        log.previewing = false;
+        log.calls.push("stop_preview".into());
+    }
+    fn vpn_installed(&self) -> Option<String> {
+        self.0.lock().unwrap().vpn_client.clone()
+    }
+    fn vpn_connected(&self) -> bool {
+        self.0.lock().unwrap().vpn_connected
+    }
+    fn vpn_begin(&self, generation: u64, window: u64, _: Duration) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if !state.locked || state.vpn_active.is_some() {
+            return false;
+        }
+        state.vpn_active = Some((generation, window));
+        state.calls.push("vpn_begin".into());
+        true
+    }
+    fn vpn_launch(&self, generation: u64, window: u64) -> Result<String, String> {
+        let mut state = self.0.lock().unwrap();
+        state.calls.push("vpn_launch".into());
+        if state.vpn_fail_launch || state.vpn_active != Some((generation, window)) {
+            return Err("test launch refused".into());
+        }
+        state.vpn_client.clone().ok_or("test client absent".into())
+    }
+    fn vpn_end(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.vpn_active = None;
+        state.calls.push("vpn_end".into());
+    }
+
     fn is_previewing(&self) -> bool {
-        false
+        self.0.lock().unwrap().previewing
     }
 }
 
@@ -419,6 +484,10 @@ impl StateStore for MemState {
 }
 
 pub struct FakeSystem {
+    pub battery: Mutex<Option<fp_core::battery::Reading>>,
+    pub network: Mutex<Result<fp_core::network::NetworkSnapshot, String>>,
+    pub diagnostics: Mutex<DeviceDiagnostics>,
+    pub desktop_tests: std::sync::atomic::AtomicUsize,
     pub displays: Mutex<DisplayFacts>,
     pub process: Mutex<Option<SystemProcessIdentity>>,
 }
@@ -426,6 +495,23 @@ pub struct FakeSystem {
 impl Default for FakeSystem {
     fn default() -> Self {
         Self {
+            battery: Mutex::new(Some(fp_core::battery::Reading {
+                percent: 80,
+                charging: true,
+            })),
+            network: Mutex::new(Ok(
+                fp_core::network::NetworkSnapshot::from_adapters(&[]).unwrap()
+            )),
+            diagnostics: Mutex::new(DeviceDiagnostics {
+                windows: Some((10, 22631)),
+                vm: Ok(None),
+                ime: None,
+                vpn: None,
+                free_bytes: Some(1024 * 1024 * 1024),
+                plugged: true,
+                machine_policy: "test policy".into(),
+            }),
+            desktop_tests: std::sync::atomic::AtomicUsize::new(0),
             process: Mutex::new(Some(SystemProcessIdentity {
                 pid: 4242,
                 creation_ticks: 639006000000000000,
@@ -441,11 +527,28 @@ impl Default for FakeSystem {
 }
 
 impl SystemHost for FakeSystem {
+    fn local_day(&self) -> Option<String> {
+        Some("2026-12-06".into())
+    }
+    fn network_snapshot(&self) -> Result<fp_core::network::NetworkSnapshot, String> {
+        self.network.lock().unwrap().clone()
+    }
+
+    fn cancel_diagnostics(&self) {}
+
+    fn diagnostics(&self) -> DeviceDiagnostics {
+        self.diagnostics.lock().unwrap().clone()
+    }
+    fn exam_screen_test(&self) -> Option<(bool, String)> {
+        self.desktop_tests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some((true, String::new()))
+    }
     fn webview2_present(&self) -> bool {
         true
     }
-    fn battery_percent(&self) -> Option<u8> {
-        Some(80)
+    fn battery_reading(&self) -> Option<fp_core::battery::Reading> {
+        *self.battery.lock().unwrap()
     }
     fn displays(&self) -> DisplayFacts {
         *self.displays.lock().unwrap()
@@ -468,13 +571,17 @@ impl SystemHost for FakeSystem {
 
 #[derive(Default)]
 pub struct StoreData {
+    pub drafts: BTreeMap<String, fp_core::draft::Draft>,
+    pub fail_drafts: bool,
     pub pending: Vec<PendingLeave>,
     pub outbox: outbox::Snapshot,
     pub native: Option<NativeLockState>,
     pub fail_pending_write: bool,
     pub fail_native_read: bool,
+    pub fail_native_write: bool,
     pub fail_outbox_write: bool,
     pub fail_outbox_read: bool,
+    pub replace_outbox_on_next_store: Option<outbox::Snapshot>,
 }
 
 #[derive(Clone, Default)]
@@ -523,6 +630,9 @@ impl outbox::Store for OutboxHandle {
         if data.fail_outbox_write {
             return Err(outbox::Error::NotDurable);
         }
+        if let Some(snapshot) = data.replace_outbox_on_next_store.take() {
+            data.outbox = snapshot;
+        }
         if &data.outbox != expected {
             return Err(outbox::Error::Conflict);
         }
@@ -541,12 +651,41 @@ impl NativeLockStore for NativeHandle {
         }
     }
     fn save(&mut self, state: NativeLockState) -> Result<(), NativeStoreError> {
-        self.0.lock().unwrap().native = Some(state);
+        let mut data = self.0.lock().unwrap();
+        if data.fail_native_write {
+            return Err(NativeStoreError);
+        }
+        data.native = Some(state);
+        Ok(())
+    }
+}
+
+impl fp_core::draft::Store for MemStores {
+    fn load(&mut self, scope: &str, now_ms: i64) -> io::Result<Option<fp_core::draft::Draft>> {
+        let data = self.0.lock().unwrap();
+        if data.fail_drafts {
+            return Err(io::Error::other("draft failure"));
+        }
+        Ok(data
+            .drafts
+            .get(scope)
+            .filter(|d| d.valid_at(scope, now_ms))
+            .cloned())
+    }
+    fn save(&mut self, draft: &fp_core::draft::Draft) -> io::Result<()> {
+        let mut data = self.0.lock().unwrap();
+        if data.fail_drafts {
+            return Err(io::Error::other("draft failure"));
+        }
+        data.drafts.insert(draft.scope(), draft.clone());
         Ok(())
     }
 }
 
 impl Stores for MemStores {
+    fn drafts(&self) -> io::Result<Box<dyn fp_core::draft::Store>> {
+        Ok(Box::new(self.clone()))
+    }
     fn pending_leaves(&self) -> Result<Box<dyn PendingLeaveStore + Send>, io::Error> {
         Ok(Box::new(PendingHandle(self.0.clone())))
     }

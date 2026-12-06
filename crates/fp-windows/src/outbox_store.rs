@@ -26,6 +26,37 @@ impl WindowsOutboxStore {
         Ok(())
     }
 
+    pub fn record_watchdog_notice(
+        &mut self,
+        id: fp_core::watchdog_report::NoticeId,
+        event: fp_core::outbox::Event,
+        due: i64,
+    ) -> Result<Option<fp_core::outbox::Event>, Error> {
+        let _gate = FileGate::acquire(&self.coordination).map_err(|_| Error::Unavailable)?;
+        let current = self.read_locked()?;
+        let replacement = current.record_watchdog_notice(id, event, due)?;
+        if replacement != current {
+            self.write_locked(&replacement)?;
+        }
+        Ok(replacement.watchdog_event(id))
+    }
+
+    pub fn finish_watchdog_notice(
+        &mut self,
+        id: fp_core::watchdog_report::NoticeId,
+        event: &fp_core::outbox::Event,
+        delivered: bool,
+        now: i64,
+    ) -> Result<(), Error> {
+        let _gate = FileGate::acquire(&self.coordination).map_err(|_| Error::Unavailable)?;
+        let current = self.read_locked()?;
+        let replacement = current.finish_watchdog_notice(id, event, delivered, now)?;
+        if replacement != current {
+            self.write_locked(&replacement)?;
+        }
+        Ok(())
+    }
+
     pub fn open(path: PathBuf) -> Result<Self, Error> {
         let coordination = protected_file::prepare(&path).map_err(|_| Error::Unavailable)?;
         Ok(Self { path, coordination })

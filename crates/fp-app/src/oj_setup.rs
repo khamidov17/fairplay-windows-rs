@@ -58,11 +58,28 @@ impl App {
         let Some(signing) = self.cfg.native_trust().map(|t| *t.signing_public_key) else {
             return self.oj_refuse_start("This copy of FairPlay cannot start a DKU OJ exam.");
         };
-        let Some(identity) = self.oj.gateway.as_ref().and_then(|g| g.identity()) else {
+        let Some(gateway) = self.oj.gateway.clone() else {
             return self.oj_refuse_start(
                 "This copy of FairPlay has no DKU OJ identity, so it cannot start the exam.",
             );
         };
+        self.oj.starting = true;
+        self.notice("Preparing the DKU OJ device identity…", false);
+        let generation = self.lock_generation();
+        self.spawn(move || gateway.prepare(), move |app, result| {
+            if !app.oj.starting || app.oj.exam.is_some() || app.lock_held() || app.lock_generation() != generation { return; }
+            app.oj.starting = false;
+            match result {
+                Ok(identity) => app.oj_start_prepared(signing, identity),
+                Err(_) => app.oj_refuse_start("The DKU OJ device identity could not be prepared. Check the connection and try again."),
+            }
+        });
+    }
+
+    fn oj_start_prepared(&mut self, signing: [u8; 32], identity: OjIdentity) {
+        if !self.update_exam_allowed() {
+            return;
+        }
         let DisplayFacts {
             count,
             mirrored,
@@ -347,7 +364,7 @@ impl App {
         let start = policy.university().start().to_string();
         let failsafe = DeadlineFailsafe::new(&session);
         let signing = self.cfg.native_trust().map(|t| *t.signing_public_key);
-        let main = self.open_view(ViewKind::OjNative, ProfileKind::Private);
+        let main = self.open_view(ViewKind::OjNative, ProfileKind::University);
         let mut tabs = BTreeMap::new();
         tabs.insert(
             main,
@@ -356,7 +373,14 @@ impl App {
                 requested: Some(start.clone()),
             },
         );
+        let vpn_used = self
+            .oj_saved_state()
+            .filter(|saved| saved.lock_id == lock_id)
+            .map_or(0.0, |saved| saved.vpn_used);
         self.oj.exam = Some(Exam {
+            references: crate::oj_tabs::References::default(),
+            held_view: false,
+            vpn: crate::vpn::VpnState::new(vpn_used),
             session,
             policy,
             failsafe,
@@ -393,9 +417,49 @@ impl App {
                 url: start,
             },
         );
+        self.oj_vpn_init();
         self.oj_toolbar();
         self.oj_keeper_start();
         self.oj_schedule_first();
+        if unclean {
+            self.oj_prepare_resumed_identity();
+        }
+    }
+
+    fn oj_prepare_resumed_identity(&mut self) {
+        if !self.oj_owns_lock() {
+            return;
+        }
+        let Some(gateway) = self.oj.gateway.clone() else {
+            return;
+        };
+        let Some(exam) = self.oj.exam.as_ref() else {
+            return;
+        };
+        let lock_id = exam.lock_id.clone();
+        let generation = self.lock_generation();
+        self.spawn(move || gateway.prepare(), move |app, result| {
+            if !app.oj_owns_lock() || app.lock_generation() != generation || app.oj.exam.as_ref().is_none_or(|exam| exam.lock_id != lock_id) { return; }
+            match result {
+                Ok(identity) => {
+                    let Some(exam) = app.oj.exam.as_mut() else { return; };
+                    if exam.identity.as_ref().is_some_and(|previous| previous.fingerprint != identity.fingerprint || previous.policy_key != identity.policy_key) {
+                        app.oj_status("The native identity changed. Your PC stays locked; contact your instructor.".into(), true);
+                        return;
+                    }
+                    exam.identity = Some(identity);
+                    let view = exam.main;
+                    if !exam.session.on_hold() && !exam.held_view { app.view_command(view, UiCommand::Reload { view }); }
+                    app.oj_poll_soon();
+                }
+                Err(_) => {
+                    app.oj_status("The DKU OJ identity or connection could not be restored yet. This PC stays locked; retrying…".into(), true);
+                    app.after(Duration::from_secs(30), move |app| {
+                        if app.lock_generation() == generation && app.oj.exam.as_ref().is_some_and(|exam| exam.lock_id == lock_id) { app.oj_prepare_resumed_identity(); }
+                    });
+                }
+            }
+        });
     }
 
     // ---- crash relock ----

@@ -99,7 +99,8 @@ pub fn data_lost(before: &DataInventory, after: &DataInventory) -> Vec<String> {
         .filter(|(name, hash)| {
             let volatile = name.starts_with("logs/")
                 || name.as_str() == "update-answer.json"
-                || name.as_str() == "crash.log";
+                || name.as_str() == "crash.log"
+                || name.as_str() == MIGRATION_RECORD;
             !volatile && after.0.get(*name) != Some(*hash)
         })
         .map(|(name, _)| name.clone())

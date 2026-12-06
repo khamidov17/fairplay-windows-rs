@@ -85,6 +85,25 @@ fn initial_verified_creation_deadline_survives_all_poll_failures() {
 }
 
 #[test]
+fn a_signed_site_extension_replaces_the_old_deadline_and_still_expires_offline() {
+    let mut run = ExamRun::new(
+        time(100),
+        Some((status(ExamState::Progress, None, 1020, 1000), time(100))),
+    );
+    run.receive(
+        StateReply::Signed(status(ExamState::Progress, None, 1060, 1010)),
+        time(110),
+    );
+    assert_eq!(run.decision(time(120)), ExitDecision::Refuse(REFUSAL));
+    run.receive(StateReply::Unreachable, time(121));
+    assert_eq!(run.decision(time(159)), ExitDecision::Refuse(REFUSAL));
+    assert_eq!(
+        run.decision(time(160)),
+        ExitDecision::Unlock(EndReason::TimeLimit)
+    );
+}
+
+#[test]
 fn signed_endings_take_priority_over_offline_and_deadline() {
     for (state, reason, expected) in [
         (ExamState::Submitted, None, EndReason::Submitted),

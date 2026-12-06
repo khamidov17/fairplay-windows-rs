@@ -76,6 +76,8 @@ struct Entry {
     auth: u8,
     #[serde(default, skip_serializing_if = "is_false")]
     legacy_kill: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watchdog: Option<crate::watchdog_report::NoticeId>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -94,6 +96,8 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_watchdog_owner: Option<crate::recovery::Owner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_watchdog_missing: Option<crate::watchdog_report::NoticeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_recovered_marker: Option<[u8; 32]>,
 }
 
@@ -106,6 +110,7 @@ impl Default for Snapshot {
             entries: Vec::new(),
             imports: Vec::new(),
             last_watchdog_owner: None,
+            last_watchdog_missing: None,
             last_recovered_marker: None,
         }
     }
@@ -140,6 +145,9 @@ impl Snapshot {
             || !(0..=MAX_TIME).contains(&self.retry_not_before)
             || self.entries.len() > MAX_ENTRIES
             || !migration::valid_imports(&self.imports)
+            || self
+                .last_watchdog_missing
+                .is_some_and(|id| !id.valid() || id.episode == 0)
             || self.last_watchdog_owner.is_some_and(|owner| {
                 owner.pid == 0 || owner.creation_filetime == 0 || owner.generation == 0
             })
@@ -147,10 +155,14 @@ impl Snapshot {
             return Err(Error::InvalidData);
         }
         let mut previous = 0;
+        let mut notices = Vec::new();
         for entry in &self.entries {
             if entry.id <= previous
                 || entry.id >= self.next_id
                 || !entry.event.valid()
+                || entry.watchdog.is_some_and(|id| {
+                    !id.valid() || id.kind() != entry.event.kind || !entry.legacy_kill
+                })
                 || entry.count == 0
                 || entry.auth >= MAX_AUTH_ATTEMPTS
                 || !(0..=MAX_TIME).contains(&entry.due)
@@ -158,6 +170,12 @@ impl Snapshot {
                     > MAX_ENTRY_BYTES
             {
                 return Err(Error::InvalidData);
+            }
+            if let Some(id) = entry.watchdog {
+                if notices.contains(&id) {
+                    return Err(Error::InvalidData);
+                }
+                notices.push(id);
             }
             previous = entry.id;
         }
@@ -169,33 +187,99 @@ impl Snapshot {
         owner: crate::recovery::Owner,
         event: Event,
     ) -> Result<Self, Error> {
+        self.record_watchdog_notice(crate::watchdog_report::NoticeId::killed(owner), event, 0)
+    }
+
+    pub fn watchdog_missing_episode(&self, owner: crate::recovery::Owner) -> u64 {
+        self.last_watchdog_missing
+            .filter(|id| id.owner == owner)
+            .map_or(0, |id| id.episode)
+    }
+
+    pub fn watchdog_event(&self, id: crate::watchdog_report::NoticeId) -> Option<Event> {
+        self.entries
+            .iter()
+            .find(|entry| entry.watchdog == Some(id))
+            .map(|entry| entry.event.clone())
+    }
+
+    pub fn record_watchdog_notice(
+        &self,
+        id: crate::watchdog_report::NoticeId,
+        event: Event,
+        due: i64,
+    ) -> Result<Self, Error> {
         self.validate()?;
-        if owner.pid == 0
-            || owner.creation_filetime == 0
-            || owner.generation == 0
-            || event.kind != crate::watchdog_report::KILLED_KIND
+        if !id.valid()
+            || event.kind != id.kind()
             || !event.valid()
+            || !(0..=MAX_TIME).contains(&due)
         {
             return Err(Error::InvalidData);
         }
-        if self.last_watchdog_owner == Some(owner) {
+        if (id.episode == 0 && self.last_watchdog_owner == Some(id.owner))
+            || (id.episode != 0 && self.watchdog_missing_episode(id.owner) >= id.episode)
+        {
+            if id.episode != 0
+                && self
+                    .watchdog_event(id)
+                    .is_some_and(|existing| existing != event)
+            {
+                return Err(Error::Conflict);
+            }
             return Ok(self.clone());
         }
         if self.entries.len() == MAX_ENTRIES {
             return Err(Error::Busy);
         }
         let mut replacement = self.clone();
-        let id = replacement.next_id;
-        replacement.next_id = id.checked_add(1).ok_or(Error::InvalidData)?;
+        let entry_id = replacement.next_id;
+        replacement.next_id = entry_id.checked_add(1).ok_or(Error::InvalidData)?;
         replacement.entries.push(Entry {
-            id,
+            id: entry_id,
             event,
             count: 1,
-            due: 0,
+            due,
             auth: 0,
             legacy_kill: true,
+            watchdog: Some(id),
         });
-        replacement.last_watchdog_owner = Some(owner);
+        if id.episode == 0 {
+            replacement.last_watchdog_owner = Some(id.owner);
+        } else {
+            replacement.last_watchdog_missing = Some(id);
+        }
+        replacement.validate()?;
+        Ok(replacement)
+    }
+
+    pub fn finish_watchdog_notice(
+        &self,
+        id: crate::watchdog_report::NoticeId,
+        event: &Event,
+        delivered: bool,
+        now: i64,
+    ) -> Result<Self, Error> {
+        self.validate()?;
+        if !id.valid() || !(0..=MAX_TIME).contains(&now) {
+            return Err(Error::InvalidData);
+        }
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.watchdog == Some(id))
+        else {
+            return Ok(self.clone());
+        };
+        if self.entries[index].event != *event {
+            return Err(Error::Conflict);
+        }
+        let mut replacement = self.clone();
+        if delivered {
+            replacement.entries.remove(index);
+        } else {
+            replacement.entries[index].due = now;
+        }
         replacement.validate()?;
         Ok(replacement)
     }
@@ -228,6 +312,7 @@ impl Snapshot {
             due: now,
             auth: 0,
             legacy_kill: false,
+            watchdog: None,
         });
         replacement.last_recovered_marker = Some(digest);
         replacement.validate()?;
@@ -366,6 +451,26 @@ impl<S: Store> Outbox<S> {
         Ok(())
     }
 
+    pub fn refresh(&mut self) -> Result<(), Error> {
+        let snapshot = self.store.load()?;
+        snapshot.validate()?;
+        if let Some((_, ids)) = &self.flight {
+            for id in ids {
+                let previous = self.snapshot.entries.iter().find(|entry| entry.id == *id);
+                let current = snapshot.entries.iter().find(|entry| entry.id == *id);
+                if previous.is_none() || previous != current {
+                    self.uncertain = true;
+                    return Err(Error::Conflict);
+                }
+            }
+        }
+        self.split
+            .retain(|id| snapshot.entries.iter().any(|entry| entry.id == *id));
+        self.snapshot = snapshot;
+        self.uncertain = false;
+        Ok(())
+    }
+
     fn ready(&self, now: i64) -> Result<(), Error> {
         if self.uncertain {
             return Err(Error::ReloadRequired);
@@ -435,6 +540,7 @@ impl<S: Store> Outbox<S> {
             due,
             auth: 0,
             legacy_kill: false,
+            watchdog: None,
         });
         let mut discarded = 0;
         if replacement.entries.len() > MAX_ENTRIES {
@@ -446,7 +552,7 @@ impl<S: Store> Outbox<S> {
                     replacement
                         .entries
                         .iter()
-                        .position(|entry| !in_flight(entry.id))
+                        .position(|entry| entry.watchdog.is_none() && !in_flight(entry.id))
                 })
                 .ok_or(Error::Busy)?;
             replacement.entries.remove(victim);
@@ -517,6 +623,7 @@ impl<S: Store> Outbox<S> {
         now: i64,
         mut current_token: impl FnMut(&str) -> Option<String>,
     ) -> Result<Outcome, Error> {
+        self.refresh()?;
         self.ready(now)?;
         if !Arc::ptr_eq(&self.owner, &request.owner)
             || self

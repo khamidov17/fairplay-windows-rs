@@ -72,6 +72,45 @@ impl ConnectState {
     }
 }
 
+fn create_failure_text(status: Option<u16>, body: &[u8]) -> &'static str {
+    if status == Some(429) {
+        return "FairPlay is busy right now. Try again in a moment. Your PC is not locked.";
+    }
+    if status.is_none() {
+        return "FairPlay could not be reached, so the exam did not start. Your PC is not locked.";
+    }
+    let body = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let field = |name| {
+        body.as_ref()
+            .and_then(|body| body.get(name))
+            .and_then(|value| value.as_str())
+    };
+    if field("code") == Some("exam_off")
+        || field("detail") == Some("FairPlay is off for this exam")
+        || field("error") == Some("exam_off")
+    {
+        return "FairPlay is off for this exam. Your PC is not locked.";
+    }
+    if field("code") == Some("exam_ended")
+        || field("detail") == Some("This exam has ended")
+        || field("error") == Some("exam_ended")
+    {
+        return "This exam has ended. Your PC is not locked.";
+    }
+    match status {
+        Some(410) => {
+            "This exam page expired. Reload the page and try again. Your PC is not locked."
+        }
+        Some(409) => {
+            "This exam page was already used, or the page is not an exam. Reload the page and try again. Your PC is not locked."
+        }
+        Some(401 | 403 | 422) => {
+            "FairPlay could not check this exam page. Reload it and try again. Your PC is not locked."
+        }
+        _ => "FairPlay could not start this exam. Try again. Your PC is not locked.",
+    }
+}
+
 impl App {
     fn connect_session(&mut self) -> Result<&mut Session, SessionError> {
         if self.connect.session.is_none() {
@@ -308,13 +347,7 @@ impl App {
             }
             RequestKind::Create => {
                 if session.complete_create(&request, status, body, now).is_err() {
-                    let problem = serde_json::from_slice::<serde_json::Value>(body).ok()
-                        .and_then(|body| body.get("error").or_else(|| body.get("detail")).and_then(|value| value.as_str()).map(str::to_owned));
-                    self.connect_start_failed(match problem.as_deref() {
-                        Some("exam_off" | "FairPlay is off for this exam") => "FairPlay protection is not enabled for this exam. Ask your teacher to enable it.",
-                        Some("exam_ended" | "This exam has ended") => "This exam has ended.",
-                        _ => "FairPlay could not start this exam. Try again.",
-                    });
+                    self.connect_start_failed(create_failure_text(status, body));
                     return;
                 }
                 self.connect_lock();

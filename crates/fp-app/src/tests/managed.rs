@@ -380,6 +380,7 @@ fn server_main_document_resources_load_only_in_the_current_allowed_phase() {
     let mut rig = Rig::new();
     let view = page(&mut rig);
     let resource = |url: &str| Query::Resource {
+        method: Some("GET".into()),
         url: url.into(),
         kind: ResourceKind::Document,
         source: format!("{SERVER}/student"),
@@ -456,7 +457,9 @@ fn prelock_is_restore_only_and_promotion_arms_exam_restart() {
     let view = page(&mut rig);
     message(&mut rig, view, json!({"action":"prelock"}));
     assert_eq!(rig.helper.0.lock().unwrap().armed, 0);
+    assert_eq!(rig.lock.count("restore_run_once"), 1);
     lock(&mut rig, view);
+    assert!(rig.lock.count("restore_run_once") >= 2);
     assert_eq!(rig.helper.0.lock().unwrap().armed, 1);
     assert_eq!(rig.helper.0.lock().unwrap().native_armed, 0);
 }
@@ -579,6 +582,170 @@ fn a_permanently_refused_outbox_record_does_not_stall_the_next_ready_attempt() {
     assert!(sent[0].endpoint.contains("refused-attempt"));
     assert!(sent[1].endpoint.contains("ready-attempt"));
     assert_eq!(rig.app.srv.outbox.as_ref().unwrap().pending(), 0);
+}
+
+fn external_event(rig: &Rig, detail: &str) {
+    use crate::ports::{BoxedOutbox, Clock, Stores};
+    let mut writer =
+        fp_core::outbox::Outbox::open(BoxedOutbox(rig.stores.outbox().unwrap())).unwrap();
+    writer
+        .enqueue(
+            fp_core::outbox::Event {
+                attempt_id: ATTEMPT.into(),
+                token: "event-token".into(),
+                session: Some(SESSION.into()),
+                kind: "focus_lost".into(),
+                detail: detail.into(),
+                client_time: "2026-12-06T00:00:00Z".into(),
+            },
+            rig.clock.wall_ms(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn an_idle_outbox_discovers_events_written_by_another_process() {
+    let mut rig = Rig::new();
+    rig.net.when("/events", |_| reply(200, json!({})));
+    assert_eq!(rig.app.srv.outbox.as_ref().unwrap().pending(), 0);
+    external_event(&rig, "helper event");
+    rig.send(Event::Tick);
+    assert_eq!(rig.net.seen_to("/events").len(), 1);
+    assert_eq!(rig.stores.0.lock().unwrap().outbox.pending(), 0);
+}
+
+#[test]
+fn concurrent_event_append_preserves_the_original_inflight_response_and_new_events() {
+    let mut rig = Rig::new();
+    rig.net.when("/events", |_| reply(200, json!({})));
+    rig.app.server_enqueue(
+        ATTEMPT.into(),
+        "event-token".into(),
+        Some(SESSION.into()),
+        "focus_lost",
+        "original",
+        "2026-12-06T00:00:00Z",
+    );
+    let job = rig.app.take_jobs().pop().unwrap();
+    assert!(rig.app.srv.outbox_busy);
+    external_event(&rig, "concurrent helper");
+    rig.app.server_enqueue(
+        ATTEMPT.into(),
+        "event-token".into(),
+        Some(SESSION.into()),
+        "focus_lost",
+        "concurrent host",
+        "2026-12-06T00:00:00Z",
+    );
+    rig.app.job_done(job.run());
+    rig.pump();
+    let sent = rig.net.seen_to("/events");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].json()["events"][0]["detail"], "original");
+    assert_eq!(sent[1].json()["events"][0]["detail"], "concurrent helper");
+    assert_eq!(sent[1].json()["events"][1]["detail"], "concurrent host");
+    assert_eq!(rig.stores.0.lock().unwrap().outbox.pending(), 0);
+}
+
+#[test]
+fn completed_external_delivery_cannot_drop_a_new_event_while_the_old_request_finishes() {
+    use crate::ports::{BoxedOutbox, Clock, Stores};
+    let mut rig = Rig::new();
+    rig.net.when("/events", |_| reply(200, json!({})));
+    rig.app.server_enqueue(
+        ATTEMPT.into(),
+        "event-token".into(),
+        Some(SESSION.into()),
+        "focus_lost",
+        "old",
+        "2026-12-06T00:00:00Z",
+    );
+    let old_job = rig.app.take_jobs().pop().unwrap();
+    let mut external =
+        fp_core::outbox::Outbox::open(BoxedOutbox(rig.stores.outbox().unwrap())).unwrap();
+    let now = rig.clock.wall_ms();
+    let request = external.next_request(now).unwrap().unwrap();
+    external
+        .complete(request, Some(200), None, now, |_| None)
+        .unwrap();
+    rig.app.server_enqueue(
+        ATTEMPT.into(),
+        "event-token".into(),
+        Some(SESSION.into()),
+        "focus_lost",
+        "new",
+        "2026-12-06T00:00:00Z",
+    );
+    assert_eq!(rig.stores.0.lock().unwrap().outbox.pending(), 1);
+    assert!(rig.app.srv.outbox_busy);
+    assert!(rig.app.take_jobs().is_empty());
+    rig.app.job_done(old_job.run());
+    rig.send(Event::Tick);
+    let sent = rig.net.seen_to("/events");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].json()["events"][0]["detail"], "new");
+    assert_eq!(rig.stores.0.lock().unwrap().outbox.pending(), 0);
+}
+
+#[test]
+fn refreshing_the_outbox_keeps_per_record_retry_after_batch_refusal() {
+    let mut rig = Rig::new();
+    rig.net.when("/events", |request| {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        reply(
+            if body["events"].as_array().unwrap().len() > 1 {
+                400
+            } else {
+                200
+            },
+            json!({}),
+        )
+    });
+    rig.app.srv.outbox_busy = true;
+    for detail in ["first", "second"] {
+        rig.app.server_enqueue(
+            ATTEMPT.into(),
+            "event-token".into(),
+            Some(SESSION.into()),
+            "focus_lost",
+            detail,
+            "2026-12-06T00:00:00Z",
+        );
+    }
+    rig.app.srv.outbox_busy = false;
+    rig.app.server_flush_outbox();
+    rig.pump();
+    let sent = rig.net.seen_to("/events");
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0].json()["events"].as_array().unwrap().len(), 2);
+    assert_eq!(sent[1].json()["events"].as_array().unwrap().len(), 1);
+    assert_eq!(sent[2].json()["events"].as_array().unwrap().len(), 1);
+    assert_eq!(rig.stores.0.lock().unwrap().outbox.pending(), 0);
+}
+
+#[test]
+fn unicode_event_detail_stays_inside_the_durable_wire_byte_limit() {
+    let mut rig = Rig::new();
+    rig.net.when("/events", |_| reply(200, json!({})));
+    rig.app.server_enqueue(
+        ATTEMPT.into(),
+        "event-token".into(),
+        Some(SESSION.into()),
+        "focus_lost",
+        &"测".repeat(2000),
+        "2026-12-06T00:00:00Z",
+    );
+    rig.pump();
+    let sent = rig.net.seen_to("/events");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].json()["events"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .len(),
+        1998
+    );
+    assert_eq!(rig.stores.0.lock().unwrap().outbox.pending(), 0);
 }
 
 #[test]
@@ -782,4 +949,50 @@ fn old_managed_evidence_waits_for_a_resumed_native_exam_then_is_reported_once() 
     assert_eq!(rig.net.seen_to("/events").len(), 1);
     assert_eq!(rig.lock.count("recover_on_start"), 1);
     assert!(!rig.app.srv.marker_recovery_pending);
+}
+
+#[test]
+fn acknowledgment_during_enqueue_cas_cannot_drop_the_new_event() {
+    use crate::ports::{BoxedOutbox, Clock, Stores};
+    let mut rig = Rig::new();
+    rig.net.when("/events", |_| reply(200, json!({})));
+    rig.app.server_enqueue(
+        ATTEMPT.into(),
+        "event-token".into(),
+        Some(SESSION.into()),
+        "focus_lost",
+        "old",
+        "2026-12-06T00:00:00Z",
+    );
+    let old_job = rig.app.take_jobs().pop().unwrap();
+    let before_ack = rig.stores.0.lock().unwrap().outbox.clone();
+    let mut external =
+        fp_core::outbox::Outbox::open(BoxedOutbox(rig.stores.outbox().unwrap())).unwrap();
+    let now = rig.clock.wall_ms();
+    let request = external.next_request(now).unwrap().unwrap();
+    external
+        .complete(request, Some(200), None, now, |_| None)
+        .unwrap();
+    {
+        let mut data = rig.stores.0.lock().unwrap();
+        data.replace_outbox_on_next_store = Some(data.outbox.clone());
+        data.outbox = before_ack;
+    }
+    rig.app.server_enqueue(
+        ATTEMPT.into(),
+        "event-token".into(),
+        Some(SESSION.into()),
+        "focus_lost",
+        "new",
+        "2026-12-06T00:00:00Z",
+    );
+    assert_eq!(rig.stores.0.lock().unwrap().outbox.pending(), 1);
+    assert!(rig.app.srv.outbox_busy);
+    assert!(rig.app.take_jobs().is_empty());
+    rig.app.job_done(old_job.run());
+    rig.send(Event::Tick);
+    let sent = rig.net.seen_to("/events");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].json()["events"][0]["detail"], "new");
+    assert_eq!(rig.stores.0.lock().unwrap().outbox.pending(), 0);
 }

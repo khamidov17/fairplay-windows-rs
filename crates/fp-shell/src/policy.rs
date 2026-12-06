@@ -121,6 +121,9 @@ pub enum PolicyEvent {
 }
 
 pub trait PanePolicy {
+    fn asset_origin(&self) -> Option<&str> {
+        None
+    }
     fn download(&mut self, _url: &str, _name: &str, _total: i64) -> fp_app::api::DownloadDecision {
         fp_app::api::DownloadDecision::Refuse
     }
@@ -141,6 +144,27 @@ pub trait PanePolicy {
     -> PopupVerdict;
     fn committed(&mut self, _url: &str, _id: u64) {}
     fn ended(&mut self, _url: &str, _id: u64, _success: bool) {}
+    fn navigation_result(&mut self, url: &str, id: u64, success: bool, _http_status: Option<u16>) {
+        self.ended(url, id, success);
+    }
+    fn navigation_failure(
+        &mut self,
+        _url: &str,
+        _id: u64,
+        _connection: bool,
+        _cancelled: bool,
+        _tls: bool,
+    ) {
+    }
+    fn certificate_error(
+        &mut self,
+        _url: &str,
+        _leaf: &[u8],
+        _issuers: &[Vec<u8>],
+        _name_mismatch: bool,
+    ) -> fp_app::api::CertificateAction {
+        fp_app::api::CertificateAction::Cancel
+    }
     fn take_events(&mut self) -> Vec<PolicyEvent> {
         Vec::new()
     }
@@ -172,6 +196,9 @@ impl PanePolicy for HostedPagePolicy {
         } else {
             NavVerdict::cancel()
         }
+    }
+    fn resource(&mut self, url: &str, _document: bool, _method: Option<&str>) -> bool {
+        url == "about:blank" || url.starts_with("data:")
     }
     fn frame_navigation(&mut self, _n: &NavInfo) -> bool {
         false
@@ -613,6 +640,24 @@ mod tests {
             kind: NavKind::NewDocument,
             source: None,
         }
+    }
+
+    #[test]
+    fn hosted_page_resource_policy_refuses_network_and_file_access() {
+        let mut page = HostedPagePolicy::new(Rc::new(RefCell::new(
+            crate::navigation::OfflineNavigation::default(),
+        )));
+        for url in [
+            "https://example.test/image.png",
+            "http://127.0.0.1/exam",
+            "file:///C:/answer.txt",
+            "ftp://example.test",
+            "about:config",
+        ] {
+            assert!(!page.resource(url, false, Some("GET")));
+        }
+        assert!(page.resource("about:blank", true, Some("GET")));
+        assert!(page.resource("data:text/plain,local", false, Some("GET")));
     }
 
     #[test]

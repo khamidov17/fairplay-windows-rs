@@ -148,6 +148,7 @@ impl Snapshot {
                         due: legacy.due,
                         auth: legacy.auth,
                         legacy_kill: false,
+                        watchdog: None,
                     }
                 }
                 LegacySource::Kills => {
@@ -175,6 +176,7 @@ impl Snapshot {
                         due: 0,
                         auth: 0,
                         legacy_kill: true,
+                        watchdog: None,
                     }
                 }
             };

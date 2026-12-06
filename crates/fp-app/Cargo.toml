@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+p256 = { workspace = true, optional = true }
 fp-core = { path = "../fp-core" }
 fp-session = { path = "../fp-session" }
 fp-modes = { path = "../fp-modes" }
@@ -23,7 +24,7 @@ base64.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 fp-windows = { path = "../fp-windows" }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Power", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Power", "Wdk_System_SystemServices", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 serde_json.workspace = true
@@ -35,3 +36,4 @@ ed25519-dalek.workspace = true
 [features]
 default = []
 development = []
+headless-e2e = ["dep:p256"]

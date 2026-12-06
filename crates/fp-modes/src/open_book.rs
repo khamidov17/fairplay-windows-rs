@@ -153,6 +153,12 @@ impl OpenBookAutoOpen {
         open
     }
 
+    pub fn failed(&mut self, session: &str, page: &Url) {
+        if self.session.as_deref() == Some(session) {
+            self.opened.remove(page.as_str());
+        }
+    }
+
     /// The tab of `page` now exists. Ignored when the session has changed or been reset meanwhile.
     pub fn mark_opened(&mut self, session: &str, page: &Url) {
         if self.session.as_deref() == Some(session) {

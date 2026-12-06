@@ -127,7 +127,7 @@ pub fn start(args: &[String], config: &AppConfig) -> Startup {
                 args: args.to_vec(),
                 adopt_image_name: image.to_owned(),
                 marker: Arc::new(Marker(directory)),
-                log: Arc::new(|line| eprintln!("{line}")),
+                log: Arc::new(|line| crate::diagnostics::write("desktop", line)),
             });
             match outcome.result {
                 HostResult::Finished => Startup::Exit(outcome.exit_code),
@@ -150,9 +150,93 @@ pub fn rendered() {
     }
 }
 
+fn self_test_admitted(args: &[String], desktop: &str, pending_signal: bool) -> bool {
+    args == [fp_lockdown::exam_desktop::SELF_TEST_ARG]
+        && desktop == fp_lockdown::exam_desktop::SELF_TEST_DESKTOP
+        && pending_signal
+}
+
+pub fn run_self_test(args: &[String]) -> i32 {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{
+        EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+    };
+    use windows::core::{HSTRING, PCWSTR, PWSTR};
+    let event = unsafe {
+        OpenEventW(
+            EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+            false,
+            &HSTRING::from(fp_lockdown::exam_desktop::SELF_TEST_READY_EVENT),
+        )
+    };
+    let pending = event
+        .as_ref()
+        .is_ok_and(|event| unsafe { WaitForSingleObject(*event, 0) == WAIT_TIMEOUT });
+    let admitted = self_test_admitted(args, &native::current_thread_desktop_name(), pending);
+    if !admitted {
+        if let Ok(event) = event {
+            unsafe {
+                let _ = CloseHandle(event);
+            }
+        }
+        eprintln!("FairPlay's screen check requires its isolated desktop and live test signal.");
+        return 2;
+    }
+    let event = event.expect("test signal checked");
+    let result = (|| {
+        if std::env::vars_os().any(|(name, _)| {
+            name.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("WEBVIEW2_")
+        }) {
+            eprintln!("Remove WEBVIEW2_* environment overrides before checking FairPlay.");
+            return 2;
+        }
+        let mut version = PWSTR::null();
+        let available = unsafe {
+            webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version)
+        };
+        let _version = webview2_com::CoTaskMemPWSTR::from(version);
+        if available.is_err() {
+            return 3;
+        }
+        let result = crate::prod::execute_self_test().unwrap_or(1);
+        if result == 0 && unsafe { SetEvent(event) }.is_err() {
+            return 1;
+        }
+        result
+    })();
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_test_needs_exact_hidden_desktop_arguments_and_pending_parent_signal() {
+        let args = vec![fp_lockdown::exam_desktop::SELF_TEST_ARG.to_owned()];
+        assert!(self_test_admitted(&args, "FairPlayCheck", true));
+        for desktop in [
+            "Default",
+            "FairPlayExam",
+            "fairplaycheck",
+            "FairPlayCheck-unknown",
+            "",
+        ] {
+            assert!(!self_test_admitted(&args, desktop, true));
+        }
+        assert!(!self_test_admitted(&args, "FairPlayCheck", false));
+        assert!(!self_test_admitted(&[], "FairPlayCheck", true));
+        assert!(!self_test_admitted(
+            &[args[0].clone(), "--relock".into()],
+            "FairPlayCheck",
+            true
+        ));
+    }
 
     #[test]
     fn child_entry_requires_the_actual_exam_desktop_and_a_live_host() {

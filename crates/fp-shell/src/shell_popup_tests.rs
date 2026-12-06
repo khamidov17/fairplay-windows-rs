@@ -116,6 +116,9 @@ impl Drop for Fixture {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+        let _ = self
+            .shell
+            .cleanup_fallback_profile(self.shell.lifecycle_settled());
         self.stop.store(true, Ordering::Release);
         if let Some(server) = self.server.take() {
             let _ = server.join();
@@ -186,9 +189,29 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
         stop,
         server: Some(server),
     };
-    shell
-        .start_engine(fixture.profile.as_ref().unwrap())
-        .unwrap();
+    let original_path = fixture.profile.as_ref().unwrap().path().join("persistent");
+    let mut original = Profile::persistent_at(original_path.clone()).unwrap();
+    std::fs::create_dir(original_path.join("Default")).unwrap();
+    std::fs::write(
+        original_path.join("Default/offline-answers"),
+        b"preserved original answers",
+    )
+    .unwrap();
+    shell.profile_retry_allowed.set(true);
+    assert!(shell.retry_profile(&Error::from(E_FAIL)).unwrap());
+    let fallback_path = shell
+        .fallback_profile
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .path()
+        .to_owned();
+    assert!(!shell.retry_profile(&Error::from(E_FAIL)).unwrap());
+    assert!(fallback_path.exists());
+    assert_eq!(
+        std::fs::read(original_path.join("Default/offline-answers")).unwrap(),
+        b"preserved original answers"
+    );
     let next = Rc::new(Cell::new(42));
     let policy_origin = origin.clone();
     let policy_next = next.clone();
@@ -219,6 +242,87 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     pump_until("parent navigation", || {
         source(&parent_pane) == format!("{origin}/parent")
     });
+    exercise_panel_controls(&shell, &parent, &rules);
+    exercise_draft_capture_and_recovery(&parent_pane, &origin);
+    exercise_all_profile_cookie_cleanup(&parent_pane);
+    let asset_root = std::env::temp_dir().join(format!(
+        "fairplay-assets-browser-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&asset_root).unwrap();
+    std::fs::write(asset_root.join("test.js"), b"verified asset body").unwrap();
+    std::fs::write(asset_root.join("tamper.js"), b"verified asset body").unwrap();
+    let manifest = serde_json::json!({"version":"fixture-v1","files":{"test.js":fp_core::app_assets::sha256(b"verified asset body"),"tamper.js":fp_core::app_assets::sha256(b"verified asset body")}}).to_string();
+    let reports = Rc::new(RefCell::new(Vec::<String>::new()));
+    let reported = reports.clone();
+    let assets = crate::asset_server::AssetServer::register_at(
+        &parent_pane.core().unwrap(),
+        shell.env.borrow().as_ref().unwrap(),
+        asset_root.clone(),
+        manifest.as_bytes(),
+        Rc::new(move |kind, _| reported.borrow_mut().push(kind.into())),
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate(
+            &parent_pane,
+            &format!(
+                "{}; window.fairplayAssets.version",
+                assets.script(&origin).unwrap()
+            )
+        ),
+        "fixture-v1"
+    );
+    for (path, method, status) in [
+        ("test.js", "GET", 200),
+        ("test.js", "HEAD", 200),
+        ("test.js", "OPTIONS", 204),
+        ("missing.js", "GET", 404),
+        ("test.js", "POST", 405),
+    ] {
+        let code = format!(
+            "window.assetResult=null; fetch('https://fairplay-assets.example/{path}',{{method:'{method}',cache:'no-store'}}).then(async r=>window.assetResult={{status:r.status,body:await r.text()}}).catch(e=>window.assetResult={{error:String(e)}}); true"
+        );
+        assert_eq!(evaluate(&parent_pane, &code), true);
+        pump_until("verified asset fetch", || {
+            crate::asset_server::poll();
+            !evaluate(&parent_pane, "window.assetResult").is_null()
+        });
+        let result = evaluate(&parent_pane, "window.assetResult");
+        assert_eq!(result["status"], status, "{result}");
+        if method == "GET" && status == 200 {
+            assert_eq!(result["body"], "verified asset body");
+        }
+        if method == "HEAD" {
+            assert_eq!(result["body"], "");
+        }
+    }
+    std::fs::write(asset_root.join("tamper.js"), b"modified after build").unwrap();
+    assert_eq!(
+        evaluate(
+            &parent_pane,
+            "window.assetResult=null; fetch('https://fairplay-assets.example/tamper.js',{cache:'no-store'}).then(r=>window.assetResult=r.status); true"
+        ),
+        true
+    );
+    pump_until("tampered asset refused", || {
+        crate::asset_server::poll();
+        !evaluate(&parent_pane, "window.assetResult").is_null()
+    });
+    assert_eq!(evaluate(&parent_pane, "window.assetResult"), 404);
+    assert_eq!(
+        reports
+            .borrow()
+            .iter()
+            .filter(|kind| kind.as_str() == "client_assets_tampered")
+            .count(),
+        1
+    );
+    crate::asset_server::test_queue_bounds(&assets);
     assert_eq!(
         evaluate(
             &parent_pane,
@@ -285,7 +389,17 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     drop(parent);
     shell.close_everything();
     pump_until("browser shutdown", || shell.lifecycle_settled());
+    assert!(shell.cleanup_fallback_profile(true));
+    assert!(!fallback_path.exists());
+    assert_eq!(
+        std::fs::read(original_path.join("Default/offline-answers")).unwrap(),
+        b"preserved original answers"
+    );
+    original.cleanup(true).unwrap();
+    drop(original);
     fixture.profile.take().unwrap().cleanup(true).unwrap();
+    drop(assets);
+    std::fs::remove_dir_all(asset_root).unwrap();
     drop(fixture);
 }
 
@@ -420,9 +534,72 @@ fn default_profile_keeps_offline_answers_across_browser_environment_restart() {
                     .contains("fp_restart=kept")
             );
         }
+        *shell.native_context_path.borrow_mut() = Some(root.path().join("university-browser"));
+        for id in [900, 901] {
+            shell.open_view(ViewSpec {
+                id,
+                kind: ViewKind::University,
+                title: "Native persistent fixture".into(),
+                first_url: Some(page.clone()),
+                site_name: String::new(),
+                rules: Rules::site(),
+                profile: ProfileKind::University,
+            });
+            pump_until("native persistent browser navigation", || {
+                shell
+                    .view_by_brain(id)
+                    .and_then(|view| view.main_pane())
+                    .is_some_and(|pane| source(&pane) == page)
+            });
+            let native = shell.view_by_brain(id).unwrap().main_pane().unwrap();
+            assert_ne!(native.view, id);
+            assert_eq!(shell.view_by_key(native.view).unwrap().brain_id, id);
+            if launch == 0 && id == 900 {
+                assert_eq!(
+                    evaluate(
+                        &native,
+                        "document.cookie='native_login=kept; Max-Age=3600; Path=/'; localStorage.setItem('native-answer','native kept'); true"
+                    ),
+                    true
+                );
+            } else {
+                assert!(
+                    evaluate(&native, "document.cookie")
+                        .as_str()
+                        .unwrap()
+                        .contains("native_login=kept")
+                );
+                assert_eq!(
+                    evaluate(&native, "localStorage.getItem('native-answer')"),
+                    "native kept"
+                );
+            }
+            assert_eq!(
+                evaluate(&native, "localStorage.getItem('offline-answer')"),
+                serde_json::Value::Null
+            );
+        }
+        let native = shell.view_by_brain(900).unwrap();
+        shell.remove_view(&native, true);
+        assert!(
+            evaluate(
+                &shell.view_by_brain(901).unwrap().main_pane().unwrap(),
+                "document.cookie"
+            )
+            .as_str()
+            .unwrap()
+            .contains("native_login=kept")
+        );
+        assert!(
+            !evaluate(&pane, "document.cookie")
+                .as_str()
+                .unwrap()
+                .contains("native_login")
+        );
         shell.close_everything();
         drop(pane);
         pump_until("persistent browser shutdown", || shell.lifecycle_settled());
+        assert!(shell.cleanup_fallback_profile(true));
         profile.cleanup(true).unwrap();
         drop(profile);
         unsafe {
@@ -438,4 +615,248 @@ fn default_profile_keeps_offline_answers_across_browser_environment_restart() {
     unsafe {
         CoUninitialize();
     }
+}
+
+fn read_draft_script(
+    pane: &Rc<Pane>,
+    script: &str,
+) -> (String, std::result::Result<String, String>) {
+    let result = Rc::new(RefCell::new(None));
+    let returned = result.clone();
+    pane.read_script(
+        script,
+        Box::new(move |source, value| {
+            *returned.borrow_mut() = Some((source, value));
+        }),
+    );
+    pump_until("draft script result", || result.borrow().is_some());
+    result.borrow_mut().take().unwrap()
+}
+
+fn exercise_draft_capture_and_recovery(pane: &Rc<Pane>, origin: &str) {
+    assert_eq!(
+        evaluate(
+            pane,
+            r#"document.body.innerHTML='<div id="workspace" data-mode="exam" data-native-user="fixture-user" data-context-id="context-1" data-problem="problem-1"><textarea name="source">typed source</textarea><textarea name="answer">typed answer</textarea><input name="fb_secret" type="password" value="must-not-capture"><input name="unrelated" value="must-not-capture"><input name="blank_1" value="blank answer"><input type="checkbox" name="choice" value="a" checked><input type="checkbox" name="choice" value="b"><select name="language"><option selected value="rust">Rust</option></select></div>'; window.draftEvents=[]; window.addEventListener('fairplay-restore-draft',e=>{window.draftEvents.push(e.detail); document.querySelector('textarea[name="source"]').value=e.detail.source;}); true"#
+        ),
+        true
+    );
+    let (page_source, raw) = read_draft_script(pane, fp_core::draft::COLLECT);
+    let raw = raw.unwrap();
+    assert!(!raw.contains("must-not-capture"));
+    let draft = fp_core::draft::Draft::capture(&raw, &page_source, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.origin, origin);
+    assert_eq!(draft.fields["source"], "typed source");
+    assert_eq!(draft.fields["answer"], "typed answer");
+    assert_eq!(draft.fields["blank_1"], "blank answer");
+    assert_eq!(draft.fields["choice:a"], "true");
+    assert_eq!(draft.fields["choice:b"], "false");
+    assert_eq!(draft.fields["language"], "rust");
+    assert!(!draft.fields.contains_key("fb_secret"));
+    assert_eq!(
+        evaluate(
+            pane,
+            "document.querySelector('textarea[name=source]').value='changed'; true"
+        ),
+        true
+    );
+    let (_, restored) = read_draft_script(pane, &draft.restore_script().unwrap());
+    assert_eq!(restored.unwrap(), "true");
+    assert_eq!(
+        evaluate(
+            pane,
+            "document.querySelector('textarea[name=source]').value"
+        ),
+        "typed source"
+    );
+    for field in ["nativeUser", "contextId", "problem"] {
+        let script = format!(
+            "window.oldScope=document.querySelector('#workspace').dataset.{field}; document.querySelector('#workspace').dataset.{field}='wrong'; true"
+        );
+        assert_eq!(evaluate(pane, &script), true);
+        let (_, restored) = read_draft_script(pane, &draft.restore_script().unwrap());
+        assert_eq!(restored.unwrap(), "false");
+        assert_eq!(
+            evaluate(
+                pane,
+                &format!(
+                    "document.querySelector('#workspace').dataset.{field}=window.oldScope; true"
+                )
+            ),
+            true
+        );
+    }
+    assert_eq!(evaluate(pane, "window.draftEvents.length"), 1);
+    assert_eq!(
+        evaluate(
+            pane,
+            "document.querySelector('#workspace').dataset.isFile='1'; true"
+        ),
+        true
+    );
+    assert_eq!(
+        read_draft_script(pane, fp_core::draft::COLLECT).1.unwrap(),
+        "null"
+    );
+    let stale = Rc::new(RefCell::new(None));
+    let returned = stale.clone();
+    pane.read_script(
+        fp_core::draft::COLLECT,
+        Box::new(move |_, result| *returned.borrow_mut() = Some(result)),
+    );
+    pane.park().unwrap();
+    pump_until("parked draft completion", || stale.borrow().is_some());
+    assert!(stale.borrow_mut().take().unwrap().is_err());
+    assert!(read_draft_script(pane, fp_core::draft::COLLECT).1.is_err());
+    pane.unpark().unwrap();
+    pane.navigate(&format!("{origin}/parent")).unwrap();
+    pump_until("parent after draft test", || {
+        source(pane) == format!("{origin}/parent")
+    });
+}
+
+fn exercise_all_profile_cookie_cleanup(pane: &Rc<Pane>) {
+    let webview = pane.core().unwrap();
+    let manager = unsafe {
+        webview
+            .cast::<ICoreWebView2_2>()
+            .unwrap()
+            .CookieManager()
+            .unwrap()
+    };
+    for (name, domain) in [
+        ("server_keep", "fairplay.example.edu"),
+        ("parent_keep", ".example.edu"),
+        ("unvisited_remove", "other.example.net"),
+    ] {
+        unsafe {
+            let cookie = manager
+                .CreateCookie(
+                    &HSTRING::from(name),
+                    w!("fixture"),
+                    &HSTRING::from(domain),
+                    w!("/"),
+                )
+                .unwrap();
+            manager.AddOrUpdateCookie(&cookie).unwrap();
+        }
+    }
+    assert_eq!(
+        evaluate(
+            pane,
+            "localStorage.setItem('cleanup-offline-answer','keep answer'); true"
+        ),
+        true
+    );
+    let done = Rc::new(Cell::new(false));
+    let completed = done.clone();
+    let deleting = manager.clone();
+    unsafe {
+        manager
+            .GetCookies(
+                w!(""),
+                &GetCookiesCompletedHandler::create(Box::new(move |status, list| {
+                    status.unwrap();
+                    let all = list.unwrap();
+                    let removed = crate::pane::other_cookies(&all, "fairplay.example.edu").unwrap();
+                    assert!(!removed.is_empty());
+                    for cookie in removed {
+                        deleting.DeleteCookie(&cookie).unwrap();
+                    }
+                    completed.set(true);
+                    Ok(())
+                })),
+            )
+            .unwrap();
+    }
+    pump_until("other profile cookies deleted", || done.get());
+    let names = Rc::new(RefCell::new(None));
+    let collected = names.clone();
+    unsafe {
+        manager
+            .GetCookies(
+                w!(""),
+                &GetCookiesCompletedHandler::create(Box::new(move |status, list| {
+                    status.unwrap();
+                    let list = list.unwrap();
+                    let mut count = 0;
+                    list.Count(&mut count).unwrap();
+                    let mut names = Vec::new();
+                    for index in 0..count {
+                        let mut name = windows::core::PWSTR::null();
+                        list.GetValueAtIndex(index)
+                            .unwrap()
+                            .Name(&mut name)
+                            .unwrap();
+                        names.push(take_pwstr(name));
+                    }
+                    *collected.borrow_mut() = Some(names);
+                    Ok(())
+                })),
+            )
+            .unwrap();
+    }
+    pump_until("remaining profile cookies", || names.borrow().is_some());
+    let names = names.borrow_mut().take().unwrap();
+    assert!(names.iter().any(|name| name == "server_keep"));
+    assert!(names.iter().any(|name| name == "parent_keep"));
+    assert!(!names.iter().any(|name| name == "unvisited_remove"));
+    assert_eq!(
+        evaluate(pane, "localStorage.getItem('cleanup-offline-answer')"),
+        "keep answer"
+    );
+}
+
+fn exercise_panel_controls(shell: &Rc<Shell>, parent: &Rc<View>, rules: &Rules) {
+    let visible =
+        |window: HWND| unsafe { GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 };
+    let toolbar = || fp_app::api::ToolbarState {
+        buttons: vec![fp_app::api::ToolbarButton {
+            id: "exam-action".into(),
+            label: "Underlying exam action".into(),
+            enabled: true,
+        }],
+        ..Default::default()
+    };
+    shell.application_toolbar(toolbar());
+    for (id, kind, tool) in [
+        (1001, ViewKind::Box, Tool::CloseBox),
+        (1002, ViewKind::Homework, Tool::CloseHomework),
+    ] {
+        let panel = shell
+            .create_view(kind, id, rules.clone(), "FairPlay")
+            .unwrap();
+        shell.show_view(&panel);
+        shell.view_command(
+            &panel,
+            ViewCommand::Navigate("https://user:secret@adfs.duke.edu/login?ticket=secret".into()),
+        );
+        shell.application_toolbar(toolbar());
+        assert!(!panel.state.borrow().hidden.contains(&tool));
+        let close = panel.button(tool).unwrap();
+        assert!(visible(close));
+        assert!(unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(close).as_bool()
+        });
+        assert_eq!(get_text(panel.slot(Slot::Title).unwrap()), "adfs.duke.edu");
+        assert!(
+            shell
+                .application_buttons
+                .borrow()
+                .iter()
+                .all(|(window, _)| !visible(*window))
+        );
+        shell.remove_view(&panel, false);
+        assert_eq!(shell.top_view().unwrap().key, parent.key);
+        assert!(
+            shell
+                .application_buttons
+                .borrow()
+                .iter()
+                .all(|(window, _)| visible(*window))
+        );
+    }
+    shell.application_toolbar(fp_app::api::ToolbarState::default());
 }

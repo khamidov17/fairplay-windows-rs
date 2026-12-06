@@ -199,3 +199,42 @@ mod tests {
         assert_eq!(navigation_method([]), "GET");
     }
 }
+
+pub fn certificate_der(pem: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let maximum = fp_core::transport_policy::MAX_CERTIFICATE_BYTES;
+    if pem.len() > maximum * 2 {
+        return None;
+    }
+    let body = pem
+        .trim()
+        .strip_prefix("-----BEGIN CERTIFICATE-----")?
+        .strip_suffix("-----END CERTIFICATE-----")?;
+    let compact: String = body
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(compact)
+        .ok()?;
+    (!der.is_empty() && der.len() <= maximum).then_some(der)
+}
+
+#[cfg(test)]
+mod certificate_tests {
+    use super::*;
+    #[test]
+    fn certificate_decoder_refuses_extra_blocks_wrong_labels_invalid_or_oversized_input() {
+        let cert = "-----BEGIN CERTIFICATE-----\r\nAQID\r\n-----END CERTIFICATE-----";
+        assert_eq!(certificate_der(cert), Some(vec![1, 2, 3]));
+        for invalid in [
+            format!("{cert}{cert}"),
+            cert.replace("CERTIFICATE", "PRIVATE KEY"),
+            cert.replace("AQID", "!invalid"),
+            cert.replace("AQID", ""),
+            "x".repeat(fp_core::transport_policy::MAX_CERTIFICATE_BYTES * 2 + 1),
+        ] {
+            assert!(certificate_der(&invalid).is_none());
+        }
+    }
+}

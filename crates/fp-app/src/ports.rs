@@ -31,6 +31,7 @@ pub enum NetFailure {
 /// worker thread, never on the UI thread.
 pub trait ApiTransport: Send + Sync {
     fn execute(&self, request: ApiRequest) -> Result<ApiResponse, NetFailure>;
+    fn cancel_all(&self);
 }
 
 /// Time. `mono` counts sleep and never goes back; `wall_ms` is the PC's clock; `server_ms` is the PC clock
@@ -72,6 +73,7 @@ impl ReleaseAuthority {
 pub trait LockHost: Send + Sync {
     /// At every launch before anything locks.
     fn recover_on_start(&self) -> RecoverReport;
+    fn ensure_restore_run_once(&self) -> bool;
     fn lock(&self, options: LockOptions) -> Result<(), LockError>;
     fn lock_with_generation(
         &self,
@@ -88,6 +90,7 @@ pub trait LockHost: Send + Sync {
     fn polite_prepare(&self, choice: PreLockChoice, listed: &[AppInWay]);
     fn polite_reset(&self);
     fn apps_in_the_way(&self) -> Vec<AppInWay>;
+    fn preflight_apps(&self) -> fp_lockdown::process_guard::PreflightApps;
     fn quit_apps(&self, total: Duration) -> Vec<String>;
     fn teacher_allowed(&self, names: Vec<String>, locked: bool) -> bool;
     fn restart_reporting(&self);
@@ -99,6 +102,11 @@ pub trait LockHost: Send + Sync {
     fn start_preview(&self) -> bool;
     fn stop_preview(&self);
     fn is_previewing(&self) -> bool;
+    fn vpn_installed(&self) -> Option<String>;
+    fn vpn_connected(&self) -> bool;
+    fn vpn_begin(&self, generation: u64, window: u64, duration: Duration) -> bool;
+    fn vpn_launch(&self, generation: u64, window: u64) -> Result<String, String>;
+    fn vpn_end(&self);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,8 +145,16 @@ pub trait StateStore: Send + Sync {
 
 /// Facts about this PC the app needs outside the lock.
 pub trait SystemHost: Send + Sync {
+    fn local_day(&self) -> Option<String>;
+    fn network_snapshot(&self) -> Result<fp_core::network::NetworkSnapshot, String>;
+    fn diagnostics(&self) -> DeviceDiagnostics;
+    fn exam_screen_test(&self) -> Option<(bool, String)>;
+    fn cancel_diagnostics(&self);
     fn webview2_present(&self) -> bool;
-    fn battery_percent(&self) -> Option<u8>;
+    fn battery_reading(&self) -> Option<fp_core::battery::Reading>;
+    fn battery_percent(&self) -> Option<u8> {
+        self.battery_reading().map(|reading| reading.percent)
+    }
     /// Number of displays, mirrored, remote session, on the console session.
     fn displays(&self) -> DisplayFacts;
     fn downloads_folder(&self) -> PathBuf;
@@ -147,6 +163,17 @@ pub trait SystemHost: Send + Sync {
     /// The process id of this app and an unpredictable machine fingerprint for the native-browser identity.
     fn boot_session(&self) -> Option<String>;
     fn process_identity(&self) -> Option<SystemProcessIdentity>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceDiagnostics {
+    pub windows: Option<(u32, u32)>,
+    pub vm: Result<Option<String>, String>,
+    pub ime: Option<String>,
+    pub vpn: Option<String>,
+    pub free_bytes: Option<u64>,
+    pub plugged: bool,
+    pub machine_policy: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +193,7 @@ pub struct DisplayFacts {
 /// What the stores need to be: durable, owner-only, compare-and-store (see `docs/native-store.md`,
 /// `docs/pending-store.md`, `docs/outbox-round-6.md`).
 pub trait Stores: Send + Sync {
+    fn drafts(&self) -> io::Result<Box<dyn fp_core::draft::Store>>;
     fn pending_leaves(&self) -> Result<Box<dyn PendingLeaveStore + Send>, io::Error>;
     fn outbox(&self) -> Result<Box<dyn outbox::Store + Send>, io::Error>;
     fn native_lock(&self) -> Result<Box<dyn NativeLockStore + Send>, io::Error>;
@@ -176,15 +204,32 @@ pub trait Stores: Send + Sync {
 
 /// The updater (`fp_update`). Blocking calls run on a worker thread. The Windows implementation is
 /// `win::WindowsUpdater`; tests fake it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheck {
+    NoUpdate,
+    Available(fp_update::check::Found),
+    Manual {
+        version: String,
+        url: String,
+        sha256: Option<String>,
+    },
+}
+
 pub trait UpdateHost: Send + Sync {
     fn layout(&self) -> fp_update::paths::Layout;
-    /// Ask the server, download and stage a newer build. `keep_going` turns false when an exam starts.
-    /// `Ok(Some(version))`: a build is staged and verified.
-    fn check_and_stage(
+    fn refresh_registration(&self) -> Result<(), String>;
+    fn check(
         &self,
         context: fp_core::update::UpdateContext,
         keep_going: &(dyn Fn() -> bool + Sync),
-    ) -> Result<Option<String>, String>;
+    ) -> Result<UpdateCheck, String>;
+    fn stage(
+        &self,
+        found: &fp_update::check::Found,
+        context: fp_core::update::UpdateContext,
+        keep_going: &(dyn Fn() -> bool + Sync),
+        progress: &(dyn Fn(u64, u64) + Sync),
+    ) -> Result<String, String>;
     /// Journal the intent and start the helper; the caller quits right after `Ok`.
     fn begin_apply(
         &self,

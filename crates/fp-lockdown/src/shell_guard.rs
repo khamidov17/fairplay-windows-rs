@@ -20,7 +20,7 @@ use crate::ports::{Clock, DesktopHost, Hwnd, ProcessHost};
 use fp_core::screen;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -72,9 +72,6 @@ pub struct ShellGuardParts {
     pub dir: PathBuf,
     pub hwnd: Hwnd,
     pub mode: ShellGuardMode,
-    /// Counts the Esc key-downs this guard injected, so the orchestrator can discount them from
-    /// the keyboard hook's injected-input counter (they are our own, not a remote-control tool).
-    pub self_keys: Arc<AtomicU64>,
     /// Set by the foreground guard: hide foreign windows on the next turn.
     pub sweep_soon: Arc<AtomicBool>,
 }
@@ -170,8 +167,7 @@ impl ShellGuardCore {
             return;
         }
         self.last_esc_ms = Some(now);
-        let sent = self.p.desktop.send_self_escape(); // closes Start / Task View / search
-        self.p.self_keys.fetch_add(sent, Ordering::AcqRel);
+        self.p.desktop.send_self_escape();
         (self.p.log)(
             "shell",
             &format!(
@@ -401,7 +397,6 @@ mod tests {
         desktop: Arc<FakeDesktop>,
         clock: Arc<FakeClock>,
         events: Arc<Events>,
-        self_keys: Arc<AtomicU64>,
         sweep_soon: Arc<AtomicBool>,
         logs: Arc<Mutex<Vec<String>>>,
         dir: PathBuf,
@@ -420,7 +415,6 @@ mod tests {
         procs.add(entry(100, 4, "notepad.exe", 1000));
         let clock = Arc::new(FakeClock::default());
         let events = Arc::new(Events::default());
-        let self_keys = Arc::new(AtomicU64::new(0));
         let sweep_soon = Arc::new(AtomicBool::new(false));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let sink = logs.clone();
@@ -440,14 +434,12 @@ mod tests {
                 explorer_present,
                 passive,
             },
-            self_keys: self_keys.clone(),
             sweep_soon: sweep_soon.clone(),
         });
         Rig {
             desktop,
             clock,
             events,
-            self_keys,
             sweep_soon,
             logs,
             dir,
@@ -533,7 +525,6 @@ mod tests {
         });
         r.core.step();
         assert_eq!(r.desktop.with(|s| s.escapes), 1);
-        assert_eq!(r.self_keys.load(Ordering::SeqCst), 1);
         r.clock.advance(100);
         r.core.step();
         assert_eq!(r.desktop.with(|s| s.escapes), 1, "not twice within 400 ms");

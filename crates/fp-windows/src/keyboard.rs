@@ -6,9 +6,9 @@ use std::fmt;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::null_mut;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{GetLastError, LPARAM, LRESULT, WPARAM};
@@ -17,9 +17,50 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
+    VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+static SELF_MARKER: OnceLock<Result<usize, KeyboardError>> = OnceLock::new();
+
+fn self_marker() -> Result<usize, KeyboardError> {
+    *SELF_MARKER.get_or_init(|| {
+        let mut bytes = [0; size_of::<usize>()];
+        OsRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|_| KeyboardError::Random)?;
+        Ok(usize::from_ne_bytes(bytes) | 1)
+    })
+}
+
+pub fn send_self_escape() -> Result<(), KeyboardError> {
+    let marker = self_marker()?;
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_ESCAPE,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: marker,
+            },
+        },
+    };
+    let inputs = [key(0), key(KEYEVENTF_KEYUP)];
+    if unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    } == inputs.len() as u32
+    {
+        Ok(())
+    } else {
+        Err(last_error())
+    }
+}
 
 const EVENT_CAPACITY: usize = 128;
 const STOP_MESSAGE: u32 = WM_APP + 91;
@@ -106,7 +147,8 @@ struct Shared {
     thread_id: AtomicU32,
     policy: AtomicU8,
     fault: AtomicU8,
-    synthetic: AtomicU64,
+    synthetic: Arc<AtomicU64>,
+    self_marker: usize,
     last_probe: AtomicU64,
     probe_seen: AtomicBool,
     emergency: AtomicBool,
@@ -122,7 +164,8 @@ impl Shared {
             thread_id: AtomicU32::new(0),
             policy: AtomicU8::new(policy_bits(policy)),
             fault: AtomicU8::new(0),
-            synthetic: AtomicU64::new(0),
+            synthetic: Arc::new(AtomicU64::new(0)),
+            self_marker: self_marker().unwrap_or(0),
             last_probe: AtomicU64::new(0),
             probe_seen: AtomicBool::new(false),
             emergency: AtomicBool::new(false),
@@ -167,13 +210,28 @@ impl KeyboardHook {
         Self::start_inner(policy, None)
     }
 
+    pub fn start_counted(policy: HookPolicy, count: Arc<AtomicU64>) -> Result<Self, KeyboardError> {
+        Self::start_counted_inner(policy, None, count)
+    }
+
     fn start_inner(policy: HookPolicy, desktop: Option<usize>) -> Result<Self, KeyboardError> {
+        Self::start_counted_inner(policy, desktop, Arc::new(AtomicU64::new(0)))
+    }
+
+    fn start_counted_inner(
+        policy: HookPolicy,
+        desktop: Option<usize>,
+        count: Arc<AtomicU64>,
+    ) -> Result<Self, KeyboardError> {
+        self_marker()?;
         let mut bytes = [0; size_of::<usize>()];
         OsRng
             .try_fill_bytes(&mut bytes)
             .map_err(|_| KeyboardError::Random)?;
         let marker = usize::from_ne_bytes(bytes) | 1;
-        let shared = Arc::new(Shared::new(policy, marker));
+        let mut state = Shared::new(policy, marker);
+        state.synthetic = count;
+        let shared = Arc::new(state);
         let thread_shared = shared.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (done_tx, completed) = mpsc::sync_channel(1);
@@ -463,6 +521,13 @@ fn dispatch(raw: &KBDLLHOOKSTRUCT, transition: KeyTransition) -> bool {
                 state.shared.last_probe.store(now, Ordering::Release);
                 state.shared.probe_seen.store(true, Ordering::Release);
                 return Ok(true);
+            }
+            if injected
+                && raw.vkCode == u32::from(VK_ESCAPE)
+                && state.shared.self_marker != 0
+                && raw.dwExtraInfo == state.shared.self_marker
+            {
+                return Ok(false);
             }
             if transition == KeyTransition::Down && injected {
                 state.shared.synthetic.fetch_add(1, Ordering::Relaxed);
@@ -776,6 +841,83 @@ mod tests {
         shared.emit(KeyboardEvent::EmergencyExit);
         assert!(shared.emergency.swap(false, Ordering::AcqRel));
         assert!(!shared.emergency.swap(false, Ordering::AcqRel));
+    }
+
+    fn sample_callback(shared: Arc<Shared>, key: u32, marker: usize, injected: bool) -> bool {
+        STATE.with(|cell| {
+            *cell.borrow_mut() = Some(ThreadState {
+                shared,
+                input: InputSession::default(),
+            });
+        });
+        let result = dispatch(
+            &KBDLLHOOKSTRUCT {
+                vkCode: key,
+                scanCode: 0,
+                flags: if injected { LLKHF_INJECTED } else { 0 },
+                time: 0,
+                dwExtraInfo: marker,
+            },
+            KeyTransition::Down,
+        );
+        STATE.with(|cell| {
+            cell.borrow_mut().take();
+        });
+        result
+    }
+
+    #[test]
+    fn only_private_tagged_escape_is_excluded_from_injected_input() {
+        let shared = Arc::new(Shared::new(HookPolicy::default(), 0x123456));
+        assert!(!sample_callback(
+            shared.clone(),
+            u32::from(VK_ESCAPE),
+            shared.self_marker,
+            true
+        ));
+        assert_eq!(shared.synthetic.load(Ordering::Relaxed), 0);
+        sample_callback(
+            shared.clone(),
+            u32::from(VK_ESCAPE),
+            0x1A17_0FEE_5E1F_0001,
+            true,
+        );
+        sample_callback(shared.clone(), u32::from(b'A'), shared.self_marker, true);
+        sample_callback(shared.clone(), u32::from(VK_ESCAPE), 0, true);
+        assert_eq!(shared.synthetic.load(Ordering::Relaxed), 3);
+        assert!(!shared.probe_seen.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn external_injection_counter_survives_real_private_desktop_hook_reinstall() {
+        let desktop = Desktop::new();
+        let count = Arc::new(AtomicU64::new(0));
+        let mut first = KeyboardHook::start_counted_inner(
+            HookPolicy::default(),
+            Some(desktop.0 as usize),
+            count.clone(),
+        )
+        .unwrap();
+        sample_callback(first.shared.clone(), u32::from(b'A'), 0, true);
+        sample_callback(first.shared.clone(), u32::from(b'A'), 0, true);
+        sample_callback(
+            first.shared.clone(),
+            u32::from(VK_ESCAPE),
+            first.shared.self_marker,
+            true,
+        );
+        assert_eq!(first.synthetic_input_count(), 2);
+        first.stop().unwrap();
+        let mut second = KeyboardHook::start_counted_inner(
+            HookPolicy::default(),
+            Some(desktop.0 as usize),
+            count,
+        )
+        .unwrap();
+        assert_eq!(second.synthetic_input_count(), 2);
+        sample_callback(second.shared.clone(), u32::from(b'A'), 0, true);
+        assert_eq!(second.synthetic_input_count(), 3);
+        second.stop().unwrap();
     }
 
     #[test]

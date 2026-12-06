@@ -30,6 +30,19 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 pub struct ProtectedDirs;
 
+pub(crate) struct InstallRootGuard {
+    _handles: Vec<File>,
+}
+
+impl InstallRootGuard {
+    pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
+        let mut handles = hold_parents(path)?;
+        ProtectedDirs.create_private(path)?;
+        handles.push(hold_plain(path, false)?);
+        Ok(Self { _handles: handles })
+    }
+}
+
 fn hold_plain(path: &Path, protect: bool) -> io::Result<File> {
     let handle = OpenOptions::new()
         .read(true)

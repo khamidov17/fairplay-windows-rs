@@ -9,17 +9,24 @@ mod glue;
 mod helper;
 mod identity;
 mod lock;
+mod oj_gateway;
+mod readiness;
+mod remember;
 mod state;
 mod sys;
 mod system;
 mod transport;
 mod updater;
+mod vpn;
 
 pub use clock::WinClock;
 pub use glue::{WinProbe, WinProcessHost, WinProcessRules};
 pub use helper::WinHelper;
 pub use identity::WinIdentity;
 pub use lock::WinLock;
+pub use oj_gateway::{NativeBrowserSession, NativeSession, WinOjGateway};
+pub use readiness::WinReadinessCheck;
+pub use remember::WinRememberDevice;
 pub use state::{WinStateStore, WinStores};
 pub use system::WinSystem;
 pub use transport::WinTransport;
@@ -113,3 +120,6 @@ pub fn data_dir() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
     Ok(base.join(fp_update::paths::DATA_FOLDER))
 }
+
+mod restore_only;
+pub use restore_only::run as restore_only;

@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod delivery;
+
 use fp_core::recovery::Owner;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -87,6 +90,7 @@ fn run_windows(arguments: Arguments) -> std::io::Result<u8> {
         arguments.owner,
         arguments.directory.clone(),
     )?;
+    let mut delivery = delivery::Delivery::new(arguments.directory.clone());
     let mut next_observation = std::time::Instant::now();
     let ready = monitor
         .readiness()?
@@ -96,10 +100,18 @@ fn run_windows(arguments: Arguments) -> std::io::Result<u8> {
     output.flush()?;
     loop {
         let step = monitor.poll()?;
+        let _ = delivery.poll();
         if matches!(step, Step::Watch | Step::WatchWithoutChannel)
             && std::time::Instant::now() >= next_observation
         {
             let captured = reporter.observe(monitor.managed_restart()).unwrap_or(false);
+            if matches!(monitor.poll()?, Step::Watch | Step::WatchWithoutChannel)
+                && let Ok(now) = fp_windows::watchdog_report::current_millis()
+                && let Ok(Some((id, event))) = reporter
+                    .persist_missing(monitor.managed_restart(), delivery.reserved_until(now))
+            {
+                delivery.start(id, event);
+            }
             next_observation = std::time::Instant::now()
                 + std::time::Duration::from_millis(if captured { 1000 } else { 100 });
         }
@@ -111,6 +123,7 @@ fn run_windows(arguments: Arguments) -> std::io::Result<u8> {
             Step::RefuseUnknownParent => return Ok(4),
             Step::RestoreAndRequireRestart => {
                 let mut report_failed = false;
+                let mut pending_report = None;
                 return Ok(
                     match monitor.recover_with_intent(&arguments.directory, |lease, intent| {
                         let restored = fp_lockdown::win::ports::restore_shell_and_machine(lease);
@@ -119,13 +132,18 @@ fn run_windows(arguments: Arguments) -> std::io::Result<u8> {
                             .ok()
                             .and_then(|duration| i64::try_from(duration.as_millis()).ok());
                         report_failed = now.is_none_or(|now| {
-                            reporter
-                                .persist(
-                                    lease,
-                                    intent == Some(fp_core::watchdog::RestartMode::Managed),
-                                    now,
-                                )
-                                .is_err()
+                            match reporter.persist_crash(
+                                lease,
+                                intent == Some(fp_core::watchdog::RestartMode::Managed),
+                                now,
+                                delivery.reserved_until(now),
+                            ) {
+                                Ok(pending) => {
+                                    pending_report = pending;
+                                    false
+                                }
+                                Err(_) => true,
+                            }
                         });
                         if restored {
                             Ok(())
@@ -134,6 +152,11 @@ fn run_windows(arguments: Arguments) -> std::io::Result<u8> {
                         }
                     }) {
                         Ok(report) if report.remaining == 0 => {
+                            report_failed |= !delivery.finish_bounded();
+                            if let Some((id, event)) = pending_report {
+                                delivery.start(id, event);
+                                report_failed |= !delivery.finish_bounded();
+                            }
                             if monitor.restart_armed()
                                 && parent_image
                                     .launch(monitor.native_restart(), exam_desktop)

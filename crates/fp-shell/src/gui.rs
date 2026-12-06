@@ -204,6 +204,7 @@ pub struct ViewState {
     pub content: RECT,
     pub tab_titles: Vec<String>,
     pub shared_profile: bool,
+    pub university_profile: bool,
 }
 
 impl ViewState {
@@ -233,6 +234,7 @@ impl ViewState {
             content: RECT::default(),
             tab_titles: Vec::new(),
             shared_profile: false,
+            university_profile: false,
         }
     }
 }

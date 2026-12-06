@@ -112,6 +112,26 @@ fn a_typed_address_opens_a_private_site_view() {
 }
 
 #[test]
+fn a_cold_site_displays_loading_chrome_before_the_browser_controller_is_ready() {
+    let mut rig = started();
+    rig.take();
+    rig.send(Event::Toolbar(ToolbarAction::Address("example.com".into())));
+    let view = site_view(&rig);
+    let shown = rig
+        .commands
+        .iter()
+        .position(
+            |command| matches!(command, UiCommand::ShowView { view: current } if *current == view),
+        )
+        .unwrap();
+    let loading = rig.commands.iter().position(|command| matches!(command, UiCommand::SetToolbar(state) if state.mode == ToolbarMode::Site && state.loading.is_some_and(|fraction| fraction > 0.0))).unwrap();
+    assert!(shown < loading);
+    assert!(navigated_to(&rig).is_empty());
+    rig.send(Event::ViewReady { view });
+    assert_eq!(navigated_to(&rig), ["https://example.com/"]);
+}
+
+#[test]
 fn words_become_a_web_search() {
     let mut rig = started();
     rig.take();
@@ -456,6 +476,7 @@ fn a_site_view_that_outlives_a_lock_answers_no_to_everything() {
         rig.app.query(
             view,
             &Query::Resource {
+                method: Some("GET".into()),
                 url: "https://example.com/x.js".into(),
                 kind: ResourceKind::Subresource,
                 source: String::new()
@@ -502,8 +523,12 @@ fn the_start_cards_reach_their_flows() {
     rig.take();
     rig.send(Event::Toolbar(ToolbarAction::StartCard("check".into())));
     let (_, spec) = rig.dialogs.pop_front().expect("the check dialog");
-    assert!(spec.body.contains("vm=0"));
-    assert!(spec.body.contains("Screens: 1"));
+    assert_eq!(spec.kind, DialogKind::DeviceCheck);
+    assert!(spec.body.contains("[ok] Windows 11"));
+    assert!(spec.body.contains("[ok] 1 screen(s)"));
+    assert!(spec.buttons.iter().any(|button| button.id == "again"));
+    assert!(spec.buttons.iter().any(|button| button.id == "copy"));
+    assert_eq!(rig.net.seen_to("api/health").len(), 1);
     rig.send(Event::Toolbar(ToolbarAction::StartCard("about".into())));
     let (_, spec) = rig.dialogs.pop_front().expect("the about dialog");
     assert!(spec.body.contains("What runs on this PC"));

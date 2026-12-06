@@ -46,17 +46,53 @@ impl App {
         }
         let typed = result.text.unwrap_or_default();
         match self.oj_try_exit_code(typed.trim()) {
-            AttemptResult::Accepted => {
-                if !self.oj_release("native exit code accepted") {
-                    self.oj_leave_dialog(Some(
-                        "The PC could not be released just now. Try the code again.".into(),
-                    ));
-                }
-            }
+            AttemptResult::Accepted => self.oj_exit_code_accepted(),
             other => {
                 let note = self.oj_attempt_text(other);
                 self.oj_leave_dialog(Some(note));
             }
+        }
+    }
+
+    pub(crate) fn oj_exit_code_accepted(&mut self) {
+        let Some(exam) = self.oj.exam.as_mut() else {
+            return;
+        };
+        if exam.releasing {
+            return;
+        }
+        exam.releasing = true;
+        let generation = self.lock_generation();
+        let abort = self
+            .oj
+            .exam
+            .as_ref()
+            .and_then(|exam| exam.session.binding())
+            .map(|binding| binding.session.clone())
+            .zip(self.oj.gateway.clone());
+        if let Some((session, gateway)) = abort {
+            self.spawn(
+                move || gateway.prepare_abort(&session),
+                move |app, _| app.oj_complete_exit_code(generation),
+            );
+            self.after(std::time::Duration::from_secs(2), move |app| {
+                app.oj_complete_exit_code(generation)
+            });
+        } else {
+            self.oj_complete_exit_code(generation);
+        }
+    }
+
+    fn oj_complete_exit_code(&mut self, generation: u64) {
+        if self.lock_generation() != generation
+            || self.lock_owner() != Some(crate::lockctl::LockOwner::Native)
+        {
+            return;
+        }
+        if !self.oj_release("native exit code accepted") {
+            self.oj_leave_dialog(Some(
+                "The PC could not be released just now. Try the code again.".into(),
+            ));
         }
     }
 

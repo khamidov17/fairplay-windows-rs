@@ -1,13 +1,58 @@
 use crate::outbox::Event;
 use crate::recovery::Owner;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 pub const MARKER_FILE: &str = "locked.marker";
 pub const MAX_MARKER_BYTES: usize = 16 * 1024;
 pub const KILLED_KIND: &str = "watchdog_app_killed";
+pub const MISSING_KIND: &str = "win_watchdog_missing";
+pub const MISSING_DETAIL: &str = "lock marker removed while locked";
+pub const DIRECT_DELIVERY_RESERVATION_MS: i64 = 15_000;
 pub const KILLED_DETAIL: &str = "FairPlay was force-quit while locked";
 const DOTNET_FILETIME_EPOCH: i64 = 504_911_232_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoticeId {
+    pub owner: Owner,
+    pub episode: u64,
+}
+
+impl NoticeId {
+    pub fn killed(owner: Owner) -> Self {
+        Self { owner, episode: 0 }
+    }
+
+    pub fn valid(self) -> bool {
+        self.owner.pid != 0 && self.owner.creation_filetime != 0 && self.owner.generation != 0
+    }
+
+    pub fn kind(self) -> &'static str {
+        if self.episode == 0 {
+            KILLED_KIND
+        } else {
+            MISSING_KIND
+        }
+    }
+}
+
+pub fn request(event: &Event, version: &str) -> Option<crate::http::ApiRequest> {
+    if !event.valid() || !matches!(event.kind.as_str(), KILLED_KIND | MISSING_KIND) {
+        return None;
+    }
+    let mut request = crate::http::ApiRequest::new(
+        crate::http::Method::Post,
+        format!("api/student/attempts/{}/events", event.attempt_id),
+        version,
+    );
+    request.bearer = zeroize::Zeroizing::new(event.token.clone());
+    request.session = zeroize::Zeroizing::new(event.session.clone().unwrap_or_default());
+    request.body = zeroize::Zeroizing::new(serde_json::to_vec(&serde_json::json!({
+        "events": [{"type": event.kind, "detail": event.detail, "client_time": event.client_time}]
+    })).ok()?);
+    Some(request)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -76,6 +121,13 @@ impl ManagedReport {
         event.valid().then_some(event)
     }
 
+    pub fn missing_at(&self, now_ms: i64) -> Option<Event> {
+        let mut event = self.event_at(now_ms)?;
+        event.kind = MISSING_KIND.to_owned();
+        event.detail = MISSING_DETAIL.to_owned();
+        Some(event)
+    }
+
     pub fn event_at(&self, now_ms: i64) -> Option<Event> {
         let time = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms) * 1_000_000)
             .ok()?
@@ -99,6 +151,32 @@ mod tests {
     }
     fn marker() -> serde_json::Value {
         serde_json::json!({"ServerUrl":"https://untrusted.invalid/", "AttemptId":"attempt-one", "Token":"private-token", "Session":"session-one", "OwnerPid":123, "OwnerStartTicks":DOTNET_FILETIME_EPOCH + 9876, "LockGeneration":7})
+    }
+
+    #[test]
+    fn network_request_uses_only_bound_attempt_and_fixed_event_fields() {
+        let report =
+            ManagedReport::from_marker(owner(), &serde_json::to_vec(&marker()).unwrap()).unwrap();
+        for event in [
+            report.event_at(1_800_000_000_000).unwrap(),
+            report.missing_at(1_800_000_000_000).unwrap(),
+        ] {
+            let request = request(&event, "0.9.0").unwrap();
+            assert_eq!(request.endpoint, "api/student/attempts/attempt-one/events");
+            assert_eq!(request.bearer.as_str(), "private-token");
+            assert_eq!(request.session.as_str(), "session-one");
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["events"][0]["type"], event.kind);
+            assert_eq!(body["events"][0]["detail"], event.detail);
+            assert!(
+                !String::from_utf8(request.body.to_vec())
+                    .unwrap()
+                    .contains("untrusted.invalid")
+            );
+        }
+        let mut invalid = report.event_at(0).unwrap();
+        invalid.attempt_id = "../elsewhere".to_owned();
+        assert!(request(&invalid, "0.9.0").is_none());
     }
 
     #[test]

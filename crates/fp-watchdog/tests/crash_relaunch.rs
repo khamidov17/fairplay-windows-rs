@@ -75,7 +75,7 @@ mod windows_test {
             .unwrap()
             .launch(&lease, GENERATION)
             .unwrap();
-        if mode == "managed" {
+        if mode.starts_with("managed") {
             let owner = lease.owner();
             let marker = serde_json::json!({
                 "ServerUrl": "https://untrusted-marker.example/",
@@ -90,7 +90,7 @@ mod windows_test {
         }
         let restart = match mode {
             "site" => Some(RestartMode::Site),
-            "managed" => Some(RestartMode::Managed),
+            "managed" | "managed-tamper" | "managed-disarmed" => Some(RestartMode::Managed),
             "native" | "disarmed" => Some(RestartMode::Native),
             "prelock" => None,
             _ => panic!("unknown test mode"),
@@ -98,24 +98,26 @@ mod windows_test {
         if let Some(restart) = restart {
             child.arm_restart(restart).unwrap();
         }
-        if mode == "disarmed" {
+        if matches!(mode, "disarmed" | "managed-disarmed") {
             child.disarm_restart().unwrap();
         }
-        if mode == "managed" {
+        if mode.starts_with("managed") {
             std::thread::sleep(Duration::from_millis(750));
         }
         write_atomic(
             &root.join("parent-ready"),
             &child.readiness().encode().unwrap(),
         );
-        wait_file(&root.join("die"), Duration::from_secs(20));
-        if mode == "managed" {
+        if matches!(mode, "managed-tamper" | "managed-disarmed") {
+            wait_file(&root.join("remove-marker"), Duration::from_secs(20));
             let deadline = Instant::now() + Duration::from_secs(2);
             while let Err(error) = std::fs::remove_file(state.join("locked.marker")) {
                 assert!(Instant::now() < deadline, "marker removal failed: {error}");
                 std::thread::sleep(Duration::from_millis(20));
             }
+            write_atomic(&root.join("marker-removed"), b"removed");
         }
+        wait_file(&root.join("die"), Duration::from_secs(20));
         std::process::exit(9);
     }
 
@@ -154,6 +156,31 @@ mod windows_test {
             ready.helper_creation_filetime
         );
         assert_eq!(ready.owner.pid, parent.0.id());
+        if matches!(mode, "managed-tamper" | "managed-disarmed") {
+            std::fs::write(fixture.0.join("remove-marker"), b"remove").unwrap();
+            wait_file(&fixture.0.join("marker-removed"), Duration::from_secs(3));
+            if mode == "managed-tamper" {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let snapshot = fp_windows::outbox_store::WindowsOutboxStore::open(
+                        fixture.0.join("state/event-outbox.dat"),
+                    )
+                    .and_then(|mut store| store.load());
+                    if snapshot.is_ok_and(|snapshot| snapshot.pending() == 1) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "missing marker report not queued while parent alive"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(parent.0.try_wait().unwrap().is_none());
+                assert!(!helper.has_exited().unwrap());
+            } else {
+                std::thread::sleep(Duration::from_millis(1250));
+            }
+        }
         std::fs::write(fixture.0.join("die"), b"exit").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -166,7 +193,7 @@ mod windows_test {
         }
         assert!(helper.wait_for_exit(Duration::from_secs(10)).unwrap());
         assert_eq!(helper.exit_code().unwrap(), Some(10));
-        if matches!(mode, "prelock" | "disarmed") {
+        if matches!(mode, "prelock" | "disarmed" | "managed-disarmed") {
             assert!(!fixture.0.join("relaunched").exists());
         } else {
             wait_file(&fixture.0.join("relaunched"), Duration::from_secs(5));
@@ -187,14 +214,25 @@ mod windows_test {
         )
         .unwrap();
         let snapshot = outbox.load().unwrap();
-        assert_eq!(snapshot.pending(), usize::from(mode == "managed"));
-        if mode == "managed" {
+        assert_eq!(
+            snapshot.pending(),
+            match mode {
+                "managed" => 1,
+                "managed-tamper" => 2,
+                _ => 0,
+            }
+        );
+        if matches!(mode, "managed" | "managed-tamper") {
             let decoded: serde_json::Value =
                 serde_json::from_slice(&snapshot.encode().unwrap()).unwrap();
+            let events = decoded["entries"].as_array().unwrap();
             assert_eq!(
-                decoded["entries"][0]["event"]["kind"],
+                events.last().unwrap()["event"]["kind"],
                 "watchdog_app_killed"
             );
+            if mode == "managed-tamper" {
+                assert_eq!(events[0]["event"]["kind"], "win_watchdog_missing");
+            }
         }
         println!("watchdog process scenario passed: {mode}");
     }
@@ -206,7 +244,15 @@ mod windows_test {
             act_parent(&root, &std::env::var(MODE).unwrap());
             return;
         }
-        for mode in ["prelock", "site", "native", "managed", "disarmed"] {
+        for mode in [
+            "prelock",
+            "site",
+            "native",
+            "managed",
+            "disarmed",
+            "managed-tamper",
+            "managed-disarmed",
+        ] {
             scenario(mode);
         }
     }

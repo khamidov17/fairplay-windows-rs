@@ -218,7 +218,7 @@ fn affinity(hwnd: HWND) -> Result<u32, WindowError> {
     }
 }
 
-pub trait VpnTrustEvidence {}
+pub trait VpnTrustEvidence: Send + Sync {}
 
 pub trait VpnTrustVerifier {
     fn verify(
@@ -251,7 +251,7 @@ impl TrustedVpnForeground {
         })
     }
 
-    fn holds(&self, pid: u32) -> bool {
+    pub fn holds(&self, pid: u32) -> bool {
         self.process.identity().pid() == pid && matches!(self.process.has_exited(), Ok(false))
     }
 }

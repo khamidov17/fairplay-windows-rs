@@ -247,6 +247,10 @@ impl PanePolicy for ApplicationPolicy {
         });
     }
 
+    fn asset_origin(&self) -> Option<&str> {
+        self.server_page.then_some(self.server_origin.as_str())
+    }
+
     fn document_scripts(&self) -> Vec<String> {
         let mut scripts = vec![fp_modes::file_access::guard_script(
             &self.server_origin,
@@ -299,10 +303,11 @@ impl PanePolicy for ApplicationPolicy {
             n.source.as_deref().unwrap_or_default(),
         )
     }
-    fn resource(&mut self, url: &str, document: bool, _method: Option<&str>) -> bool {
+    fn resource(&mut self, url: &str, document: bool, method: Option<&str>) -> bool {
         self.host.resource_requested(
             self.view,
             url,
+            method,
             crate::browser_events::resource_kind(url, document, self.main_target.as_deref()),
             &self.source,
         )
@@ -326,13 +331,41 @@ impl PanePolicy for ApplicationPolicy {
         self.main_target = Some(url.into());
         self.host.send(Event::ContentLoading { view: self.view });
     }
-    fn ended(&mut self, url: &str, id: u64, success: bool) {
+    #[cfg(windows)]
+    fn certificate_error(
+        &mut self,
+        url: &str,
+        leaf: &[u8],
+        issuers: &[Vec<u8>],
+        name_mismatch: bool,
+    ) -> api::CertificateAction {
+        self.host
+            .page_certificate_error(self.view, url, leaf, issuers, name_mismatch)
+    }
+    fn navigation_failure(
+        &mut self,
+        url: &str,
+        id: u64,
+        connection: bool,
+        cancelled: bool,
+        tls: bool,
+    ) {
+        self.host.send(Event::NavigationFailure {
+            view: self.view,
+            nav_id: id,
+            url: url.into(),
+            connection,
+            cancelled,
+            tls,
+        });
+    }
+    fn navigation_result(&mut self, url: &str, id: u64, success: bool, http_status: Option<u16>) {
         self.host.send(Event::NavigationCompleted {
             view: self.view,
             nav_id: id,
             ok: success,
             url: url.into(),
-            http_status: None,
+            http_status,
         });
     }
 }

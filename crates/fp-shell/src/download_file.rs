@@ -1,14 +1,76 @@
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, GetFileInformationByHandle,
+    SetFileInformationByHandle,
 };
 
 pub struct Reservation {
     _folders: Vec<File>,
-    _file: File,
+    file: Option<File>,
+    path: PathBuf,
+    identity: (u32, u64),
+    keep: bool,
+}
+
+impl Reservation {
+    pub fn finish(mut self, success: bool) {
+        self.keep = success;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if !self.keep {
+            let _ = remove_owned(&self.path, self.identity);
+        }
+    }
+}
+
+fn identity(file: &File) -> Option<(u32, u64)> {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return None;
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    Some((
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+fn remove_owned(path: &Path, expected: (u32, u64)) -> Option<()> {
+    let file = match OpenOptions::new()
+        .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(()),
+        Err(_) => return None,
+    };
+    if identity(&file)? != expected {
+        return None;
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .ok()?;
+    Some(())
 }
 
 pub fn reserve(folder: &Path, name: &str) -> Option<Reservation> {
@@ -53,9 +115,13 @@ pub fn reserve(folder: &Path, name: &str) -> Option<Reservation> {
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
         .open(folder.join(name))
         .ok()?;
+    let identity = identity(&file)?;
     Some(Reservation {
         _folders: directories,
-        _file: file,
+        file: Some(file),
+        path: folder.join(name),
+        identity,
+        keep: false,
     })
 }
 
@@ -106,10 +172,38 @@ mod tests {
         assert!(std::fs::remove_file(root.join("answers.pdf")).is_err());
         assert!(std::fs::rename(&root, root.with_extension("moved")).is_err());
         assert!(reserve(&root, "../outside.pdf").is_none());
-        drop(reservation);
+        reservation.finish(true);
         std::fs::write(root.join("answers.pdf"), b"kept").unwrap();
         assert!(reserve(&root, "answers.pdf").is_none());
         assert_eq!(std::fs::read(root.join("answers.pdf")).unwrap(), b"kept");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn interrupted_and_unstarted_reservations_remove_only_their_own_partial_file() {
+        let root = std::env::temp_dir().join(format!(
+            "fp-download-cleanup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let reservation = reserve(&root, "partial.pdf").unwrap();
+        std::fs::write(root.join("partial.pdf"), b"partial bytes").unwrap();
+        reservation.finish(false);
+        assert!(!root.join("partial.pdf").exists());
+        drop(reserve(&root, "not-started.pdf").unwrap());
+        assert!(!root.join("not-started.pdf").exists());
+        let mut reservation = reserve(&root, "replaced.pdf").unwrap();
+        drop(reservation.file.take());
+        std::fs::rename(root.join("replaced.pdf"), root.join("original.pdf")).unwrap();
+        std::fs::write(root.join("replaced.pdf"), b"someone else's file").unwrap();
+        drop(reservation);
+        assert_eq!(
+            std::fs::read(root.join("replaced.pdf")).unwrap(),
+            b"someone else's file"
+        );
+        assert!(root.join("original.pdf").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

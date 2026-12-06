@@ -21,16 +21,19 @@ use windows_sys::{
             Ndis::IfOperStatusUp,
         },
         System::{
+            Environment::ExpandEnvironmentStringsW,
             Registry::{
-                HKEY, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_WOW64_64KEY, REG_MULTI_SZ,
-                REG_SZ, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegCloseKey,
-                RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+                HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS,
+                KEY_QUERY_VALUE, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ,
+                RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegCloseKey,
+                RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW,
             },
             RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
             StationsAndDesktops::{
                 CloseDesktop, DESKTOP_READOBJECTS, GetThreadDesktop, GetUserObjectInformationW,
                 HDESK, OpenInputDesktop, UOI_NAME,
             },
+            SystemInformation::GetWindowsDirectoryW,
             Threading::{GetCurrentProcessId, GetCurrentThreadId},
         },
         UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS, SM_REMOTESESSION},
@@ -264,6 +267,128 @@ impl Drop for RegistryKey {
     }
 }
 
+pub fn custom_cursors() -> Result<Option<String>, ProbeError> {
+    let mut root = [0u16; 32_768];
+    let length = unsafe { GetWindowsDirectoryW(root.as_mut_ptr(), root.len() as u32) };
+    if length == 0 {
+        return Err(ProbeError::Unavailable(unsafe { GetLastError() }));
+    }
+    if length as usize >= root.len() {
+        return Err(ProbeError::Limit);
+    }
+    let root = String::from_utf16(&root[..length as usize]).map_err(|_| ProbeError::InvalidData)?;
+    cursor_values("Control Panel\\Cursors", &root)
+}
+
+fn cursor_values(subkey: &str, windows: &str) -> Result<Option<String>, ProbeError> {
+    let path: Vec<_> = subkey.encode_utf16().chain(Some(0)).collect();
+    let mut key = null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(ProbeError::Unavailable(status));
+    }
+    let key = RegistryKey(key);
+    let mut odd = Vec::new();
+    for index in 0..4_096 {
+        let mut name = [0u16; 16_384];
+        let mut value = [0u16; 4_096];
+        let mut name_len = name.len() as u32;
+        let mut value_len = size_of_val(&value) as u32;
+        let mut kind = 0;
+        let status = unsafe {
+            RegEnumValueW(
+                key.0,
+                index,
+                name.as_mut_ptr(),
+                &mut name_len,
+                null(),
+                &mut kind,
+                value.as_mut_ptr().cast(),
+                &mut value_len,
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            return Ok((!odd.is_empty()).then(|| odd.join(",")));
+        }
+        if status != ERROR_SUCCESS {
+            return Err(ProbeError::Unavailable(status));
+        }
+        if kind != REG_SZ && kind != REG_EXPAND_SZ {
+            continue;
+        }
+        if name_len as usize >= name.len()
+            || value_len as usize > size_of_val(&value)
+            || !value_len.is_multiple_of(2)
+        {
+            return Err(ProbeError::InvalidData);
+        }
+        let value = decode_registry_strings(REG_SZ, &value[..value_len as usize / 2])?;
+        let value = value.first().ok_or(ProbeError::InvalidData)?;
+        if value.trim().is_empty() || !value.contains('.') {
+            continue;
+        }
+        let expanded = expand_cursor_path(value)?;
+        if !standard_cursor(&expanded, windows) && odd.len() < 5 {
+            let name = String::from_utf16(&name[..name_len as usize])
+                .map_err(|_| ProbeError::InvalidData)?;
+            let filename = expanded.rsplit(['\\', '/']).next().unwrap_or(&expanded);
+            odd.push(format!(
+                "{}={}",
+                name.chars().take(128).collect::<String>(),
+                filename.chars().take(128).collect::<String>()
+            ));
+        }
+    }
+    Err(ProbeError::Limit)
+}
+
+fn expand_cursor_path(value: &str) -> Result<String, ProbeError> {
+    let source: Vec<_> = value.encode_utf16().chain(Some(0)).collect();
+    let mut expanded = [0u16; 4_096];
+    let length = unsafe {
+        ExpandEnvironmentStringsW(
+            source.as_ptr(),
+            expanded.as_mut_ptr(),
+            expanded.len() as u32,
+        )
+    };
+    if length == 0 {
+        return Err(ProbeError::Unavailable(unsafe { GetLastError() }));
+    }
+    if length as usize > expanded.len() {
+        return Err(ProbeError::Limit);
+    }
+    String::from_utf16(&expanded[..length as usize - 1]).map_err(|_| ProbeError::InvalidData)
+}
+
+fn standard_cursor(path: &str, windows: &str) -> bool {
+    let path = path.replace('/', "\\").to_lowercase();
+    let prefix = format!(
+        "{}\\cursors\\",
+        windows
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_lowercase()
+    );
+    path.strip_prefix(&prefix).is_some_and(|remaining| {
+        !remaining.is_empty()
+            && remaining
+                .split('\\')
+                .all(|part| !matches!(part, ".." | ".") && !part.contains(':'))
+    })
+}
+
 fn virtual_pci() -> Result<Option<String>, ProbeError> {
     let mut key = null_mut();
     let status = unsafe {
@@ -413,6 +538,82 @@ mod tests {
         fn drop(&mut self) {
             unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, self.0.as_ptr()) };
         }
+    }
+
+    #[test]
+    fn cursor_paths_use_actual_windows_directory_and_reject_prefix_tricks() {
+        assert!(standard_cursor(
+            r"D:\Windows\Cursors\arrow.cur",
+            r"D:\Windows"
+        ));
+        assert!(standard_cursor(
+            "d:/WINDOWS/cursors/arrow.cur",
+            r"D:\Windows"
+        ));
+        for path in [
+            r"C:\Windows\Cursors\arrow.cur",
+            r"D:\Windows\CursorsElsewhere\notes.cur",
+            r"D:\Windows\Cursors\..\notes.cur",
+            r"D:\Windows\Cursors\arrow.cur:notes",
+            r"D:\Windows\Cursors\",
+        ] {
+            assert!(!standard_cursor(path, r"D:\Windows"), "{path}");
+        }
+    }
+
+    #[test]
+    fn native_cursor_registry_enumerates_new_roles_and_ignores_scheme_names() {
+        let path = format!(
+            "Software\\FairPlayRustTests\\Cursors\\{}-{}",
+            std::process::id(),
+            OsRng.next_u64()
+        );
+        let fixture = RegistryFixture(path.encode_utf16().chain(Some(0)).collect());
+        let mut key = null_mut();
+        assert_eq!(
+            unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    fixture.0.as_ptr(),
+                    0,
+                    null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE | KEY_WOW64_64KEY,
+                    null(),
+                    &mut key,
+                    null_mut(),
+                )
+            },
+            ERROR_SUCCESS
+        );
+        let key = RegistryKey(key);
+        for (name, value) in [
+            ("Arrow", r"D:\Windows\Cursors\arrow.cur"),
+            ("", "Windows Default"),
+            ("Pin", r"C:\Users\student\notes.cur"),
+            ("NewRole", r"D:\Windows\CursorsElsewhere\cheat.ani"),
+        ] {
+            let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+            let value: Vec<_> = value.encode_utf16().chain(Some(0)).collect();
+            assert_eq!(
+                unsafe {
+                    RegSetValueExW(
+                        key.0,
+                        name.as_ptr(),
+                        0,
+                        REG_SZ,
+                        value.as_ptr().cast(),
+                        size_of_val(value.as_slice()) as u32,
+                    )
+                },
+                ERROR_SUCCESS
+            );
+        }
+        let custom = cursor_values(&path, r"D:\Windows").unwrap().unwrap();
+        assert!(custom.contains("Pin=notes.cur"));
+        assert!(custom.contains("NewRole=cheat.ani"));
+        assert!(!custom.contains("Arrow="));
+        assert!(!custom.contains("Default"));
     }
 
     #[test]

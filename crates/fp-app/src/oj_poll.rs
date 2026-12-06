@@ -247,6 +247,9 @@ impl App {
         {
             return;
         }
+        if result.is_ok() || matches!(&result, Err(NetFailure::Tls)) {
+            self.oj_vpn_answered();
+        }
         let mut done = Done {
             fixed: None,
             outcome: Outcome::Other,
@@ -463,7 +466,12 @@ impl App {
         done.status = Some((String::new(), false));
         let envelope = reply.body.clone();
         self.oj_persist(contest, bound, envelope, marks_recovered);
+        self.oj_apply_hold();
+        if self.oj.exam.as_ref().is_some_and(|exam| exam.held_view) {
+            done.status = Some((crate::oj_hold::HOLD_TEXT.into(), false));
+        }
         self.oj_close_forbidden_tabs();
+        self.oj_reconcile_references();
         let Some(exam) = self.oj.exam.as_mut() else {
             return false;
         };
@@ -530,6 +538,7 @@ impl App {
     /// The end of a native exam by an authorised path: the lock and the helper go (`release_lock`), then the
     /// saved record, the timers and the views. False when the lock did not release (nothing else changes).
     pub(crate) fn oj_release(&mut self, reason: &'static str) -> bool {
+        self.oj_vpn_end(false);
         let Some(exam) = self.oj.exam.as_mut() else {
             return false;
         };
@@ -565,7 +574,7 @@ impl App {
             self.dismiss(dialog);
         }
         for view in exam.tabs.keys() {
-            self.close_view(*view, *view != exam.main);
+            self.close_view(*view, false);
         }
         self.oj.starting = false;
         self.emit(UiCommand::SetToolbar(ToolbarState::default()));

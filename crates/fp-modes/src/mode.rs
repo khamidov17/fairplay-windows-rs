@@ -383,6 +383,10 @@ impl ModePolicy {
         self.auto_open.mark_opened(session, page);
     }
 
+    pub fn open_book_failed(&mut self, session: &str, page: &Url) {
+        self.auto_open.failed(session, page);
+    }
+
     pub fn open_book_reset(&mut self) {
         self.auto_open.reset();
     }

@@ -35,7 +35,21 @@ struct Journal {
     #[serde(rename = "Existed")]
     existed: bool,
     #[serde(rename = "Prior")]
-    prior: Option<u32>,
+    #[serde(deserialize_with = "prior_dword")]
+    prior: Option<i32>,
+}
+
+fn prior_dword<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<i32>, D::Error> {
+    let value = Option::<i64>::deserialize(deserializer)?;
+    value
+        .map(|value| {
+            if (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&value) {
+                Ok(value as u32 as i32)
+            } else {
+                Err(serde::de::Error::custom("invalid prior DWORD"))
+            }
+        })
+        .transpose()
 }
 
 pub struct MachinePolicy {
@@ -59,7 +73,7 @@ impl MachinePolicy {
 
     /// A journal left by a run that could not restore (e.g. the next launch was not elevated).
     pub fn has_leftover(&self) -> bool {
-        self.path().exists()
+        !matches!(crate::journal::read(&self.path(), 4096), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     }
 
     /// Apply while locked. Returns true when the machine policy is in force.
@@ -68,12 +82,13 @@ impl MachinePolicy {
             return false;
         }
         let path = self.path();
-        if path.exists() {
-            if crate::journal::read(&path, 4096)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Journal>(&bytes).ok())
-                .is_none()
-            {
+        let existing = match crate::journal::read(&path, 4096) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return false,
+        };
+        if let Some(bytes) = existing {
+            if serde_json::from_slice::<Journal>(&bytes).is_err() {
                 return false;
             }
         } else {
@@ -83,7 +98,7 @@ impl MachinePolicy {
             };
             let journal = Journal {
                 existed: prior.existed,
-                prior: prior.dword,
+                prior: prior.dword.map(|value| value as i32),
             };
             let written = serde_json::to_vec(&journal)
                 .is_ok_and(|json| crate::journal::write(&path, &json).is_ok());
@@ -92,7 +107,13 @@ impl MachinePolicy {
                 return false;
             }
         }
-        if self.backend.write(1).is_err() {
+        if self.backend.write(1).is_err()
+            || self.backend.read()
+                != Ok(PriorValue {
+                    existed: true,
+                    dword: Some(1),
+                })
+        {
             return false;
         }
         (self.log)("lock", "machine policy applied (HideFastUserSwitching=1)");
@@ -102,23 +123,35 @@ impl MachinePolicy {
     /// Put the prior value back. Needs elevation; returns false (journal kept) without it.
     pub fn restore(&self) -> bool {
         let path = self.path();
-        if !path.exists() {
-            return true;
-        }
+        let bytes = match crate::journal::read(&path, 4096) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        };
         if !self.backend.is_elevated() {
             return false;
         }
-        let Ok(bytes) = crate::journal::read(&path, 4096) else {
-            return false;
-        };
         let Ok(journal) = serde_json::from_slice::<Journal>(&bytes) else {
             return false;
         };
         let done = match (journal.existed, journal.prior) {
-            (true, Some(prior)) => self.backend.write(prior),
+            (true, Some(prior)) => self.backend.write(prior as u32),
             _ => self.backend.delete(),
         };
-        if done.is_err() || std::fs::remove_file(&path).is_err() {
+        let expected = match (journal.existed, journal.prior) {
+            (true, Some(prior)) => PriorValue {
+                existed: true,
+                dword: Some(prior as u32),
+            },
+            _ => PriorValue {
+                existed: false,
+                dword: None,
+            },
+        };
+        if done.is_err()
+            || self.backend.read() != Ok(expected)
+            || crate::journal::remove_matching(&path, &bytes).is_err()
+        {
             return false;
         }
         (self.log)("lock", "machine policy restored");
@@ -146,6 +179,7 @@ mod tests {
         value: Mutex<PriorValue>,
         current: Mutex<Option<u32>>,
         fail_write: Mutex<bool>,
+        ignore_write: Mutex<bool>,
     }
     impl Fake {
         fn new(existed: bool, dword: Option<u32>) -> Arc<Self> {
@@ -154,6 +188,7 @@ mod tests {
                 value: Mutex::new(PriorValue { existed, dword }),
                 current: Mutex::new(dword),
                 fail_write: Mutex::new(false),
+                ignore_write: Mutex::new(false),
             })
         }
     }
@@ -168,6 +203,9 @@ mod tests {
             if *self.fail_write.lock().unwrap() {
                 return Err("denied".into());
             }
+            if *self.ignore_write.lock().unwrap() {
+                return Ok(());
+            }
             *self.current.lock().unwrap() = Some(value);
             *self.value.lock().unwrap() = PriorValue {
                 existed: true,
@@ -176,6 +214,9 @@ mod tests {
             Ok(())
         }
         fn delete(&self) -> Result<(), String> {
+            if *self.ignore_write.lock().unwrap() {
+                return Ok(());
+            }
             *self.current.lock().unwrap() = None;
             *self.value.lock().unwrap() = PriorValue {
                 existed: false,
@@ -193,6 +234,42 @@ mod tests {
         )
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn dangling_journal_redirect_remains_pending_without_machine_effects() {
+        let fake = Fake::new(true, Some(9));
+        let (policy, directory) = policy(&fake);
+        let target = directory.join("redirect-target");
+        std::fs::create_dir(&target).unwrap();
+        let path = directory.join(FILE_NAME);
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&path).arg(&target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status().unwrap();
+        assert!(status.success());
+        std::fs::remove_dir(&target).unwrap();
+        assert!(!path.exists());
+        assert!(policy.has_leftover());
+        assert!(!policy.restore());
+        assert!(!policy.apply());
+        assert_eq!(*fake.current.lock().unwrap(), Some(9));
+        assert!(std::fs::symlink_metadata(&path).is_ok());
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn unreadable_journal_is_pending_and_does_not_apply_or_report_restoration() {
+        let fake = Fake::new(true, Some(9));
+        let (policy, directory) = policy(&fake);
+        std::fs::create_dir(directory.join(FILE_NAME)).unwrap();
+        assert!(policy.has_leftover());
+        assert!(!policy.restore());
+        assert!(!policy.apply());
+        assert_eq!(*fake.current.lock().unwrap(), Some(9));
+    }
+
     #[test]
     fn corrupt_existing_journal_refuses_a_new_machine_policy_effect() {
         let fake = Fake::new(true, Some(9));
@@ -201,6 +278,65 @@ mod tests {
         assert!(!policy.apply());
         assert_eq!(*fake.current.lock().unwrap(), Some(9));
         assert_eq!(std::fs::read(directory.join(FILE_NAME)).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn source_signed_and_prior_rust_unsigned_dwords_restore_identical_bits() {
+        for prior in ["-1", "4294967295", "-2147483648", "2147483648"] {
+            let fake = Fake::new(true, Some(1));
+            let (policy, directory) = policy(&fake);
+            let bytes = format!("{{\"Existed\":true,\"Prior\":{prior}}}");
+            std::fs::write(directory.join(FILE_NAME), bytes).unwrap();
+            assert!(policy.restore());
+            assert_eq!(
+                *fake.current.lock().unwrap(),
+                Some(prior.parse::<i64>().unwrap() as u32)
+            );
+        }
+        let fake = Fake::new(true, Some(u32::MAX));
+        let (policy, directory) = policy(&fake);
+        assert!(policy.apply());
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(value["Prior"], -1);
+        assert!(policy.restore());
+        assert_eq!(*fake.current.lock().unwrap(), Some(u32::MAX));
+    }
+
+    #[test]
+    fn invalid_prior_dword_retains_the_record_without_registry_changes() {
+        for prior in ["-2147483649", "4294967296"] {
+            let fake = Fake::new(true, Some(1));
+            let (policy, directory) = policy(&fake);
+            let bytes = format!("{{\"Existed\":true,\"Prior\":{prior}}}");
+            std::fs::write(directory.join(FILE_NAME), &bytes).unwrap();
+            assert!(!policy.restore());
+            assert!(!policy.apply());
+            assert_eq!(*fake.current.lock().unwrap(), Some(1));
+            assert_eq!(
+                std::fs::read(directory.join(FILE_NAME)).unwrap(),
+                bytes.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn successful_api_without_observed_effect_never_discards_recovery() {
+        for original in [None, Some(9)] {
+            let fake = Fake::new(original.is_some(), original);
+            let (policy, directory) = policy(&fake);
+            *fake.ignore_write.lock().unwrap() = true;
+            assert!(!policy.apply());
+            assert!(directory.join(FILE_NAME).exists());
+            *fake.ignore_write.lock().unwrap() = false;
+            assert!(policy.apply());
+            *fake.ignore_write.lock().unwrap() = true;
+            assert!(!policy.restore());
+            assert!(directory.join(FILE_NAME).exists());
+            *fake.ignore_write.lock().unwrap() = false;
+            assert!(policy.restore());
+            assert_eq!(*fake.current.lock().unwrap(), original);
+        }
     }
 
     #[test]

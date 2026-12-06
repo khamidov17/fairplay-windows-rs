@@ -21,16 +21,13 @@ use fp_lockdown::win::ports::{External, WindowsSetup, windows_ports};
 use fp_windows::lock_marker::{OperationGuard, UpdateLockMarker};
 use fp_windows::runtime::ApplicationLease;
 use fp_windows::watchdog::JOURNAL_FILE;
-use std::io::Write;
 use std::mem::ManuallyDrop;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const LOG_FILE: &str = "lockdown.log";
-/// The log is cut to a fresh file when it passes this size (the old one is kept once as `.old`).
-const LOG_LIMIT: u64 = 256 * 1024;
 /// Development builds only: extra program names that stay open, separated by commas.
 const DEV_KEEP_VARIABLE: &str = "FAIRPLAY_DEV_KEEP";
 
@@ -39,32 +36,17 @@ pub struct WinLock {
     generation: Arc<AtomicU64>,
     transition: Mutex<()>,
     marker: UpdateLockMarker,
+    vpn: super::vpn::VpnHost,
     operation: ManuallyDrop<Mutex<Option<OperationGuard>>>,
 }
 
-struct FileLog {
-    path: PathBuf,
-    gate: Mutex<()>,
-}
-
-impl FileLog {
-    fn line(&self, category: &str, message: &str) {
-        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        if std::fs::metadata(&self.path).is_ok_and(|meta| meta.len() > LOG_LIMIT) {
-            let _ = std::fs::rename(&self.path, self.path.with_extension("log.old"));
-        }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
-            let clean: String = message
-                .chars()
-                .map(|ch| if ch.is_control() { ' ' } else { ch })
-                .take(400)
-                .collect();
-            let _ = writeln!(file, "{category}: {clean}");
-        }
+fn release_idle_operation(
+    operation: &mut Option<OperationGuard>,
+    status: LockStatus,
+    marker_pending: bool,
+) {
+    if !status.locked && !status.previewing && !status.restore_pending && !marker_pending {
+        *operation = None;
     }
 }
 
@@ -78,13 +60,16 @@ impl WinLock {
         lease: &'static ApplicationLease,
     ) -> Result<Self, String> {
         let state_dir = lease.directory().to_path_buf();
-        let file_log = Arc::new(FileLog {
-            path: state_dir.join(LOG_FILE),
-            gate: Mutex::new(()),
-        });
+        let file_log = Arc::new(
+            fp_windows::diagnostic_log::DiagnosticLog::start(
+                state_dir.join("logs"),
+                config.is_dev(),
+            )
+            .map_err(|_| "the diagnostic worker could not start".to_owned())?,
+        );
         let log: LogSink = {
             let file_log = file_log.clone();
-            Arc::new(move |category: &str, message: &str| file_log.line(category, message))
+            Arc::new(move |category: &str, message: &str| file_log.write(category, message))
         };
         let ports = windows_ports(
             External {
@@ -148,31 +133,44 @@ impl WinLock {
             generation,
             transition: Mutex::new(()),
             marker: UpdateLockMarker::new(lease.identity()),
+            vpn: super::vpn::VpnHost::default(),
             operation: ManuallyDrop::new(Mutex::new(None)),
         })
     }
 }
 
 impl LockHost for WinLock {
+    fn ensure_restore_run_once(&self) -> bool {
+        fp_windows::run_once::RunOnce::default()
+            .arm_current()
+            .is_ok()
+    }
     fn recover_on_start(&self) -> RecoverReport {
-        let operation = if self.marker.is_pending() {
-            match OperationGuard::acquire(self.marker.directory()) {
-                Ok(operation) => Some(operation),
-                Err(_) => {
-                    return RecoverReport {
-                        restored_something: false,
-                        clean: false,
-                    };
-                }
+        let operation = match OperationGuard::acquire(self.marker.directory()) {
+            Ok(operation) => operation,
+            Err(_) => {
+                return RecoverReport {
+                    restored_something: false,
+                    clean: false,
+                };
             }
-        } else {
-            None
         };
+        if fp_windows::run_once::ensure_no_live_legacy_owner(self.marker.directory()).is_err() {
+            return RecoverReport {
+                restored_something: false,
+                clean: false,
+            };
+        }
         let recovery = self.inner.recover_on_start();
         let mut clean = recovery.outcome.is_none_or(|outcome| outcome.clean())
             && !self.inner.status().restore_pending;
-        if clean && let Some(operation) = operation.as_ref() {
-            clean = self.marker.clear_recovered_owner(operation).is_ok();
+        if clean && self.marker.is_pending() {
+            clean = self.marker.clear_recovered_owner(&operation).is_ok();
+        }
+        if clean {
+            let recovery_entry = fp_windows::run_once::RunOnce::default();
+            let _ = recovery_entry.clear();
+            let _ = recovery_entry.remove_legacy();
         }
         RecoverReport {
             restored_something: recovery
@@ -220,12 +218,22 @@ impl LockHost for WinLock {
                     .map_err(|_| LockError::RecoveryMarkerUnavailable)?,
             );
         }
+        if !self.ensure_restore_run_once() {
+            release_idle_operation(
+                &mut operation,
+                self.inner.status(),
+                self.marker.is_pending(),
+            );
+            return Err(LockError::RecoveryMarkerUnavailable);
+        }
         let previous = match self.marker.begin(generation) {
             Ok(previous) => previous,
             Err(_) => {
-                if !self.marker.is_pending() {
-                    *operation = None;
-                }
+                release_idle_operation(
+                    &mut operation,
+                    self.inner.status(),
+                    self.marker.is_pending(),
+                );
                 return Err(LockError::RecoveryMarkerUnavailable);
             }
         };
@@ -233,9 +241,10 @@ impl LockHost for WinLock {
         let result = self.inner.lock_with_generation(options, generation);
         if result.is_err() {
             let status = self.inner.status();
-            if !status.locked && !status.restore_pending {
+            if !status.locked && !status.previewing && !status.restore_pending {
                 self.generation.store(prior, Ordering::SeqCst);
                 if self.marker.cancel(generation, previous).is_ok() && !self.marker.is_pending() {
+                    let _ = fp_windows::run_once::RunOnce::default().clear();
                     *operation = None;
                 }
             }
@@ -249,6 +258,7 @@ impl LockHost for WinLock {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let _reason = authority.reason();
+        self.vpn.end(self.inner.vpn_front());
         self.inner.unlock();
         let status = self.inner.status();
         if !status.locked
@@ -258,6 +268,7 @@ impl LockHost for WinLock {
                 .release(self.generation.load(Ordering::SeqCst))
                 .is_ok()
         {
+            let _ = fp_windows::run_once::RunOnce::default().clear();
             *self
                 .operation
                 .lock()
@@ -285,6 +296,9 @@ impl LockHost for WinLock {
 
     fn apps_in_the_way(&self) -> Vec<AppInWay> {
         self.inner.apps_in_the_way()
+    }
+    fn preflight_apps(&self) -> fp_lockdown::process_guard::PreflightApps {
+        self.inner.preflight_apps()
     }
 
     fn quit_apps(&self, total: Duration) -> Vec<String> {
@@ -320,14 +334,148 @@ impl LockHost for WinLock {
     }
 
     fn start_preview(&self) -> bool {
-        self.inner.start_preview()
+        use fp_update::apply::ExamActivity;
+        let _transition = self
+            .transition
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.inner.is_locked() || self.inner.is_previewing() {
+            return false;
+        }
+        let mut operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if operation.is_some() {
+            return false;
+        }
+        let Ok(gate) = OperationGuard::acquire(self.marker.directory()) else {
+            return false;
+        };
+        if (fp_update::apply::MarkerActivity {
+            data_dir: self.marker.directory().to_owned(),
+        })
+        .context()
+        .locked
+        {
+            return false;
+        }
+        if !self.ensure_restore_run_once() {
+            return false;
+        }
+        *operation = Some(gate);
+        let started = self.inner.start_preview();
+        if !started {
+            let status = self.inner.status();
+            if !status.locked && !status.previewing && !status.restore_pending {
+                let _ = fp_windows::run_once::RunOnce::default().clear();
+                *operation = None;
+            }
+        }
+        started
     }
 
     fn stop_preview(&self) {
+        let _transition = self
+            .transition
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         self.inner.stop_preview();
+        let status = self.inner.status();
+        if !status.locked
+            && !status.previewing
+            && !status.restore_pending
+            && !self.marker.is_pending()
+        {
+            let _ = fp_windows::run_once::RunOnce::default().clear();
+            *self
+                .operation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = None;
+        }
+    }
+
+    fn vpn_installed(&self) -> Option<String> {
+        self.vpn.installed()
+    }
+
+    fn vpn_connected(&self) -> bool {
+        fp_windows::network::vpn_connected().unwrap_or(false)
+    }
+
+    fn vpn_begin(&self, generation: u64, window: u64, duration: Duration) -> bool {
+        let _transition = self
+            .transition
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.inner.is_locked()
+            && generation == self.generation.load(Ordering::SeqCst)
+            && self
+                .vpn
+                .begin(generation, window, duration, self.inner.vpn_front())
+    }
+
+    fn vpn_launch(&self, generation: u64, window: u64) -> Result<String, String> {
+        self.vpn.launch(generation, window)
+    }
+
+    fn vpn_end(&self) {
+        self.vpn.end(self.inner.vpn_front());
     }
 
     fn is_previewing(&self) -> bool {
         self.inner.is_previewing()
+    }
+}
+
+#[cfg(test)]
+mod operation_tests {
+    use super::*;
+    use rand_core::{OsRng, RngCore};
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn failed_marker_start_cannot_release_preview_or_restore_operation_gate() {
+        let path = std::env::temp_dir().join(format!(
+            "fairplay-app-preview-gate-{}-{}",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let fixture = Fixture(path);
+        let lease = ApplicationLease::acquire(&fixture.0).unwrap();
+        let marker = UpdateLockMarker::new(lease.identity());
+        let mut operation = Some(OperationGuard::acquire(&fixture.0).unwrap());
+        assert!(marker.begin(0).is_err());
+        assert!(!marker.is_pending());
+        let status = |locked, previewing, restore_pending| LockStatus {
+            locked,
+            previewing,
+            restore_pending,
+            summary: String::new(),
+            blocking: None,
+            lock_mode: None,
+            machine_policy_applied: false,
+        };
+        for active in [
+            status(false, true, false),
+            status(false, false, true),
+            status(true, false, false),
+        ] {
+            release_idle_operation(&mut operation, active, marker.is_pending());
+            assert!(OperationGuard::acquire(&fixture.0).is_err());
+        }
+        release_idle_operation(&mut operation, status(false, false, false), true);
+        assert!(OperationGuard::acquire(&fixture.0).is_err());
+        release_idle_operation(&mut operation, status(false, false, false), false);
+        assert!(operation.is_none());
+        assert!(OperationGuard::acquire(&fixture.0).is_ok());
     }
 }

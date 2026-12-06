@@ -116,3 +116,36 @@ pub fn restore_shell_and_machine(lease: &fp_windows::runtime::ApplicationLease) 
     );
     crate::restore::restore_shell_and_machine(lease.directory(), &desktop, &machine, &*log)
 }
+
+pub fn restore_all(
+    lease: &fp_windows::runtime::ApplicationLease,
+) -> Result<crate::restore::RestoreOutcome, SetupError> {
+    let log = crate::events::null_log();
+    let generation = Arc::new(AtomicU64::new(0));
+    let hotkeys = WindowsAccessibility::open(lease.directory().to_owned(), lease)
+        .map_err(SetupError::AccessibilityJournal)?;
+    let settings = Settings {
+        keys: AccessibilityKeys::new(
+            Arc::new(WindowsHotkeyJournal(hotkeys)),
+            generation.clone(),
+            log.clone(),
+        ),
+        machine: MachinePolicy::new(
+            lease.directory().to_owned(),
+            Arc::new(WindowsMachineBackend),
+            log.clone(),
+        ),
+    };
+    Ok(crate::restore::Restorer {
+        dir: lease.directory().to_owned(),
+        desktop: Arc::new(WindowsDesktopHost::detect()),
+        settings: Arc::new(settings),
+        registry: Arc::new(WindowsRegistryPolicy::new(
+            lease.identity(),
+            lease.directory().join(fp_windows::watchdog::JOURNAL_FILE),
+            generation,
+        )),
+        log,
+    }
+    .restore_all())
+}

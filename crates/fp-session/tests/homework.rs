@@ -631,3 +631,17 @@ fn a_lock_that_starts_during_the_prompt_gets_no_token() {
     ok.finish_unlock(RememberGateResult::Cancelled, false);
     assert!(ok.begin_unlock(false).is_ok());
 }
+
+#[test]
+fn remember_limits_match_dotnet_utf16_and_failed_rotation_forgets_prior_token() {
+    let mut value = remember(true);
+    assert!(value.save(Some(&"😀".repeat(2048)), Some(&"😀".repeat(101))));
+    assert_eq!(value.store().name().unwrap(), "😀".repeat(100));
+    assert!(!value.save(Some(&"😀".repeat(2049)), Some("name")));
+    assert!(value.store().load().unwrap().is_none());
+    assert!(value.save(Some("token"), Some(&format!("{}😀", "n".repeat(199)))));
+    assert_eq!(
+        value.store().name().unwrap(),
+        format!("{}�", "n".repeat(199))
+    );
+}

@@ -154,6 +154,116 @@ impl ServerCertificateVerifier {
     }
 }
 
+pub fn verify_native_certificate(
+    profile: &fp_core::native_profile::NativeProfile,
+    der: &[u8],
+    server: bool,
+) -> Result<(), CertificateError> {
+    verify_private_authority(profile.authority_der(), der, server, None)
+}
+
+pub(crate) fn verify_private_authority(
+    authority: &[u8],
+    der: &[u8],
+    server: bool,
+    time: Option<&FILETIME>,
+) -> Result<(), CertificateError> {
+    let leaf = Certificate::parse(der)?;
+    let roots = MemoryStore::new()?;
+    roots.add(&Certificate::parse(authority)?)?;
+    let engine = ChainEngine::exclusive(&roots)?;
+    let issuers = MemoryStore::new()?;
+    let chain = Chain::build_usage(engine.0, &leaf, &issuers, time, server)?;
+    let valid = if server {
+        if !native_ip_san(&leaf)? {
+            return Err(CertificateError::Refused);
+        }
+        let mut host: Vec<u16> = "10.200.31.64".encode_utf16().chain(Some(0)).collect();
+        chain.valid_for_server(&mut host)?
+    } else {
+        unsafe { (*chain.0).TrustStatus.dwErrorStatus == 0 }
+    };
+    if !valid {
+        return Err(CertificateError::Refused);
+    }
+    let certs = chain.certificates()?;
+    if certs.len() < 2 || certs.last().map(Vec::as_slice) != Some(authority) {
+        return Err(CertificateError::Refused);
+    }
+    Ok(())
+}
+
+fn native_ip_san(leaf: &Certificate) -> Result<bool, CertificateError> {
+    let info = unsafe { (*leaf.0).pCertInfo.as_ref() }.ok_or(CertificateError::InvalidInput)?;
+    if info.cExtension > 256 || (info.cExtension != 0 && info.rgExtension.is_null()) {
+        return Err(CertificateError::InvalidInput);
+    }
+    let ext = unsafe {
+        CertFindExtension(szOID_SUBJECT_ALT_NAME2, info.cExtension, info.rgExtension).as_ref()
+    };
+    let Some(ext) = ext else {
+        return Ok(false);
+    };
+    if ext.Value.cbData == 0 || ext.Value.cbData > 8192 || ext.Value.pbData.is_null() {
+        return Err(CertificateError::InvalidInput);
+    }
+    let mut len = 0;
+    if unsafe {
+        CryptDecodeObjectEx(
+            X509_ASN_ENCODING,
+            X509_ALTERNATE_NAME,
+            ext.Value.pbData,
+            ext.Value.cbData,
+            0,
+            null(),
+            null_mut(),
+            &mut len,
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    if len < size_of::<CERT_ALT_NAME_INFO>() as u32 || len > 65536 {
+        return Err(CertificateError::InvalidInput);
+    }
+    let mut data = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
+    if unsafe {
+        CryptDecodeObjectEx(
+            X509_ASN_ENCODING,
+            X509_ALTERNATE_NAME,
+            ext.Value.pbData,
+            ext.Value.cbData,
+            0,
+            null(),
+            data.as_mut_ptr().cast(),
+            &mut len,
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    let names = unsafe { &*data.as_ptr().cast::<CERT_ALT_NAME_INFO>() };
+    if names.cAltEntry > 1024 || (names.cAltEntry != 0 && names.rgAltEntry.is_null()) {
+        return Err(CertificateError::InvalidInput);
+    }
+    if names.cAltEntry == 0 {
+        return Ok(false);
+    }
+    for entry in unsafe { std::slice::from_raw_parts(names.rgAltEntry, names.cAltEntry as usize) } {
+        if entry.dwAltNameChoice != Certificates::CERT_ALT_NAME_IP_ADDRESS as u32 {
+            continue;
+        }
+        let ip = unsafe { entry.Anonymous.IPAddress };
+        if ip.cbData == 4
+            && !ip.pbData.is_null()
+            && unsafe { std::slice::from_raw_parts(ip.pbData, 4) } == [10, 200, 31, 64]
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 struct Certificate(*mut CERT_CONTEXT);
 
 impl Certificate {
@@ -258,7 +368,22 @@ impl Chain {
         issuers: &MemoryStore,
         time: Option<&FILETIME>,
     ) -> Result<Self, CertificateError> {
-        let mut server_auth = szOID_PKIX_KP_SERVER_AUTH.cast_mut();
+        Self::build_usage(engine, leaf, issuers, time, true)
+    }
+
+    fn build_usage(
+        engine: HCERTCHAINENGINE,
+        leaf: &Certificate,
+        issuers: &MemoryStore,
+        time: Option<&FILETIME>,
+        server: bool,
+    ) -> Result<Self, CertificateError> {
+        let mut server_auth = if server {
+            szOID_PKIX_KP_SERVER_AUTH
+        } else {
+            szOID_PKIX_KP_CLIENT_AUTH
+        }
+        .cast_mut();
         let parameters = CERT_CHAIN_PARA {
             cbSize: size_of::<CERT_CHAIN_PARA>() as u32,
             RequestedUsage: CERT_USAGE_MATCH {

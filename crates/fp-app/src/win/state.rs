@@ -78,6 +78,11 @@ fn other<E: std::fmt::Debug>(error: E) -> io::Error {
 }
 
 impl Stores for WinStores {
+    fn drafts(&self) -> io::Result<Box<dyn fp_core::draft::Store>> {
+        Ok(Box::new(fp_windows::draft_store::DraftStore::new(
+            self.dir.clone(),
+        )))
+    }
     fn pending_leaves(&self) -> Result<Box<dyn PendingLeaveStore + Send>, io::Error> {
         let mut store =
             WindowsPendingLeaveStore::open(self.dir.join(PENDING_FILE)).map_err(other)?;

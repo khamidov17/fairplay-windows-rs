@@ -54,6 +54,32 @@ pub struct Entry {
     pub own_session: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreflightApps {
+    pub close: Vec<String>,
+    pub foreign: Vec<String>,
+    pub blocked: Vec<String>,
+}
+
+pub fn preflight_apps(entries: &[Entry]) -> PreflightApps {
+    let names = |accept: &dyn Fn(&Entry) -> bool| {
+        let mut names: Vec<String> = entries
+            .iter()
+            .filter(|entry| accept(entry))
+            .map(|entry| entry.friendly.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        names.dedup_by_key(|name| name.to_lowercase());
+        names
+    };
+    PreflightApps {
+        close: names(&|entry| entry.own_session && entry.action == AppAction::Close),
+        foreign: names(&|entry| !entry.own_session && entry.action == AppAction::Kill),
+        blocked: names(&|entry| entry.own_session && entry.action == AppAction::Kill),
+    }
+}
+
 struct Closing {
     asked_at: u64,
 }
@@ -465,6 +491,28 @@ mod tests {
     use crate::testkit::{Events, FakeClock, FakeDesktop, FakeProcesses, FakeRules, entry};
     use fp_core::process_consent::{ClosePolicy, PreLockChoice};
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn preflight_distinguishes_local_close_local_denial_and_foreign_denial() {
+        let sample = |friendly: &str, action, own_session| Entry {
+            pid: 42,
+            start_ticks: 1,
+            name: friendly.into(),
+            friendly: friendly.into(),
+            action,
+            own_session,
+        };
+        let result = preflight_apps(&[
+            sample(" Editor ", AppAction::Close, true),
+            sample("editor", AppAction::Close, true),
+            sample("Remote", AppAction::Kill, true),
+            sample("Foreign", AppAction::Kill, false),
+            sample("Foreign editor", AppAction::Close, false),
+        ]);
+        assert_eq!(result.close, ["Editor"]);
+        assert_eq!(result.blocked, ["Remote"]);
+        assert_eq!(result.foreign, ["Foreign"]);
+    }
 
     struct Rig {
         procs: Arc<FakeProcesses>,
@@ -892,6 +940,40 @@ mod tests {
                 .iter()
                 .any(|e| e.name == "alpha" && e.action == AppAction::Keep)
         );
+    }
+
+    #[test]
+    fn readiness_blocked_list_only_warns_about_denied_apps_in_this_session() {
+        let entries = [
+            Entry {
+                pid: 1,
+                start_ticks: 1,
+                name: "local.exe".into(),
+                friendly: "Local app".into(),
+                action: AppAction::Kill,
+                own_session: true,
+            },
+            Entry {
+                pid: 2,
+                start_ticks: 2,
+                name: "remote.exe".into(),
+                friendly: "Other user app".into(),
+                action: AppAction::Kill,
+                own_session: false,
+            },
+            Entry {
+                pid: 3,
+                start_ticks: 3,
+                name: "document.exe".into(),
+                friendly: "Document".into(),
+                action: AppAction::Close,
+                own_session: true,
+            },
+        ];
+        let found = preflight_apps(&entries);
+        assert_eq!(found.blocked, ["Local app"]);
+        assert_eq!(found.foreign, ["Other user app"]);
+        assert_eq!(found.close, ["Document"]);
     }
 
     #[test]

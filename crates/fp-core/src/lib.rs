@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod accessibility;
+pub mod battery;
 pub mod checks;
 pub mod clipboard;
 pub mod clock;
@@ -18,6 +19,7 @@ pub mod managed_session;
 pub mod mouse;
 pub mod native_lock;
 pub mod native_lock_json;
+pub mod native_profile;
 pub mod native_schedule;
 pub mod native_trust;
 pub mod network;
@@ -38,3 +40,13 @@ pub mod vpn;
 pub mod watchdog;
 pub mod watchdog_report;
 pub mod wts_session;
+
+pub mod remember_record;
+
+pub mod app_assets;
+
+pub mod diagnostics;
+
+pub mod draft;
+
+pub mod legacy_policy;

@@ -15,7 +15,7 @@ use zip::write::SimpleFileOptions;
 pub const SETUP_NAME: &str = "FairPlay-Windows-Setup.exe";
 pub const ZIP_NAME: &str = "FairPlay-Windows.zip";
 /// The download target: the whole Setup must stay under this.
-pub const BUDGET_BYTES: u64 = 20 * 1024 * 1024;
+pub const BUDGET_BYTES: u64 = 20_000_000;
 
 fn options() -> SimpleFileOptions {
     // fixed timestamp (1980) so the same inputs give the same bytes
@@ -162,6 +162,16 @@ pub fn server_env(version: &str, artifacts: &[Artifact]) -> Value {
     })
 }
 
+fn within_download_budget(artifacts: &[Artifact], budget: u64) -> bool {
+    artifacts.iter().any(|a| a.name == SETUP_NAME && a.size > 0)
+        && artifacts
+            .iter()
+            .filter(|a| {
+                a.name == SETUP_NAME || a.name == ZIP_NAME || a.name.ends_with("-full.nupkg")
+            })
+            .all(|a| a.size > 0 && a.size < budget)
+}
+
 pub fn report(version: &str, artifacts: &[Artifact], budget: u64) -> Value {
     let setup = artifacts
         .iter()
@@ -170,8 +180,9 @@ pub fn report(version: &str, artifacts: &[Artifact], budget: u64) -> Value {
     json!({
         "version": version,
         "budget_bytes": budget,
+        "budget_exclusive": true,
         "setup_bytes": setup,
-        "within_budget": setup > 0 && setup <= budget,
+        "within_budget": within_download_budget(artifacts, budget),
         "files": artifacts.iter().map(|a| json!({
             "name": a.name,
             "bytes": a.size,
@@ -220,6 +231,9 @@ pub fn parse_args(args: &[String]) -> std::result::Result<PackArgs, String> {
             }
             other => return Err(format!("unknown argument {other}")),
         }
+    }
+    if budget == 0 {
+        return Err("--budget-bytes must be positive".into());
     }
     let version = version.ok_or("--version is required")?;
     if !fp_core::update::is_newer(&version, "0.0.0") {
@@ -274,7 +288,7 @@ pub fn run(args: &PackArgs) -> Result<Packed> {
         }
     }
     fs::write(args.out.join("SHA256SUMS.txt"), sums_text(&artifacts))?;
-    let within_budget = artifacts[0].size <= args.budget;
+    let within_budget = within_download_budget(&artifacts, args.budget);
     fs::write(
         args.out.join("package-report.json"),
         serde_json::to_vec_pretty(&report(&args.version, &artifacts, args.budget))
@@ -449,6 +463,67 @@ mod tests {
             serde_json::from_slice(&fs::read(tight.out.join("package-report.json")).unwrap())
                 .unwrap();
         assert_eq!(rep["within_budget"], false);
+    }
+
+    #[test]
+    fn download_budget_is_decimal_and_exclusive_for_every_download() {
+        assert_eq!(BUDGET_BYTES, 20_000_000);
+        let artifact = |name: &str, size| Artifact {
+            name: name.into(),
+            size,
+            sha256: "00".repeat(32),
+        };
+        for (size, expected) in [(19_999_999, true), (20_000_000, false), (20_000_001, false)] {
+            let files = [artifact(SETUP_NAME, size)];
+            let value = report("1.0.0", &files, BUDGET_BYTES);
+            assert_eq!(value["within_budget"], expected);
+            assert_eq!(value["budget_bytes"], 20_000_000);
+            assert_eq!(value["budget_exclusive"], true);
+        }
+        for name in [ZIP_NAME, "FairPlay.Exam-1.0.0-full.nupkg"] {
+            assert_eq!(
+                report(
+                    "1.0.0",
+                    &[artifact(SETUP_NAME, 1), artifact(name, BUDGET_BYTES)],
+                    BUDGET_BYTES
+                )["within_budget"],
+                false
+            );
+        }
+        assert_eq!(
+            report(
+                "1.0.0",
+                &[
+                    artifact(SETUP_NAME, 1),
+                    artifact("releases.win.json", BUDGET_BYTES)
+                ],
+                BUDGET_BYTES
+            )["within_budget"],
+            true
+        );
+        assert_eq!(
+            report("1.0.0", &[artifact(SETUP_NAME, 0)], BUDGET_BYTES)["within_budget"],
+            false
+        );
+    }
+
+    #[test]
+    fn real_package_at_exact_budget_fails_cli_result_and_report() {
+        let t = TempDir::new("pk-budget");
+        let src = t.path().join("src");
+        app(&src);
+        let stub = t.path().join("stub.exe");
+        fs::write(&stub, b"MZ stub").unwrap();
+        let mut a = args(&t, &src, &stub);
+        let first = run(&a).unwrap();
+        let size = first.artifacts.iter().map(|a| a.size).max().unwrap();
+        a.budget = size;
+        assert!(!run(&a).unwrap().within_budget);
+        let value: Value =
+            serde_json::from_slice(&fs::read(a.out.join("package-report.json")).unwrap()).unwrap();
+        assert_eq!(value["within_budget"], false);
+        a.budget = size + 1;
+        assert!(run(&a).unwrap().within_budget);
     }
 
     #[test]

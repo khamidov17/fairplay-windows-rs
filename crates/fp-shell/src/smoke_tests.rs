@@ -57,6 +57,7 @@ impl IsolatedPorts {
 }
 
 impl ApiTransport for IsolatedPorts {
+    fn cancel_all(&self) {}
     fn execute(&self, _: ApiRequest) -> std::result::Result<ApiResponse, NetFailure> {
         Err(NetFailure::Refused)
     }
@@ -109,13 +110,28 @@ impl StateStore for IsolatedPorts {
 }
 
 impl SystemHost for IsolatedPorts {
+    fn local_day(&self) -> Option<String> {
+        Some("2026-12-06".into())
+    }
+    fn network_snapshot(&self) -> std::result::Result<fp_core::network::NetworkSnapshot, String> {
+        fp_core::network::NetworkSnapshot::from_adapters(&[])
+            .map_err(|_| "Invalid test snapshot".into())
+    }
+
+    fn cancel_diagnostics(&self) {}
+    fn diagnostics(&self) -> DeviceDiagnostics {
+        panic!("the browser smoke must not perform device diagnostics")
+    }
+    fn exam_screen_test(&self) -> Option<(bool, String)> {
+        None
+    }
     fn process_identity(&self) -> Option<fp_app::ports::SystemProcessIdentity> {
         None
     }
     fn webview2_present(&self) -> bool {
         true
     }
-    fn battery_percent(&self) -> Option<u8> {
+    fn battery_reading(&self) -> Option<fp_core::battery::Reading> {
         None
     }
     fn displays(&self) -> DisplayFacts {
@@ -158,6 +174,26 @@ impl HelperHost for IsolatedPorts {
 }
 
 impl LockHost for IsolatedPorts {
+    fn ensure_restore_run_once(&self) -> bool {
+        true
+    }
+    fn vpn_installed(&self) -> Option<String> {
+        None
+    }
+    fn vpn_connected(&self) -> bool {
+        false
+    }
+    fn vpn_begin(&self, _: u64, _: u64, _: Duration) -> bool {
+        false
+    }
+    fn vpn_launch(&self, _: u64, _: u64) -> std::result::Result<String, String> {
+        Err("VPN unavailable in isolated browser test".into())
+    }
+    fn vpn_end(&self) {}
+
+    fn preflight_apps(&self) -> fp_lockdown::process_guard::PreflightApps {
+        Default::default()
+    }
     fn recover_on_start(&self) -> RecoverReport {
         RecoverReport {
             restored_something: false,
@@ -259,6 +295,9 @@ impl NativeLockStore for IsolatedPorts {
 }
 
 impl Stores for IsolatedPorts {
+    fn drafts(&self) -> io::Result<Box<dyn fp_core::draft::Store>> {
+        Err(io::Error::other("draft storage not used by browser smoke"))
+    }
     fn pending_leaves(&self) -> io::Result<Box<dyn PendingLeaveStore + Send>> {
         Ok(Box::new(self.clone()))
     }

@@ -52,6 +52,48 @@ fn header_shape_and_origin_match_vector() {
 }
 
 #[test]
+fn site_declared_exam_vector_is_opaque_and_keeps_exact_origin_binding() {
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../../fixtures/connect-v2-vectors.json")).unwrap();
+    let case = vectors["challenge"]["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["case"] == "site")
+        .unwrap();
+    let challenge = case["challenge"].as_str().unwrap();
+    assert_eq!(challenge_header(challenge), Some(challenge));
+    assert!(challenge_origin_matches(
+        challenge,
+        &u("https://oj.example.edu/problem/two-sum?contest=1")
+    ));
+    for wrong in [
+        "https://evil.example/problem/two-sum",
+        "http://oj.example.edu/problem/two-sum",
+        "https://oj.example.edu:8443/problem/two-sum",
+    ] {
+        assert!(!challenge_origin_matches(challenge, &u(wrong)));
+    }
+    let device = vectors["attempt_request"]["device_id"].as_str().unwrap();
+    let message = fp_core::connect::wire::attempt_message(challenge, device, 1796342405000);
+    assert_eq!(
+        message,
+        format!("connect-attempt|{challenge}|{device}|1796342405000")
+    );
+    let ticket = ticket_address(
+        &u("https://oj.example.edu/problem/two-sum?contest=1"),
+        Some(challenge),
+        Some("ticket_0123456789"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        ticket.as_str(),
+        "https://oj.example.edu/problem/two-sum?contest=1&fp_ticket=ticket_0123456789"
+    );
+}
+
+#[test]
 fn malformed_challenge_origins_do_not_prompt() {
     for origin in [
         "https://quiz.example.edu/path",

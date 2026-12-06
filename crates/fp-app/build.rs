@@ -16,6 +16,7 @@ fn main() {
         "FAIRPLAY_PINS",
         "FAIRPLAY_REQUIRE_SEPARATE_DESKTOP",
         "FAIRPLAY_BUILD_JSON",
+        "FAIRPLAY_VERSION",
     ]) {
         println!("cargo:rerun-if-env-changed={name}");
     }
@@ -28,9 +29,18 @@ fn main() {
         None => "None".to_owned(),
     };
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("embedded.rs");
+    let version = env::var("FAIRPLAY_VERSION").unwrap_or_else(|_| "0.9.0".into());
+    let parts: Vec<_> = version.split('.').collect();
+    assert!(
+        (3..=4).contains(&parts.len())
+            && parts.iter().all(|part| !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<u16>().is_ok()),
+        "FAIRPLAY_VERSION must contain three or four numeric components bounded to 65535"
+    );
     fs::write(
         out,
-        format!("pub const EMBEDDED_RELEASE_JSON: Option<&str> = {literal};\n"),
+        format!("pub const EMBEDDED_RELEASE_JSON: Option<&str> = {literal};\npub const EMBEDDED_APP_VERSION: &str = {version:?};\n"),
     )
     .unwrap();
 }

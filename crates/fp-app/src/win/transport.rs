@@ -26,6 +26,7 @@ pub struct WinTransport {
     /// a client is never asked for two requests at once (`ApiRequest` is consumed, so `Busy` cannot be retried).
     free: Mutex<Vec<usize>>,
     freed: Condvar,
+    cancel: Cancellation,
 }
 
 impl WinTransport {
@@ -46,6 +47,7 @@ impl WinTransport {
             clients,
             free: Mutex::new((0..POOL).collect()),
             freed: Condvar::new(),
+            cancel: Cancellation::default(),
         })
     }
 
@@ -53,6 +55,9 @@ impl WinTransport {
         let deadline = Instant::now() + WAIT;
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            if self.cancel.is_cancelled() {
+                return None;
+            }
             if let Some(index) = free.pop() {
                 return Some(index);
             }
@@ -102,15 +107,61 @@ pub fn net_failure(error: TransportError) -> NetFailure {
 }
 
 impl ApiTransport for WinTransport {
+    fn cancel_all(&self) {
+        let _free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        self.cancel.cancel();
+        self.freed.notify_all();
+    }
+
     fn execute(&self, request: ApiRequest) -> Result<ApiResponse, NetFailure> {
         let Some(index) = self.take() else {
-            return Err(NetFailure::Unreachable);
+            return Err(if self.cancel.is_cancelled() {
+                NetFailure::Cancelled
+            } else {
+                NetFailure::Unreachable
+            });
         };
-        let result = self.run(index, request, &Cancellation::default());
+        let result = self.run(index, request, &self.cancel);
         self.give_back(index);
         match result {
             Ok(response) => Ok(response.into_response()),
             Err(error) => Err(net_failure(error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn cancellation_wakes_a_waiter_and_refuses_all_later_requests() {
+        let transport = Arc::new(WinTransport::new(&crate::testkit::config()).unwrap());
+        transport.free.lock().unwrap().clear();
+        let (waiting, observed) = mpsc::channel();
+        let client = transport.clone();
+        let worker = std::thread::spawn(move || {
+            waiting.send(()).unwrap();
+            client.execute(ApiRequest::new(
+                fp_core::http::Method::Get,
+                "api/health",
+                crate::config::APP_VERSION,
+            ))
+        });
+        observed.recv_timeout(Duration::from_secs(1)).unwrap();
+        let began = Instant::now();
+        transport.cancel_all();
+        assert!(matches!(worker.join().unwrap(), Err(NetFailure::Cancelled)));
+        assert!(began.elapsed() < Duration::from_secs(2));
+        transport.give_back(0);
+        assert!(matches!(
+            transport.execute(ApiRequest::new(
+                fp_core::http::Method::Get,
+                "api/health",
+                crate::config::APP_VERSION
+            )),
+            Err(NetFailure::Cancelled)
+        ));
     }
 }

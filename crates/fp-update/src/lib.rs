@@ -17,6 +17,7 @@ pub mod check;
 #[cfg(any(windows, test))]
 mod command_line;
 pub mod decision;
+pub mod development_feed;
 pub mod download;
 pub mod error;
 pub mod extract;
@@ -30,6 +31,7 @@ pub mod migration;
 pub mod pack;
 pub mod paths;
 pub mod payload;
+pub mod public_release;
 pub mod registry_plan;
 pub mod setup_args;
 pub mod stage;
@@ -39,3 +41,5 @@ pub mod webview2;
 pub mod win;
 
 pub(crate) mod testutil;
+
+mod setup_transaction;

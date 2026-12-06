@@ -47,8 +47,7 @@ impl WindowsAccessibility {
     }
 
     /// Restore a journal of the C# app (`accessibility-keys.json`), then delete it. Only the
-    /// hotkey bit is put back, exactly as the C# `AccessibilityKeys.Restore` does. A file that
-    /// cannot be read as that journal is deleted. `Ok(true)` when a journal was found.
+    /// hotkey bit is put back, exactly as the C# `AccessibilityKeys.Restore` does.
     pub fn restore_legacy(&self) -> Result<bool, Error> {
         self.restore_legacy_with(&mut NativeHotkeys)
     }
@@ -62,21 +61,26 @@ impl WindowsAccessibility {
     }
 
     fn restore_legacy_with(&self, backend: &mut impl Hotkeys) -> Result<bool, Error> {
-        let bytes = match std::fs::read(&self.legacy) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(_) => return Err(Error::Unavailable),
+        let _gate = FileGate::acquire(&self.gate).map_err(|_| Error::Unavailable)?;
+        let directory = self.legacy.parent().ok_or(Error::Unavailable)?;
+        let files = crate::state_files::StateFiles::new(directory.to_path_buf());
+        let _parents = files.directories().map_err(|_| Error::Unavailable)?;
+        let Some((bytes, identity)) = files
+            .read_identified(LEGACY_JOURNAL, 4096)
+            .map_err(|_| Error::Unavailable)?
+        else {
+            return Ok(false);
         };
-        if let Some(saved) = accessibility::legacy_hotkeys(&bytes) {
-            for feature in Feature::ALL {
-                let original = saved[feature as usize];
-                if backend.set(feature, original).is_err() || backend.read(feature) != Ok(original)
-                {
-                    return Err(Error::Effect);
-                }
+        let saved = accessibility::legacy_hotkeys(&bytes).ok_or(Error::Invalid)?;
+        for feature in Feature::ALL {
+            let original = saved[feature as usize];
+            if backend.set(feature, original).is_err() || backend.read(feature) != Ok(original) {
+                return Err(Error::Effect);
             }
         }
-        std::fs::remove_file(&self.legacy).map_err(|_| Error::NotDurable)?;
+        files
+            .remove_identified(LEGACY_JOURNAL, &identity, &bytes)
+            .map_err(|_| Error::NotDurable)?;
         Ok(true)
     }
 
@@ -409,17 +413,42 @@ mod tests {
         assert_eq!(store.restore_legacy_with(&mut backend), Ok(true));
         assert_eq!(backend.values, [true, false, true]);
         assert!(!store.legacy.exists());
-        // a file that is not that journal is dropped without touching the settings
-        std::fs::write(&store.legacy, b"{ nope").unwrap();
-        let sets = backend.sets;
-        assert_eq!(store.restore_legacy_with(&mut backend), Ok(true));
-        assert_eq!(backend.sets, sets);
-        assert!(!store.legacy.exists());
+        for bytes in [b"{ nope".as_slice(), b"null", b"{}", br#"{"Sticky":true,"Filter":0,"Toggle":0}"#] {
+            std::fs::write(&store.legacy, bytes).unwrap();
+            let sets = backend.sets;
+            assert_eq!(store.restore_legacy_with(&mut backend), Err(Error::Invalid));
+            assert_eq!(backend.sets, sets);
+            assert_eq!(std::fs::read(&store.legacy).unwrap(), bytes);
+        }
         // a refused setting keeps the file for the next try
         std::fs::write(&store.legacy, br#"{"Sticky":4,"Filter":4,"Toggle":4}"#).unwrap();
         backend.fail = Some(Feature::Toggle);
         assert_eq!(store.restore_legacy_with(&mut backend), Err(Error::Effect));
         assert!(store.legacy.exists());
+    }
+
+    #[test]
+    fn legacy_journal_rejects_oversize_and_hardlinks_before_any_settings_change() {
+        let fixture = Fixture::new();
+        let lease = ApplicationLease::acquire(&fixture.0).unwrap();
+        let store = WindowsAccessibility::open(fixture.0.clone(), &lease).unwrap();
+        let mut backend = fake();
+        std::fs::write(&store.legacy, vec![b' '; 4097]).unwrap();
+        assert_eq!(
+            store.restore_legacy_with(&mut backend),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(backend.sets, 0);
+        assert_eq!(std::fs::metadata(&store.legacy).unwrap().len(), 4097);
+        std::fs::write(&store.legacy, br#"{"Sticky":4,"Filter":4,"Toggle":4}"#).unwrap();
+        let other = fixture.0.join("other-journal.json");
+        std::fs::hard_link(&store.legacy, &other).unwrap();
+        assert_eq!(
+            store.restore_legacy_with(&mut backend),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(backend.sets, 0);
+        assert!(store.legacy.exists() && other.exists());
     }
 
     #[test]

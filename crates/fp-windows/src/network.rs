@@ -124,6 +124,10 @@ impl NativeBuffer {
     }
 
     fn adapters(&self) -> Result<Vec<Adapter>, NetworkError> {
+        self.adapters_mode(false)
+    }
+
+    fn adapters_mode(&self, description: bool) -> Result<Vec<Adapter>, NetworkError> {
         let mut pointer = self.0.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         let mut visited = Vec::new();
         let mut adapters = Vec::new();
@@ -162,7 +166,15 @@ impl NativeBuffer {
                 address = unicast.Next;
             }
             adapters.push(Adapter {
-                name: self.string(adapter.FriendlyName)?,
+                name: if description {
+                    format!(
+                        "{} {}",
+                        self.string(adapter.FriendlyName)?,
+                        self.string(adapter.Description)?
+                    )
+                } else {
+                    self.string(adapter.FriendlyName)?
+                },
                 up: adapter.OperStatus == IfOperStatusUp,
                 addresses,
             });
@@ -173,22 +185,37 @@ impl NativeBuffer {
 }
 
 pub fn read_adapters() -> Result<Vec<Adapter>, NetworkError> {
-    read_adapters_with(|buffer, size| unsafe {
-        GetAdaptersAddresses(
-            u32::from(AF_UNSPEC),
-            GAA_FLAG_INCLUDE_ALL_INTERFACES
-                | GAA_FLAG_SKIP_ANYCAST
-                | GAA_FLAG_SKIP_MULTICAST
-                | GAA_FLAG_SKIP_DNS_SERVER,
-            std::ptr::null(),
-            buffer,
-            size,
-        )
-    })
+    read_adapters_mode(false)
 }
 
+fn read_adapters_mode(description: bool) -> Result<Vec<Adapter>, NetworkError> {
+    read_adapters_query(
+        |buffer, size| unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_UNSPEC),
+                GAA_FLAG_INCLUDE_ALL_INTERFACES
+                    | GAA_FLAG_SKIP_ANYCAST
+                    | GAA_FLAG_SKIP_MULTICAST
+                    | GAA_FLAG_SKIP_DNS_SERVER,
+                std::ptr::null(),
+                buffer,
+                size,
+            )
+        },
+        description,
+    )
+}
+
+#[cfg(test)]
 fn read_adapters_with(
+    query: impl FnMut(*mut IP_ADAPTER_ADDRESSES_LH, &mut u32) -> u32,
+) -> Result<Vec<Adapter>, NetworkError> {
+    read_adapters_query(query, false)
+}
+
+fn read_adapters_query(
     mut query: impl FnMut(*mut IP_ADAPTER_ADDRESSES_LH, &mut u32) -> u32,
+    description: bool,
 ) -> Result<Vec<Adapter>, NetworkError> {
     let mut requested = INITIAL_BUFFER_BYTES;
     for _ in 0..MAX_ATTEMPTS {
@@ -196,7 +223,13 @@ fn read_adapters_with(
         let mut size = buffer.len() as u32;
         let status = query(buffer.pointer(), &mut size);
         match status {
-            ERROR_SUCCESS => return buffer.adapters(),
+            ERROR_SUCCESS => {
+                return if description {
+                    buffer.adapters_mode(true)
+                } else {
+                    buffer.adapters()
+                };
+            }
             ERROR_NO_DATA => return Ok(Vec::new()),
             ERROR_BUFFER_OVERFLOW => {
                 if size as usize <= buffer.len() {
@@ -232,8 +265,59 @@ impl NetworkMonitor {
     }
 }
 
+pub fn vpn_connected() -> Result<bool, NetworkError> {
+    Ok(read_adapters_mode(true)?.iter().any(cisco_connected))
+}
+
+fn cisco_connected(adapter: &Adapter) -> bool {
+    let name = adapter.name.to_ascii_lowercase();
+    adapter.up
+        && ["cisco", "anyconnect", "secure client"]
+            .iter()
+            .any(|word| name.contains(word))
+        && [
+            "virtual",
+            "miniport",
+            "vpn",
+            "secure mobility",
+            "tunnel",
+            "anyconnect",
+            "secure client",
+        ]
+        .iter()
+        .any(|word| name.contains(word))
+        && adapter.addresses.iter().any(|address| {
+            address.parse::<Ipv4Addr>().is_ok_and(|address| {
+                !address.is_loopback() && !address.is_link_local() && !address.is_unspecified()
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cisco_connection_requires_brand_virtual_adapter_and_real_ipv4() {
+        use super::*;
+        let valid = Adapter {
+            name: "Cisco AnyConnect Virtual Miniport".into(),
+            up: true,
+            addresses: vec!["10.0.0.2".into()],
+        };
+        assert!(cisco_connected(&valid));
+        for name in ["Cisco Ethernet", "WireGuard Tunnel", "Wi-Fi"] {
+            assert!(!cisco_connected(&Adapter {
+                name: name.into(),
+                ..valid.clone()
+            }));
+        }
+        for address in ["169.254.1.2", "127.0.0.1", "::1", "fe80::1", "0.0.0.0"] {
+            assert!(!cisco_connected(&Adapter {
+                addresses: vec![address.into()],
+                ..valid.clone()
+            }));
+        }
+        assert!(!cisco_connected(&Adapter { up: false, ..valid }));
+    }
     use super::*;
     use windows_sys::Win32::Networking::WinSock::{
         IN_ADDR, IN_ADDR_0, IN_ADDR_0_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6_0,

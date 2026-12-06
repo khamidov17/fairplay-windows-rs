@@ -1,0 +1,7 @@
+# Windows binary presentation and metadata
+
+The shell now embeds the original 23,153-byte, seven-frame FairPlay.ico (SHA-256 `7e27a198c9017e36b6baf052694f93ea22b158c36b47a0c6a40e56b3bb6f166a`), a source-equivalent Windows manifest and version metadata. The manifest requests asInvoker with uiAccess=false, Windows10/11 compatibility and PerMonitorV2 DPI awareness. The native progress bar additionally declares Windows Common Controls v6. The window class uses the embedded icon, and its footer uses the same APP_VERSION as requests and --version rather than workspace0.1.0.
+
+On a Windows host, the build script invokes the installed Windows SDK resource compiler from PATH or Windows Kits; no compiler, SDK or crate is downloaded. The generated VERSIONINFO uses the validated three/four-component FAIRPLAY_VERSION and the icon/manifest use fixed resource IDs. Native macOS and Windows cross-checks on macOS skip resource compilation; they cannot prove an actual resource is embedded.
+
+The packaging path and a production-executable Windows integration test run test-binary-resources.ps1. It loads the built executable as resource data without executing it, checks its numeric file version/product/original filename and icon resource, then parses the bounded manifest with DTD and external resolution disabled and verifies privilege, DPI and OS compatibility. The module handle is always released. Static local validation confirms the exact source icon frames/bounds/hash and manifest XML. Windows SDK compilation, linking and executable resource checks await CI.

@@ -92,6 +92,10 @@ mod probe {
         loop {
             match startup_check(&layout, &probe.version, apply::current_unix()) {
                 StartupAction::Proceed => break,
+                StartupAction::SetupRecoveryRequired => {
+                    log(&layout, "setup interrupted; rerun installer to repair");
+                    return 5;
+                }
                 StartupAction::UpdaterBusy => {
                     tries += 1;
                     if tries > 60 {

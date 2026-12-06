@@ -11,6 +11,33 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
+pub(crate) const SHELL_INSTANCE_MUTEX: &str = r"Local\FairPlay.Shell.SingleInstance";
+
+pub(crate) struct ShellExclusion {
+    _handle: OwnedHandle,
+}
+
+impl ShellExclusion {
+    pub(crate) fn acquire(name: &str) -> io::Result<Self> {
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let units = terminated(std::ffi::OsStr::new(name))?;
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, units.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let status = unsafe { GetLastError() };
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        if status == ERROR_ALREADY_EXISTS {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "FairPlay is still running",
+            ));
+        }
+        Ok(Self { _handle: handle })
+    }
+}
+
 pub struct WinLauncher;
 
 pub struct Spawned(OwnedHandle, Option<OwnedHandle>);

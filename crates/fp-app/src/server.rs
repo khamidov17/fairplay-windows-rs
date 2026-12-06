@@ -27,10 +27,6 @@
 //!   (`previous_run_killed`, through the outbox) and removed; a `prelock.marker` is removed silently. A managed
 //!   exam is never locked again by the app after a crash (only the native OJ exam is); the watchdog restores
 //!   the machine and the student starts again from the exam page.
-//! * **Gaps** (no port for them): the VM check of the preflight, the "owner of the marker still runs" check of
-//!   a second instance, the Windows RunOnce restore entry (`SetRestoreRunOnce`, the helper restores) and the
-//!   network probe of "Check this PC". `StartWatchdog` and `RestartWatchdogForExam` only clear a stale
-//!   clean-unlock sentinel: `lockctl::begin_lock` already started the helper before any effect.
 
 use crate::api::*;
 use crate::app::App;
@@ -90,6 +86,7 @@ pub(crate) struct ServerState {
     pub(crate) teacher: TeacherAllowedApps,
     pub(crate) outbox: Option<Outbox<BoxedOutbox>>,
     pub(crate) outbox_busy: bool,
+    pub(crate) outbox_refresh_next: Duration,
     pub(crate) marker_recovery_pending: bool,
     pub(crate) marker_recovery_timer: Option<crate::app::TimerId>,
     pub(crate) offline: OfflineExit<KeyFn, NowFn>,
@@ -144,6 +141,7 @@ impl ServerState {
                 .ok()
                 .and_then(|store| Outbox::open(BoxedOutbox(store)).ok()),
             outbox_busy: false,
+            outbox_refresh_next: Duration::ZERO,
             marker_recovery_pending: false,
             marker_recovery_timer: None,
             offline: OfflineExit::with_clock(key_fn, None, now_fn),
@@ -572,7 +570,14 @@ impl App {
 
     fn server_command(&mut self, command: Command) {
         match command {
-            Command::SendToPage(detail) => {
+            Command::SendToPage(mut detail) => {
+                if detail.get("type").and_then(Value::as_str) == Some(types::STATE) {
+                    let remembered = self.homework_remember_state();
+                    self.srv
+                        .session
+                        .set_homework_remember(Some(remembered.clone()));
+                    detail["homeworkRemember"] = remembered;
+                }
                 if let Some(view) = self.srv.view.filter(|v| self.views.contains_key(v)) {
                     let script = bridge::dispatch_script(&detail, Some(&self.srv.nonce));
                     self.view_command(view, UiCommand::RunScript { view, script });
@@ -621,7 +626,7 @@ impl App {
             Command::Seal(message) => self.server_seal(&message),
             Command::Preflight => self.server_preflight(),
             Command::QuitApps => self.server_quit_apps(),
-            Command::InstallUpdate => self.update_install_now(),
+            Command::InstallUpdate => self.update_install_from_page(),
             Command::UpdateTeacherAllowed { apps, exam_locked } => {
                 let names = AllowedApps::from_value(&apps);
                 let list: Vec<String> = names.names().map(str::to_owned).collect();
@@ -656,7 +661,12 @@ impl App {
                 self.server_refresh_key();
             }
             Command::SetRestoreRunOnce => {
-                self.log("lock", "the helper restores the settings after a kill");
+                if !self.p.lock.ensure_restore_run_once() {
+                    self.log(
+                        "error",
+                        "the next-sign-in recovery entry could not be verified",
+                    );
+                }
             }
             Command::BeatNow => self.server_beat(),
             Command::Log { channel, text } => self.log(channel, text),
@@ -746,52 +756,6 @@ impl App {
         self.site_show_start(None);
     }
 
-    /// "Check this PC" for the page: what this PC can say without probing the network.
-    fn server_device_check(&mut self) {
-        if self.srv.check_busy {
-            return;
-        }
-        self.srv.check_busy = true;
-        let system = self.p.system.clone();
-        self.spawn(
-            move || {
-                (
-                    system.webview2_present(),
-                    system.displays(),
-                    system.battery_percent(),
-                )
-            },
-            |app, (webview, displays, battery)| {
-                app.srv.check_busy = false;
-                let item = |id: &str, ok: bool, title: &str, detail: &str| {
-                    json!({"id": id, "state": if ok { "ok" } else { "fail" }, "title": title, "detail": detail})
-                };
-                let mut items = vec![
-                    item("webview2", webview, "Web view", if webview { "" } else { "WebView2 is missing" }),
-                    item(
-                        "display",
-                        displays.count <= 1 && !displays.mirrored,
-                        "One screen",
-                        &format!("{} screen(s)", displays.count),
-                    ),
-                    item(
-                        "remote",
-                        displays.console && !displays.remote,
-                        "At the computer itself",
-                        if displays.remote { "remote session" } else { "" },
-                    ),
-                ];
-                if let Some(percent) = battery {
-                    items.push(json!({"id": "battery", "state": if percent >= 20 { "ok" } else { "warn" },
-                        "title": "Battery", "detail": format!("{percent}%")}));
-                }
-                let ok = items.iter().all(|i| i["state"] != "fail");
-                app.server_send(json!({"type": "deviceCheck", "platform": "windows",
-                    "version": APP_VERSION, "ok": ok, "items": items}));
-            },
-        );
-    }
-
     /// "preflight": what must be fixed before the lock and the apps the lock would close.
     fn server_preflight(&mut self) {
         if self.srv.preflight_busy {
@@ -801,17 +765,25 @@ impl App {
         let lock = self.p.lock.clone();
         let system = self.p.system.clone();
         self.spawn(
-            move || (system.displays(), lock.apps_in_the_way()),
-            |app, (displays, apps)| {
+            move || (system.displays(), system.diagnostics().vm, lock.preflight_apps()),
+            |app, (displays, vm, apps)| {
                 app.srv.preflight_busy = false;
                 let mut problems: Vec<String> = Vec::new();
+                match vm {
+                    Ok(Some(_)) if !app.cfg.is_dev() => problems.push("FairPlay cannot be used in a virtual machine. Use the computer itself.".into()),
+                    Err(_) => problems.push("FairPlay could not check whether this is a virtual machine. Run the device check again.".into()),
+                    _ => {}
+                }
+                for name in apps.foreign {
+                    problems.push(format!("Close {name}: it runs in another Windows account on this PC. Sign that account out."));
+                }
                 if displays.count > 1 || displays.mirrored {
                     problems.push("Only one screen is allowed. Unplug other displays and turn off duplicate/second-screen mode.".into());
                 }
                 if !displays.console || displays.remote {
                     problems.push("This computer is being used remotely. The exam only works at the computer itself.".into());
                 }
-                let mut close: Vec<String> = apps.into_iter().map(|a| a.name).collect();
+                let mut close = apps.close;
                 close.sort_by_key(|name| name.to_lowercase());
                 close.dedup_by_key(|name| name.to_lowercase());
                 app.log("check", format!("preflight: problems={} apps_to_close={}", problems.len(), close.join(", ")));

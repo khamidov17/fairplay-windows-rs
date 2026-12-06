@@ -98,7 +98,7 @@ impl HomeworkLogin {
         };
         let mut paths = Vec::new();
         for p in wanted {
-            if !p.starts_with('/') || p.chars().count() > 200 {
+            if !p.starts_with('/') || p.encode_utf16().count() > 200 {
                 return None;
             }
             paths.push(p.clone());
@@ -460,7 +460,7 @@ impl<S: RememberStore> HomeworkRemember<S> {
     /// whole device family.
     pub fn save(&mut self, token: Option<&str>, name: Option<&str>) -> bool {
         let (Some(token), Some(name)) = (
-            token.filter(|t| !t.is_empty() && t.chars().count() <= Self::MAX_TOKEN_LENGTH),
+            token.filter(|t| !t.is_empty() && t.encode_utf16().count() <= Self::MAX_TOKEN_LENGTH),
             name,
         ) else {
             self.forget();
@@ -470,7 +470,13 @@ impl<S: RememberStore> HomeworkRemember<S> {
             self.forget();
             return false;
         }
-        let shown: String = name.trim().chars().take(Self::MAX_NAME_LENGTH).collect();
+        let shown = String::from_utf16_lossy(
+            &name
+                .trim()
+                .encode_utf16()
+                .take(Self::MAX_NAME_LENGTH)
+                .collect::<Vec<_>>(),
+        );
         if self.store.save(token, &shown).is_err() {
             self.forget();
             return false;

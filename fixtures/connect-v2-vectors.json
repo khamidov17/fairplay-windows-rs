@@ -9,6 +9,7 @@
     "exam_key": "path only, query dropped, numeric/uuid segments kept, at most 200 chars, starts with '/'; Moodle: /mod/quiz/cmid/<cmid> (the server accepts a p under /mod/quiz for such a key)",
     "p": "optional: the PATH the student asked for, query dropped (starts with a single '/'); it must start with the exam key's path. The ticket URL uses it when present, else the exam key.",
     "o": "the site's public origin (scheme://host[:port], canonical). The server refuses a challenge whose o is not the site's registered origin; the app refuses to ask when o differs from the origin of the response that carried it.",
+    "site": "optional, only for a site-declared exam (docs/connect-v2.md 8.3): s = 1, b = start and u = the student's own end (Unix seconds); the exam key is /site-exam/<key> and p may be any path of the site. Order of the payload: k, e, n, t, o, p, s, b, u. The app reads only the prefix, the shape and o.",
     "exam_ref": "exam field of redeem/check/progress/submitted/rule: first 22 chars of base64url(sha256(exam key))",
     "secret_b64u": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
     "key_id": "k_0123456789ab",
@@ -25,6 +26,17 @@
         "o": "https://quiz.example.edu",
         "p": "/quizzes/42/take",
         "challenge": "fpx1.eyJrIjoia18wMTIzNDU2Nzg5YWIiLCJlIjoiL3F1aXp6ZXMvNDIiLCJuIjoiRUJFU0V4UVZGaGNZR1JvYkhCMGVIdyIsInQiOjE3OTYzNDI0MDAsIm8iOiJodHRwczovL3F1aXouZXhhbXBsZS5lZHUiLCJwIjoiL3F1aXp6ZXMvNDIvdGFrZSJ9.8a07417fd8c0dbcb2586ab9e25bb0883a06d860b1a1b94c77cb910944eb41968"
+      },
+      {
+        "case": "site",
+        "exam_key": "/site-exam/abc",
+        "exam_ref": "QJvx2gugEldDDYpR6cdu1S",
+        "o": "https://oj.example.edu",
+        "p": "/problem/two-sum",
+        "s": 1,
+        "b": 1796342400,
+        "u": 1796353200,
+        "challenge": "fpx1.eyJrIjoia18wMTIzNDU2Nzg5YWIiLCJlIjoiL3NpdGUtZXhhbS9hYmMiLCJuIjoiRUJFU0V4UVZGaGNZR1JvYkhCMGVIdyIsInQiOjE3OTYzNDI0MDAsIm8iOiJodHRwczovL29qLmV4YW1wbGUuZWR1IiwicCI6Ii9wcm9ibGVtL3R3by1zdW0iLCJzIjoxLCJiIjoxNzk2MzQyNDAwLCJ1IjoxNzk2MzUzMjAwfQ.48041c0dcb66708d48bdabfaaa15a816693bc230b89816b0f547794cdf478b12"
       }
     ]
   },

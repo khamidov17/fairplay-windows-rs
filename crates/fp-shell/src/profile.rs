@@ -1,3 +1,4 @@
+use crate::profile_cleanup::LegacyKind;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::size_of;
@@ -93,6 +94,25 @@ fn open_owned_path(
     Ok(file)
 }
 
+fn directory_identity(file: &File) -> io::Result<(u32, u64)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe {
+        GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).map_err(io_error)?;
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+fn reopen_cleanup_directory(path: &Path, identity: (u32, u64)) -> io::Result<File> {
+    let directory = open_owned_path(path, true, true, false)?;
+    if directory_identity(&directory)? != identity {
+        return Err(io::Error::other("Browser profile changed before cleanup"));
+    }
+    Ok(directory)
+}
+
 fn mark_delete(file: &File) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     unsafe {
@@ -133,11 +153,102 @@ fn clear_directory(
     Ok(())
 }
 
+#[derive(Default, Debug)]
+struct CleanupReport {
+    removed: usize,
+    retained: usize,
+}
+
+struct CleanupBudget {
+    deadline: Instant,
+    remaining: usize,
+}
+
+impl CleanupBudget {
+    fn exhausted(&self) -> bool {
+        Instant::now() >= self.deadline || self.remaining == 0
+    }
+}
+
+fn hold_legacy_children(
+    path: &Path,
+    budget: &mut CleanupBudget,
+    depth: usize,
+    held: &mut Vec<File>,
+) -> io::Result<()> {
+    if depth > MAX_CLEANUP_DEPTH {
+        return Err(io::Error::other("Legacy profile exceeds cleanup depth"));
+    }
+    for entry in std::fs::read_dir(path)? {
+        if budget.exhausted() {
+            return Err(io::Error::other("Legacy profile cleanup budget expired"));
+        }
+        budget.remaining -= 1;
+        let path = entry?.path();
+        let directory = std::fs::symlink_metadata(&path)?.is_dir();
+        let file = open_owned_path(&path, directory, true, false)?;
+        if directory {
+            hold_legacy_children(&path, budget, depth + 1, held)?;
+        }
+        held.push(file);
+    }
+    Ok(())
+}
+
+fn sweep_legacy(
+    parent: &Path,
+    kind: LegacyKind,
+    budget: &mut CleanupBudget,
+    report: &mut CleanupReport,
+) -> io::Result<()> {
+    if budget.exhausted() {
+        return Err(io::Error::other("Legacy profile cleanup budget expired"));
+    }
+    let _parent = open_owned_path(parent, true, false, false)?;
+    for entry in std::fs::read_dir(parent)? {
+        if budget.exhausted() {
+            return Err(io::Error::other("Legacy profile cleanup budget expired"));
+        }
+        budget.remaining -= 1;
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| kind.owns(name))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let removed = (|| -> io::Result<()> {
+            let directory = open_owned_path(&path, true, true, false)?;
+            let mut held = Vec::new();
+            hold_legacy_children(&path, budget, 0, &mut held)?;
+            for file in held {
+                if Instant::now() >= budget.deadline {
+                    return Err(io::Error::other("Legacy profile cleanup budget expired"));
+                }
+                mark_delete(&file)?;
+            }
+            if Instant::now() >= budget.deadline {
+                return Err(io::Error::other("Legacy profile cleanup budget expired"));
+            }
+            mark_delete(&directory)
+        })();
+        if removed.is_ok() {
+            report.removed += 1;
+        } else {
+            report.retained += 1;
+        }
+    }
+    Ok(())
+}
+
 pub struct Profile {
     path: PathBuf,
     directory: Option<File>,
     _parents: Vec<File>,
     cleanup_allowed: bool,
+    cleanup_identity: Option<(u32, u64)>,
     persistent: bool,
     ownership: Option<File>,
     ledger: std::rc::Rc<crate::private_profiles::Ledger>,
@@ -176,7 +287,8 @@ impl Profile {
         let nonce = unsafe { CoCreateGuid().map_err(io_error)? };
         let path = root.join(format!("profile-{nonce:?}"));
         std::fs::create_dir(&path)?;
-        let directory = open_owned_path(&path, true, true, true)?;
+        let directory = open_owned_path(&path, true, false, true)?;
+        let cleanup_identity = Some(directory_identity(&directory)?);
         let ledger = crate::private_profiles::Ledger::open(path.clone())?;
         Ok(Self {
             ledger,
@@ -184,6 +296,7 @@ impl Profile {
             directory: Some(directory),
             _parents: parents,
             cleanup_allowed: true,
+            cleanup_identity,
             persistent: false,
             ownership: None,
         })
@@ -196,7 +309,13 @@ impl Profile {
                     .map_err(io_error)?,
             )
         };
-        Self::persistent_at(PathBuf::from(local).join(app_folder).join("webview"))
+        let local = PathBuf::from(local);
+        let profile = Self::persistent_at(local.join(app_folder).join("webview"))?;
+        let development = local.join("FairPlayRustDevelopment");
+        if profile.start_legacy_cleanup(Some(development)).is_err() {
+            eprintln!("Old private browser folder cleanup could not start.");
+        }
+        Ok(profile)
     }
 
     pub(crate) fn persistent_at(path: PathBuf) -> io::Result<Self> {
@@ -257,9 +376,73 @@ impl Profile {
             directory: Some(directory),
             _parents: parents,
             cleanup_allowed: false,
+            cleanup_identity: None,
             persistent: true,
             ownership: Some(ownership),
         })
+    }
+
+    fn start_legacy_cleanup(
+        &self,
+        development: Option<PathBuf>,
+    ) -> io::Result<std::thread::JoinHandle<()>> {
+        if !self.persistent {
+            return Err(io::Error::other(
+                "Legacy cleanup requires persistent profile ownership",
+            ));
+        }
+        let root = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("Browser profile parent is missing"))?
+            .to_owned();
+        let mut leases = self
+            ._parents
+            .iter()
+            .map(File::try_clone)
+            .collect::<io::Result<Vec<_>>>()?;
+        leases.push(
+            self.ownership
+                .as_ref()
+                .ok_or_else(|| io::Error::other("Browser profile ownership is missing"))?
+                .try_clone()?,
+        );
+        leases.push(
+            self.directory
+                .as_ref()
+                .ok_or_else(|| io::Error::other("Browser profile directory is missing"))?
+                .try_clone()?,
+        );
+        std::thread::Builder::new()
+            .name("private-profile-cleanup".into())
+            .spawn(move || {
+                let _leases = leases;
+                let mut budget = CleanupBudget {
+                    deadline: Instant::now() + CLEANUP_BUDGET,
+                    remaining: MAX_CLEANUP_ENTRIES,
+                };
+                let mut report = CleanupReport::default();
+                let _ = sweep_legacy(&root, LegacyKind::CSharp, &mut budget, &mut report);
+                let _ = sweep_legacy(
+                    &root.join("Profiles"),
+                    LegacyKind::Rust,
+                    &mut budget,
+                    &mut report,
+                );
+                if let Some(development) = development
+                    && let Ok(_parent) = open_owned_path(&development, true, false, false)
+                {
+                    let _ = sweep_legacy(
+                        &development.join("Profiles"),
+                        LegacyKind::Rust,
+                        &mut budget,
+                        &mut report,
+                    );
+                }
+                if report.retained != 0 || budget.exhausted() {
+                    eprintln!("Old private browser folders remain for cleanup on a later start.");
+                }
+            })
     }
 
     pub(crate) fn ledger(&self) -> std::rc::Rc<crate::private_profiles::Ledger> {
@@ -268,6 +451,10 @@ impl Profile {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn is_persistent(&self) -> bool {
+        self.persistent
     }
 
     pub fn browser_requested(&mut self) {
@@ -279,7 +466,7 @@ impl Profile {
         if !browser_stopped {
             return Err(io::Error::other("Browser shutdown was not acknowledged"));
         }
-        if self.directory.is_none() {
+        if self.directory.is_none() && self.cleanup_identity.is_none() {
             return Ok(());
         }
         if self.persistent {
@@ -287,6 +474,11 @@ impl Profile {
             self.directory.take();
             return Ok(());
         }
+        let identity = self
+            .cleanup_identity
+            .ok_or_else(|| io::Error::other("Browser cleanup identity is missing"))?;
+        self.directory.take();
+        self.directory = Some(reopen_cleanup_directory(&self.path, identity)?);
         let mut remaining = MAX_CLEANUP_ENTRIES;
         clear_directory(
             &self.path,
@@ -296,6 +488,7 @@ impl Profile {
         )?;
         mark_delete(self.directory.as_ref().expect("profile directory checked"))?;
         self.directory.take();
+        self.cleanup_identity = None;
         Ok(())
     }
 }
@@ -311,6 +504,256 @@ impl Drop for Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn legacy_budget() -> CleanupBudget {
+        CleanupBudget {
+            deadline: Instant::now() + CLEANUP_BUDGET,
+            remaining: MAX_CLEANUP_ENTRIES,
+        }
+    }
+
+    fn legacy_folder(root: &Path, name: &str) -> PathBuf {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.join("cache")).unwrap();
+        std::fs::write(path.join("cache/data"), b"private cookie").unwrap();
+        path
+    }
+
+    #[test]
+    fn legacy_sweep_preserves_default_unknown_and_nonfolder_entries() {
+        let mut root = Profile::new().unwrap();
+        let app_root = root.path().join("legacy");
+        std::fs::create_dir(&app_root).unwrap();
+        let mut persistent = Profile::persistent_at(app_root.join("webview")).unwrap();
+        let default = legacy_folder(persistent.path(), "Default");
+        let unknown = legacy_folder(&app_root, "site-webview-backup");
+        let exact = legacy_folder(&app_root, "site-webview");
+        let generated = legacy_folder(&app_root, "box-webview-0123456789abcdef0123456789abcdef");
+        let nonfolder = app_root.join("homework-webview");
+        std::fs::write(&nonfolder, b"not a browser folder").unwrap();
+        persistent
+            .start_legacy_cleanup(None)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(!exact.exists());
+        assert!(!generated.exists());
+        assert_eq!(
+            std::fs::read(default.join("cache/data")).unwrap(),
+            b"private cookie"
+        );
+        assert_eq!(
+            std::fs::read(unknown.join("cache/data")).unwrap(),
+            b"private cookie"
+        );
+        assert_eq!(std::fs::read(nonfolder).unwrap(), b"not a browser folder");
+        persistent.cleanup(true).unwrap();
+        drop(persistent);
+        root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn legacy_sweep_preflights_locked_trees_before_removing_any_data() {
+        let mut root = Profile::new().unwrap();
+        let app_root = root.path().join("legacy");
+        std::fs::create_dir(&app_root).unwrap();
+        let path = legacy_folder(&app_root, "exam-webview");
+        let busy_path = path.join("cache/busy");
+        std::fs::write(&busy_path, b"live answer").unwrap();
+        let busy = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&busy_path)
+            .unwrap();
+        let mut report = CleanupReport::default();
+        sweep_legacy(
+            &app_root,
+            LegacyKind::CSharp,
+            &mut legacy_budget(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.removed, 0);
+        assert_eq!(report.retained, 1);
+        assert_eq!(
+            std::fs::read(path.join("cache/data")).unwrap(),
+            b"private cookie"
+        );
+        assert_eq!(std::fs::read(&busy_path).unwrap(), b"live answer");
+        drop(busy);
+        sweep_legacy(
+            &app_root,
+            LegacyKind::CSharp,
+            &mut legacy_budget(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.removed, 1);
+        assert!(!path.exists());
+        root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn legacy_sweep_refuses_root_and_nested_junctions_without_partial_deletion() {
+        let mut root = Profile::new().unwrap();
+        let app_root = root.path().join("legacy");
+        std::fs::create_dir(&app_root).unwrap();
+        let target = legacy_folder(&app_root, "untouched");
+        let parent = legacy_folder(&app_root, "site-webview");
+        let direct = app_root.join("exam-webview");
+        let nested = parent.join("escape");
+        for junction in [&direct, &nested] {
+            let output = std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(junction)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+        }
+        let mut report = CleanupReport::default();
+        sweep_legacy(
+            &app_root,
+            LegacyKind::CSharp,
+            &mut legacy_budget(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.retained, 2);
+        assert_eq!(report.removed, 0);
+        assert_eq!(
+            std::fs::read(target.join("cache/data")).unwrap(),
+            b"private cookie"
+        );
+        assert_eq!(
+            std::fs::read(parent.join("cache/data")).unwrap(),
+            b"private cookie"
+        );
+        std::fs::remove_dir(direct).unwrap();
+        std::fs::remove_dir(nested).unwrap();
+        root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn legacy_sweep_unlinks_hardlinks_without_modifying_external_bytes() {
+        let mut root = Profile::new().unwrap();
+        let app_root = root.path().join("legacy");
+        std::fs::create_dir(&app_root).unwrap();
+        let keep = app_root.join("keep");
+        std::fs::write(&keep, b"offline answers").unwrap();
+        let path = legacy_folder(&app_root, "homework-webview");
+        std::fs::hard_link(&keep, path.join("linked")).unwrap();
+        let mut report = CleanupReport::default();
+        sweep_legacy(
+            &app_root,
+            LegacyKind::CSharp,
+            &mut legacy_budget(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.removed, 1);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(keep).unwrap(), b"offline answers");
+        root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn preledger_sweep_preserves_live_random_environments_and_unknown_names() {
+        let mut root = Profile::new().unwrap();
+        let app_root = root.path().join("legacy");
+        std::fs::create_dir(&app_root).unwrap();
+        let profiles = app_root.join("Profiles");
+        std::fs::create_dir(&profiles).unwrap();
+        let dead = legacy_folder(&profiles, "profile-12345678-1234-1234-1234-123456789abc");
+        let live = legacy_folder(&profiles, "profile-12345678-1234-1234-1234-123456789abd");
+        let unknown = legacy_folder(&profiles, "profile-mine");
+        let default = legacy_folder(&profiles, "Default");
+        let live_handle = open_owned_path(&live, true, true, true).unwrap();
+        let mut report = CleanupReport::default();
+        sweep_legacy(
+            &profiles,
+            LegacyKind::Rust,
+            &mut legacy_budget(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.retained, 1);
+        assert!(!dead.exists());
+        for path in [&live, &unknown, &default] {
+            assert_eq!(
+                std::fs::read(path.join("cache/data")).unwrap(),
+                b"private cookie"
+            );
+        }
+        drop(live_handle);
+        root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn legacy_cleanup_budget_is_shared_and_does_not_delete_unscanned_data() {
+        let mut root = Profile::new().unwrap();
+        let app_root = root.path().join("legacy");
+        std::fs::create_dir(&app_root).unwrap();
+        let path = legacy_folder(&app_root, "site-webview");
+        let mut report = CleanupReport::default();
+        let mut budget = CleanupBudget {
+            deadline: Instant::now(),
+            remaining: 100,
+        };
+        assert!(sweep_legacy(&app_root, LegacyKind::CSharp, &mut budget, &mut report).is_err());
+        assert_eq!(
+            std::fs::read(path.join("cache/data")).unwrap(),
+            b"private cookie"
+        );
+        budget.deadline = Instant::now() + CLEANUP_BUDGET;
+        budget.remaining = 1;
+        let _ = sweep_legacy(&app_root, LegacyKind::CSharp, &mut budget, &mut report);
+        assert!(budget.exhausted());
+        assert_eq!(
+            std::fs::read(path.join("cache/data")).unwrap(),
+            b"private cookie"
+        );
+        assert!(sweep_legacy(&app_root, LegacyKind::CSharp, &mut budget, &mut report).is_err());
+        root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn profile_ledger_operates_while_root_is_held_and_cleanup_reopens_original_identity() {
+        let mut profile = Profile::new().unwrap();
+        let name = "fpv12-12345678-1234-1234-1234-123456789abc-7";
+        profile.ledger().add(name).unwrap();
+        assert_eq!(profile.ledger().names(), [name]);
+        assert_eq!(
+            crate::private_profiles::Ledger::open(profile.path().to_owned())
+                .unwrap()
+                .names(),
+            [name]
+        );
+        assert!(std::fs::rename(profile.path(), profile.path().with_extension("moved")).is_err());
+        profile.cleanup(true).unwrap();
+        assert!(!profile.path().exists());
+    }
+
+    #[test]
+    fn cleanup_refuses_same_path_replacement_and_retries_original_after_return() {
+        let mut profile = Profile::new().unwrap();
+        let path = profile.path().to_owned();
+        std::fs::write(path.join("original"), b"private").unwrap();
+        profile.directory.take();
+        let moved = path.with_extension("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), b"unrelated").unwrap();
+        assert!(profile.cleanup(true).is_err());
+        assert_eq!(std::fs::read(path.join("keep")).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(moved.join("original")).unwrap(), b"private");
+        std::fs::remove_file(path.join("keep")).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&moved, &path).unwrap();
+        profile.cleanup(true).unwrap();
+        assert!(!path.exists());
+    }
 
     #[test]
     fn persistent_profile_retains_legacy_bytes_and_excludes_a_second_owner() {

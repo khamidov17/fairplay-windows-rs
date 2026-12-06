@@ -3,7 +3,7 @@
 
 use crate::app::App;
 use crate::ports::{NetFailure, Ports};
-use crate::server::{clip, iso, kinds};
+use crate::server::{iso, kinds};
 use fp_core::crypto::sealed::{RETRY_SECONDS, SealInput, SealedAnswers};
 use fp_core::http::{ApiRequest, ApiResponse, Method};
 use fp_core::managed_session::RequestId;
@@ -16,6 +16,15 @@ use std::time::{Duration, SystemTime};
 
 const SEALED_FILE: &str = "sealed.json";
 const UPLOAD_EVERY: Duration = Duration::from_secs(60);
+const OUTBOX_REFRESH_EVERY: Duration = Duration::from_secs(5);
+
+fn event_text(value: &str, limit: usize) -> String {
+    let mut end = value.len().min(limit);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
 
 /// An answer sheet sealed offline, kept until the server accepts it. Written to `sealed.json`.
 #[derive(Clone, Serialize, Deserialize)]
@@ -231,8 +240,8 @@ impl App {
             token,
             session,
             kind: kind.to_owned(),
-            detail: clip(detail, 2000),
-            client_time: clip(time, 60),
+            detail: event_text(detail, 2000),
+            client_time: event_text(time, 60),
         };
         if self.srv.outbox.is_none() {
             self.srv.outbox = self
@@ -246,11 +255,23 @@ impl App {
             self.log("events", format!("{kind}: the outbox is not available"));
             return;
         };
-        let queued = outbox.enqueue(event, now);
-        if let Err(error) = queued {
-            if error == outbox::Error::ReloadRequired {
-                let _ = outbox.reload();
+        let queued = (|| {
+            match outbox.refresh() {
+                Err(outbox::Error::Conflict) => outbox.reload()?,
+                result => result?,
             }
+            for retry in 0..3 {
+                match outbox.enqueue(event.clone(), now) {
+                    Err(outbox::Error::Conflict) if retry < 2 => match outbox.refresh() {
+                        Err(outbox::Error::Conflict) => outbox.reload()?,
+                        result => result?,
+                    },
+                    result => return result,
+                }
+            }
+            Err(outbox::Error::Conflict)
+        })();
+        if let Err(error) = queued {
             self.log("events", format!("{kind}: not queued ({error:?})"));
             return;
         }
@@ -301,9 +322,22 @@ impl App {
             return;
         }
         let now = self.p.clock.wall_ms();
+        let refresh = self.now() >= self.srv.outbox_refresh_next;
+        if refresh {
+            self.srv.outbox_refresh_next = self.now() + OUTBOX_REFRESH_EVERY;
+            if self.srv.outbox.is_none() {
+                self.srv.outbox =
+                    self.p.stores.outbox().ok().and_then(|store| {
+                        outbox::Outbox::open(crate::ports::BoxedOutbox(store)).ok()
+                    });
+            }
+        }
         let Some(outbox) = self.srv.outbox.as_mut() else {
             return;
         };
+        if (refresh || outbox.pending() > 0) && outbox.refresh().is_err() {
+            return;
+        }
         if outbox.pending() == 0 {
             return;
         }

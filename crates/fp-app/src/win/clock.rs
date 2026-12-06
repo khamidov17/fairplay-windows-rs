@@ -63,11 +63,23 @@ impl Clock for WinClock {
     }
 
     fn skew_seconds(&self) -> Option<i64> {
-        let server = self.server();
-        if server.clock_wrong() {
-            server.skew_millis().map(|ms| (ms / 1000) as i64)
-        } else {
-            None
-        }
+        self.server()
+            .skew_millis()
+            .map(|ms| (ms / 1000).clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn readiness_distinguishes_unobserved_healthy_and_skewed_clock() {
+        let clock = WinClock::new();
+        assert_eq!(clock.skew_seconds(), None);
+        let local = SystemTime::now();
+        clock.observe_server(local, local, Instant::now());
+        assert_eq!(clock.skew_seconds(), Some(0));
+        clock.observe_server(local + Duration::from_secs(180), local, Instant::now());
+        assert_eq!(clock.skew_seconds(), Some(180));
     }
 }

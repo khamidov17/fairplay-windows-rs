@@ -1,5 +1,7 @@
 # Windows parity inventory
 
+Round9 now integrates the real App with native identity/mTLS, draft recovery, reference tabs/hold, persistent university profiles, diagnostic/readiness UI, RememberDevice, VPN, battery, cookie cleanup, RunOnce/C# journal migration, protected helper reporting, packaged assets and source update UI/fallback. Read the round-9 component records and validation-round-9.md before using historical checkpoints below. Windows runtime and installer acceptance remain unchecked.
+
 Round6 adds managed sessions/outbox, native identity/checks/network/process effects, watchdog launch and two-journal recovery, dialogs/parking, mouse/clipboard/window protection, physical screen geometry, Cisco verification and package validation. A separate bounded native development preview exercises selected adapters. These additions leave whole-feature parity unchecked: real Windows acceptance and production exam integration are still required. Latest supplied CI confirms the prior five browser tests pass but reports six adapter/fixture failures; current corrections await a fresh run. See [validation-round-6.md](validation-round-6.md) and [review-round-6.md](review-round-6.md). Earlier paragraphs are historical checkpoints.
 
 

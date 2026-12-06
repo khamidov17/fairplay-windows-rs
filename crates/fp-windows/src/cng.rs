@@ -111,6 +111,72 @@ pub struct CngDeviceKey {
 }
 
 impl CngDeviceKey {
+    pub(crate) fn open_native(name: &str) -> Result<Self, KeyError> {
+        let provider = Provider::Software.open()?;
+        let mut handle = Handle::empty();
+        let name_wide = wide(name);
+        let result = unsafe {
+            NCryptOpenKey(
+                provider.raw,
+                &mut handle.raw,
+                name_wide.as_ptr(),
+                0,
+                NCRYPT_SILENT_FLAG,
+            )
+        };
+        if result == windows_sys::Win32::Foundation::NTE_BAD_KEYSET {
+            match Self::create(name, Provider::Software) {
+                Ok(mut key) => {
+                    key.handle.delete_on_drop = false;
+                    return Ok(key);
+                }
+                Err(KeyError::Windows(code))
+                    if code == windows_sys::Win32::Foundation::NTE_EXISTS =>
+                {
+                    status(unsafe {
+                        NCryptOpenKey(
+                            provider.raw,
+                            &mut handle.raw,
+                            name_wide.as_ptr(),
+                            0,
+                            NCRYPT_SILENT_FLAG,
+                        )
+                    })?;
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            status(result)?;
+        }
+        let key = Self::from_handle(handle)?;
+        for (property, expected) in [
+            (NCRYPT_EXPORT_POLICY_PROPERTY, 0),
+            (NCRYPT_KEY_USAGE_PROPERTY, NCRYPT_ALLOW_SIGNING_FLAG),
+        ] {
+            let mut bytes = [0u8; 4];
+            let mut written = 0;
+            status(unsafe {
+                NCryptGetProperty(
+                    key.handle.raw,
+                    property,
+                    bytes.as_mut_ptr(),
+                    4,
+                    &mut written,
+                    NCRYPT_SILENT_FLAG,
+                )
+            })?;
+            if written != 4 || u32::from_le_bytes(bytes) != expected {
+                return Err(KeyError::InvalidRecord);
+            }
+        }
+        Ok(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete_native_for_test(&mut self) {
+        self.handle.delete_on_drop = true;
+    }
+
     #[cfg(test)]
     pub(crate) fn software_for_test(folder: &Path) -> Result<Self, KeyError> {
         Self::load_or_create_with_providers(folder, &[Provider::Software])

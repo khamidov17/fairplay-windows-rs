@@ -112,3 +112,111 @@ fn an_unconfigured_normal_executable_refuses_before_opening_any_browser_or_devic
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("valid trusted configuration"));
 }
+
+#[test]
+fn screen_selftest_refuses_the_default_desktop_before_reading_production_configuration() {
+    for args in [vec!["--selftest"], vec!["--selftest", "--relock"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fairplay"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("isolated desktop and live test signal")
+        );
+    }
+}
+
+#[test]
+fn screen_selftest_renders_real_webview_on_hidden_desktop_and_cleans_its_profile() {
+    let before = input_desktop_name();
+    let (ok, detail) = fp_lockdown::win::exam_desktop::self_test(
+        env!("CARGO_BIN_EXE_fairplay"),
+        Duration::from_secs(45),
+    );
+    assert!(ok, "{detail}");
+    assert_eq!(input_desktop_name(), before);
+}
+
+fn input_desktop_name() -> String {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW,
+        OpenInputDesktop, UOI_NAME,
+    };
+    let desktop =
+        unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }.unwrap();
+    let mut name = [0u16; 256];
+    let mut needed = 0;
+    let result = unsafe {
+        GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            std::mem::size_of_val(&name) as u32,
+            Some(&mut needed),
+        )
+    };
+    unsafe {
+        CloseDesktop(desktop).unwrap();
+    }
+    result.unwrap();
+    String::from_utf16(&name[..name.iter().position(|unit| *unit == 0).unwrap()]).unwrap()
+}
+
+#[test]
+fn exact_version_argument_reports_embedded_version_without_configuration() {
+    let output = Command::new(env!("CARGO_BIN_EXE_fairplay"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        fp_app::config::APP_VERSION
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn the_production_exe_embeds_the_source_brand_and_windows_manifest_contract() {
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging/test-binary-resources.ps1");
+    let mut child = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(script)
+        .arg("-Path")
+        .arg(env!("CARGO_BIN_EXE_fairplay"))
+        .arg("-Version")
+        .arg(fp_app::config::APP_VERSION)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Windows executable resource validation timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

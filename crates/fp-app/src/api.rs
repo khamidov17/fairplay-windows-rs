@@ -34,6 +34,7 @@ pub enum ViewKind {
 /// How the profile of a view is kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileKind {
+    University,
     /// The shared FairPlay profile.
     Shared,
     /// A new private profile that is deleted with the view (cookies, storage and cache).
@@ -43,7 +44,27 @@ pub enum ProfileKind {
 /// Everything the shell reports. Delivered in order, never from two threads at once.
 #[derive(Clone, Debug)]
 pub enum Event {
+    OtherCookiesCleared {
+        view: ViewId,
+        request: u64,
+        ok: bool,
+    },
+    ScriptResult {
+        view: ViewId,
+        request: u64,
+        source: String,
+        result: Result<String, String>,
+    },
     StartPageReady,
+    RememberAvailabilityChanged,
+    NavigationFailure {
+        view: ViewId,
+        nav_id: u64,
+        url: String,
+        connection: bool,
+        cancelled: bool,
+        tls: bool,
+    },
     SiteDataCleared {
         view: ViewId,
         ok: bool,
@@ -207,6 +228,7 @@ pub struct DialogSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogKind {
     Notice,
+    DeviceCheck,
     Question,
     /// The pre-exam question with the list of apps in the way.
     PreLock,
@@ -219,6 +241,7 @@ pub enum DialogKind {
     /// The native exam's leave dialog.
     NativeLeave,
     UpdateRequired,
+    UpdateDownload,
     Blocking,
 }
 
@@ -345,6 +368,16 @@ pub enum ResourceKind {
 /// perform them in order on its UI thread.
 #[derive(Clone, Debug)]
 pub enum UiCommand {
+    ClearOtherCookies {
+        view: ViewId,
+        request: u64,
+        keep_host: String,
+    },
+    ReadScript {
+        view: ViewId,
+        request: u64,
+        script: String,
+    },
     /// Create a view (WebView2 controller). The shell answers [`Event::ViewReady`].
     OpenView {
         view: ViewId,
@@ -394,6 +427,11 @@ pub enum UiCommand {
         view: ViewId,
         keep_hosts: Vec<String>,
     },
+    ShowMenu {
+        id: DialogId,
+        title: String,
+        items: Vec<DialogButton>,
+    },
     ShowDialog {
         id: DialogId,
         spec: DialogSpec,
@@ -401,6 +439,11 @@ pub enum UiCommand {
     /// Close a dialog the app no longer wants answered (a remote release won).
     CloseDialog {
         id: DialogId,
+    },
+    UpdateDownloadProgress {
+        id: DialogId,
+        downloaded: u64,
+        total: u64,
     },
     SetToolbar(ToolbarState),
     /// A one-line notice under the toolbar (empty text clears it).
@@ -478,6 +521,7 @@ pub enum Query {
         source: String,
     },
     Resource {
+        method: Option<String>,
         url: String,
         kind: ResourceKind,
         source: String,
@@ -504,6 +548,13 @@ pub enum Query {
         host: String,
         chain: Vec<[u8; 32]>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertificateAction {
+    Cancel,
+    Default,
+    Allow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

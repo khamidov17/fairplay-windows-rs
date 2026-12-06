@@ -2,16 +2,21 @@
 //! (`Software\FairPlayUpdateTest-<pid>-<n>`), never the real `Software\Classes\fairplay`.
 
 use crate::error::{Result, UpdateError};
-use crate::registry_plan::{Registry, Value};
+use crate::registry_plan::{KeyWrite, Registry, Value};
 use crate::webview2::{Hive, HiveReader};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
-    REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW,
-    RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+    RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+};
+
+use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
+use windows_sys::Win32::System::Registry::{
+    KEY_ENUMERATE_SUB_KEYS, RegEnumKeyExW, RegEnumValueW, RegQueryValueExW,
 };
 
 fn wide(text: &str) -> Vec<u16> {
@@ -99,6 +104,19 @@ impl Registry for WinRegistry {
                     )
                 }
             }
+            Value::Raw { kind, bytes } => unsafe {
+                RegSetValueExW(
+                    key.0,
+                    name_ptr,
+                    0,
+                    *kind,
+                    bytes.as_ptr(),
+                    bytes
+                        .len()
+                        .try_into()
+                        .map_err(|_| error("registry value size", ERROR_MORE_DATA))?,
+                )
+            },
             Value::Dword(number) => {
                 let bytes = number.to_le_bytes();
                 unsafe { RegSetValueExW(key.0, name_ptr, 0, REG_DWORD, bytes.as_ptr(), 4) }
@@ -112,6 +130,87 @@ impl Registry for WinRegistry {
 
     fn get_string(&self, subkey: &str, name: Option<&str>) -> Result<Option<String>> {
         read_string(HKEY_CURRENT_USER, &self.key(subkey)?, name)
+    }
+
+    fn get_value(&self, subkey: &str, name: Option<&str>) -> Result<Option<Value>> {
+        let key_name = self.key(subkey)?;
+        let mut handle = null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                key_name.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut handle,
+            )
+        };
+        if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(error("registry snapshot open", status));
+        }
+        let key = Key(handle);
+        let name = name.map(wide);
+        let name = name.as_ref().map_or(null(), |name| name.as_ptr());
+        let mut kind = 0;
+        let mut size = 0;
+        let status =
+            unsafe { RegQueryValueExW(key.0, name, null(), &mut kind, null_mut(), &mut size) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if !matches!(status, ERROR_SUCCESS | ERROR_MORE_DATA) {
+            return Err(error("registry snapshot", status));
+        }
+        if size > 1024 * 1024 {
+            return Err(error("registry snapshot size", ERROR_MORE_DATA));
+        }
+        let mut bytes = vec![0; size as usize];
+        let mut actual = size;
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name,
+                null(),
+                &mut kind,
+                bytes.as_mut_ptr(),
+                &mut actual,
+            )
+        };
+        if status != ERROR_SUCCESS || actual > size {
+            return Err(error("registry snapshot read", status));
+        }
+        bytes.truncate(actual as usize);
+        Ok(Some(Value::Raw { kind, bytes }))
+    }
+
+    fn delete_value(&mut self, subkey: &str, name: Option<&str>) -> Result<()> {
+        let key = self.key(subkey)?;
+        let name = name.map(wide);
+        let name = name.as_ref().map_or(null(), |name| name.as_ptr());
+        let mut handle = null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut handle,
+            )
+        };
+        if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+            return Ok(());
+        }
+        if status != ERROR_SUCCESS {
+            return Err(error("registry restore open", status));
+        }
+        let key = Key(handle);
+        let status = unsafe { RegDeleteValueW(key.0, name) };
+        match status {
+            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
+            other => Err(error("registry restore delete", other)),
+        }
     }
 
     fn has_value(&self, subkey: &str, name: Option<&str>) -> Result<bool> {
@@ -134,6 +233,108 @@ impl Registry for WinRegistry {
             ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
             _ => Err(error("RegGetValueW presence", status)),
         }
+    }
+
+    fn read_tree(&self, subkey: &str) -> Result<Vec<KeyWrite>> {
+        fn read(
+            registry: &WinRegistry,
+            subkey: &str,
+            writes: &mut Vec<KeyWrite>,
+            depth: usize,
+        ) -> Result<()> {
+            if depth > 16 || writes.len() >= 256 {
+                return Err(error("registry tree limit", ERROR_MORE_DATA));
+            }
+            let name = registry.key(subkey)?;
+            let mut handle = null_mut();
+            let status = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    name.as_ptr(),
+                    0,
+                    KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS,
+                    &mut handle,
+                )
+            };
+            if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+                return Ok(());
+            }
+            if status != ERROR_SUCCESS {
+                return Err(error("registry tree open", status));
+            }
+            let key = Key(handle);
+            let mut values = Vec::new();
+            for index in 0..=256 {
+                let mut name = vec![0u16; 16_384];
+                let mut len = name.len() as u32;
+                let status = unsafe {
+                    RegEnumValueW(
+                        key.0,
+                        index,
+                        name.as_mut_ptr(),
+                        &mut len,
+                        null(),
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                    )
+                };
+                if status == ERROR_NO_MORE_ITEMS {
+                    break;
+                }
+                if status != ERROR_SUCCESS || index == 256 {
+                    return Err(error("registry values", status));
+                }
+                let name = String::from_utf16(&name[..len as usize])
+                    .map_err(|_| UpdateError::Registry("invalid value name".into()))?;
+                let value = registry.get_value(subkey, Some(&name))?.ok_or_else(|| {
+                    UpdateError::Registry("registry changed during snapshot".into())
+                })?;
+                values.push(((!name.is_empty()).then_some(name), value));
+            }
+            writes.push(KeyWrite {
+                subkey: subkey.to_owned(),
+                values,
+            });
+            for index in 0..=256 {
+                let mut name = [0u16; 256];
+                let mut len = name.len() as u32;
+                let status = unsafe {
+                    RegEnumKeyExW(
+                        key.0,
+                        index,
+                        name.as_mut_ptr(),
+                        &mut len,
+                        null(),
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                    )
+                };
+                if status == ERROR_NO_MORE_ITEMS {
+                    break;
+                }
+                if status != ERROR_SUCCESS || index == 256 {
+                    return Err(error("registry subkeys", status));
+                }
+                let name = String::from_utf16(&name[..len as usize])
+                    .map_err(|_| UpdateError::Registry("invalid subkey name".into()))?;
+                read(registry, &format!("{subkey}\\{name}"), writes, depth + 1)?;
+            }
+            Ok(())
+        }
+        let mut writes = Vec::new();
+        read(self, subkey, &mut writes, 0)?;
+        Ok(writes)
+    }
+
+    fn flush(&self) -> Result<()> {
+        let status =
+            unsafe { windows_sys::Win32::System::Registry::RegFlushKey(HKEY_CURRENT_USER) };
+        if status != ERROR_SUCCESS {
+            return Err(error("registry flush", status));
+        }
+        Ok(())
     }
 
     fn delete_tree(&mut self, subkey: &str) -> Result<()> {
@@ -296,6 +497,37 @@ pub(crate) mod tests {
         assert_eq!(t.0.get_string(r"A\Nope", None).unwrap(), None);
         // a DWORD is not a string
         assert_eq!(t.0.get_string(r"A\B", Some("d")).unwrap(), None);
+    }
+
+    #[test]
+    fn native_registration_snapshot_restores_exact_types_bytes_and_missing_values() {
+        let mut root = TestRoot::new();
+        let plan = registry_plan::protocol_only_plan(&layout()).unwrap();
+        let key = registry_plan::PROTOCOL_KEY;
+        let raw = Value::Raw {
+            kind: windows_sys::Win32::System::Registry::REG_EXPAND_SZ,
+            bytes: "%USERPROFILE%"
+                .encode_utf16()
+                .chain(Some(0))
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        };
+        root.0.set(key, None, &raw).unwrap();
+        root.0
+            .set(key, Some("unrelated"), &Value::Dword(9))
+            .unwrap();
+        let saved = registry_plan::RegistrySnapshot::capture(&plan, &root.0).unwrap();
+        registry_plan::apply(&plan, &mut root.0).unwrap();
+        saved.restore(&mut root.0).unwrap();
+        assert_eq!(root.0.get_value(key, None).unwrap(), Some(raw));
+        assert!(!root.0.has_value(key, Some("URL Protocol")).unwrap());
+        assert_eq!(
+            root.0.get_value(key, Some("unrelated")).unwrap(),
+            Some(Value::Raw {
+                kind: REG_DWORD,
+                bytes: 9u32.to_le_bytes().to_vec()
+            })
+        );
     }
 
     #[test]

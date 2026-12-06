@@ -13,6 +13,7 @@ pub struct Head {
     pub content_length: Option<u64>,
     pub content_range: Option<(u64, u64, u64)>,
     pub chunked: bool,
+    pub location: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,11 +79,22 @@ pub fn parse_head(raw: &[u8]) -> Result<Head, HeadError> {
     let mut content_length = None;
     let mut content_range = None;
     let mut chunked = false;
+    let mut location = None;
     for header in response.headers.iter() {
         let value = std::str::from_utf8(header.value)
             .map_err(|_| HeadError::Malformed)?
             .trim();
         match header.name.to_ascii_lowercase().as_str() {
+            "location" => {
+                if location.is_some()
+                    || value.is_empty()
+                    || value.len() > 8192
+                    || value.bytes().any(|b| b.is_ascii_control())
+                {
+                    return Err(HeadError::Refused);
+                }
+                location = Some(value.to_owned());
+            }
             "content-length" => {
                 if content_length.is_some()
                     || value.is_empty()
@@ -118,6 +130,7 @@ pub fn parse_head(raw: &[u8]) -> Result<Head, HeadError> {
         content_length,
         content_range,
         chunked,
+        location,
     })
 }
 

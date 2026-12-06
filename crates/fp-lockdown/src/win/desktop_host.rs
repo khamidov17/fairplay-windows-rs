@@ -7,7 +7,6 @@ use fp_core::screen::Rect;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
-use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::System::Com::{
@@ -18,9 +17,6 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_ESCAPE,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE,
     GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
@@ -30,8 +26,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW,
 };
 
-/// Marker our own keyboard hook lets through uncounted (C# `KeyboardHook.SelfMarker`).
-pub const SELF_MARKER: usize = 0x1A17_0FEE_5E1F_0001;
 pub const EXAM_DESKTOP_NAME: &str = "FairPlayExam";
 pub const FRAME_CLASS: &str = "ApplicationFrameWindow";
 pub const CORE_WINDOW_CLASS: &str = "Windows.UI.Core.CoreWindow";
@@ -522,27 +516,7 @@ impl DesktopHost for WindowsDesktopHost {
     }
 
     fn send_self_escape(&self) -> u64 {
-        let key = |flags| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_ESCAPE,
-                    wScan: 0,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: SELF_MARKER,
-                },
-            },
-        };
-        let inputs = [key(0), key(KEYEVENTF_KEYUP)];
-        let sent = unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                size_of::<INPUT>() as i32,
-            )
-        };
-        u64::from(sent >= 1)
+        u64::from(fp_windows::keyboard::send_self_escape().is_ok())
     }
 }
 

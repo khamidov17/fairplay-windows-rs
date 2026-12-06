@@ -1,5 +1,4 @@
 //! Asking the exam server and reading the feed it names: `FindCoreAsync` / `FetchAnswerAsync` of `Updater.cs`.
-//! The exam server is the only source (GitHub is not on the pinned TLS roots; the operator pins `feed_url`).
 
 use crate::cache;
 use crate::decision::{Decision, decide};
@@ -19,6 +18,9 @@ pub struct ApiReply {
 /// `GET <server>/<path>` over the pinned API transport (`fp_windows::transport::ApiClient`), with an optional
 /// `If-None-Match`. `None` = no answer at all (offline, TLS refusal, timeout).
 pub trait ApiSource {
+    fn cancelled(&self) -> bool {
+        false
+    }
     fn get(&self, path: &str, if_none_match: Option<&str>) -> Option<ApiReply>;
 }
 
@@ -111,6 +113,9 @@ pub fn check_for_update(env: &CheckEnv<'_>) -> Result<CheckResult> {
         return Ok(CheckResult::Refused(refusal));
     }
     let Some(answer) = fetch_answer(env.api, env.layout, env.server, env.current) else {
+        if env.api.cancelled() || !(env.keep_going)() {
+            return Err(UpdateError::Cancelled);
+        }
         return Ok(CheckResult::NoAnswer {
             cached: cache::read(&env.layout.update_cache(), env.server).answer,
         });

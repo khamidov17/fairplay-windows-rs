@@ -171,24 +171,6 @@ const LOCK_SCREEN_TOOLS: [&str; 7] = [
     "displayswitch.exe",
     "atbroker.exe",
 ];
-const CURSOR_VALUES: [&str; 15] = [
-    "Arrow",
-    "Help",
-    "AppStarting",
-    "Wait",
-    "Crosshair",
-    "IBeam",
-    "NWPen",
-    "No",
-    "SizeNS",
-    "SizeWE",
-    "SizeNWSE",
-    "SizeNESW",
-    "SizeAll",
-    "UpArrow",
-    "Hand",
-];
-
 pub struct WinProbe {
     desktop: Option<DesktopIdentity>,
 }
@@ -206,13 +188,6 @@ impl Default for WinProbe {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn standard_cursor(path: &str) -> bool {
-    let path = path.trim().to_lowercase();
-    path.is_empty()
-        || path.starts_with("%systemroot%\\cursors\\")
-        || path.starts_with("c:\\windows\\cursors\\")
 }
 
 impl SystemProbe for WinProbe {
@@ -266,18 +241,13 @@ impl SystemProbe for WinProbe {
     }
 
     fn custom_cursors(&self) -> Option<String> {
-        let custom: Vec<&str> = CURSOR_VALUES
-            .iter()
-            .copied()
-            .filter(|name| {
-                sys::reg_sz(Root::CurrentUser, "Control Panel\\Cursors", name)
-                    .is_some_and(|path| !standard_cursor(&path))
-            })
-            .collect();
-        (!custom.is_empty()).then(|| format!("custom cursor files for {}", custom.join(", ")))
+        match system_checks::custom_cursors() {
+            Ok(result) => result,
+            Err(error) => Some(format!("cursor observation unavailable: {error}")),
+        }
     }
 
     fn machine_policy_summary(&self) -> String {
-        "the optional machine policy is applied only when FairPlay runs elevated".to_owned()
+        sys::machine_policy()
     }
 }

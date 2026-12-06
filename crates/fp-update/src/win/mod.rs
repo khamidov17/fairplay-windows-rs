@@ -1,8 +1,10 @@
 //! Windows adapters: registry, shortcuts, known folders, protected folders, processes, the pinned download transport.
 #![allow(unsafe_code)]
 
+pub mod development_source;
 pub mod known;
 pub mod process;
+pub mod public_source;
 pub mod registry;
 pub mod secure_dir;
 pub mod setup;
@@ -17,6 +19,33 @@ use crate::paths::Layout;
 
 pub fn layout() -> std::io::Result<Layout> {
     Ok(Layout::new(known::known_folders()?))
+}
+
+pub fn refresh_committed_registration(layout: &Layout) -> crate::error::Result<()> {
+    refresh_registration_with(layout, &mut registry::WinRegistry::new())
+}
+
+fn refresh_registration_with(
+    layout: &Layout,
+    registry: &mut dyn crate::registry_plan::Registry,
+) -> crate::error::Result<()> {
+    let Some(journal) = crate::apply::Journal::load(layout)? else {
+        return Ok(());
+    };
+    let version = match journal.state {
+        crate::apply::State::Confirmed => journal.to,
+        crate::apply::State::RolledBack => journal.from,
+        _ => return Ok(()),
+    };
+    if registry.has_value(crate::registry_plan::UNINSTALL_KEY, Some("DisplayName"))? {
+        registry.set(
+            crate::registry_plan::UNINSTALL_KEY,
+            Some("DisplayVersion"),
+            &crate::registry_plan::Value::Str(version),
+        )?;
+        registry.flush()?;
+    }
+    Ok(())
 }
 
 /// First thing in the shell's `main`: when the command line is the updater helper's, do its work and return the exit
@@ -49,7 +78,11 @@ pub fn run_helper_if_requested(args: &[String]) -> Option<i32> {
         activity: &activity,
         sleeper: &ThreadSleeper,
     };
-    Some(match crate::helper::run(&layout, &services, args)? {
+    let result = crate::helper::run(&layout, &services, args)?;
+    if result.is_ok() && refresh_committed_registration(&layout).is_err() {
+        return Some(1);
+    }
+    Some(match result {
         Ok(
             Outcome::Applied { .. }
             | Outcome::Nothing
@@ -84,4 +117,77 @@ pub fn run_velopack_hook_if_requested(args: &[String]) -> Option<i32> {
             Err(_) => 1,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry_plan::{MemoryRegistry, Registry, UNINSTALL_KEY, Value};
+
+    #[test]
+    fn committed_metadata_preserves_velopack_ownership_and_ignores_pending_updates() {
+        let temp = crate::testutil::TempDir::new("registration-update");
+        let layout = crate::paths::test_layout(temp.path());
+        let mut registry = MemoryRegistry::default();
+        registry
+            .set(
+                UNINSTALL_KEY,
+                Some("DisplayName"),
+                &Value::Str("FairPlay".into()),
+            )
+            .unwrap();
+        registry
+            .set(
+                UNINSTALL_KEY,
+                Some("UninstallString"),
+                &Value::Str("original Velopack command".into()),
+            )
+            .unwrap();
+        let mut journal = crate::apply::Journal {
+            state: crate::apply::State::Confirmed,
+            from: "0.9.0".into(),
+            to: "0.9.2".into(),
+            starts: 1,
+            updated: 1,
+            reason: None,
+        };
+        journal.write(&layout).unwrap();
+        refresh_registration_with(&layout, &mut registry).unwrap();
+        refresh_registration_with(&layout, &mut registry).unwrap();
+        assert_eq!(
+            registry
+                .get_string(UNINSTALL_KEY, Some("DisplayVersion"))
+                .unwrap()
+                .as_deref(),
+            Some("0.9.2")
+        );
+        assert_eq!(
+            registry
+                .get_string(UNINSTALL_KEY, Some("UninstallString"))
+                .unwrap()
+                .as_deref(),
+            Some("original Velopack command")
+        );
+        journal.state = crate::apply::State::Swapped;
+        journal.to = "0.9.3".into();
+        journal.write(&layout).unwrap();
+        refresh_registration_with(&layout, &mut registry).unwrap();
+        assert_eq!(
+            registry
+                .get_string(UNINSTALL_KEY, Some("DisplayVersion"))
+                .unwrap()
+                .as_deref(),
+            Some("0.9.2")
+        );
+        journal.state = crate::apply::State::RolledBack;
+        journal.write(&layout).unwrap();
+        refresh_registration_with(&layout, &mut registry).unwrap();
+        assert_eq!(
+            registry
+                .get_string(UNINSTALL_KEY, Some("DisplayVersion"))
+                .unwrap()
+                .as_deref(),
+            Some("0.9.0")
+        );
+    }
 }

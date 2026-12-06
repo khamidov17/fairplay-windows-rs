@@ -19,12 +19,13 @@ use schannel::schannel_cred::{Direction, Protocol, SchannelCred};
 use schannel::tls_stream::{Builder, CertValidationResult};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
 
+const MAX_BLOCKING_WORKERS: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// No bytes for this long = the connection is dead.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
@@ -37,13 +38,19 @@ pub enum Client {
 pub struct PinnedApi {
     client: Client,
     version: String,
+    cancel: Cancellation,
 }
 
 impl PinnedApi {
+    pub fn cancel_handle(&self) -> Cancellation {
+        self.cancel.clone()
+    }
+
     pub fn from_release(config: &ReleaseConfig, version: &str) -> Self {
         Self {
             client: Client::Release(ApiClient::from_release(config)),
             version: version.to_owned(),
+            cancel: Cancellation::default(),
         }
     }
 
@@ -51,11 +58,15 @@ impl PinnedApi {
         Some(Self {
             client: Client::Development(DevelopmentApiClient::from_development(config).ok()?),
             version: version.to_owned(),
+            cancel: Cancellation::default(),
         })
     }
 }
 
 impl ApiSource for PinnedApi {
+    fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
     fn get(&self, path: &str, if_none_match: Option<&str>) -> Option<ApiReply> {
         let mut request = ApiRequest::new(Method::Get, path, &self.version);
         if let Some(tag) = if_none_match {
@@ -63,10 +74,12 @@ impl ApiSource for PinnedApi {
                 .extra_headers
                 .push(("If-None-Match".to_owned(), Zeroizing::new(tag.to_owned())));
         }
-        let cancel = Cancellation::default();
+        if self.cancel.is_cancelled() {
+            return None;
+        }
         let response = match &self.client {
-            Client::Release(c) => c.execute(request, &cancel),
-            Client::Development(c) => c.execute(request, &cancel),
+            Client::Release(c) => c.execute(request, &self.cancel),
+            Client::Development(c) => c.execute(request, &self.cancel),
         }
         .ok()?
         .into_response();
@@ -100,7 +113,7 @@ impl StopHandle {
     }
 }
 
-struct IdleStream {
+pub(super) struct IdleStream {
     socket: TcpStream,
     stop: StopHandle,
 }
@@ -217,45 +230,123 @@ fn verify_chain(
 }
 
 impl PinnedSource {
-    fn connect(
-        &self,
-        host: &str,
-        port: u16,
-        route: &ProxyRoute,
-    ) -> Result<IdleStream, SourceError> {
-        let (host, port) = match route {
-            ProxyRoute::Direct => (host, port),
-            ProxyRoute::HttpConnect { host, port } => (host.as_str(), *port),
-        };
-        let addresses = (host, port)
-            .to_socket_addrs()
-            .map_err(|_| SourceError::Transient)?;
-        for address in addresses.take(32) {
-            if self.stop.is_stopped() {
-                return Err(SourceError::Cancelled);
-            }
-            if let Ok(socket) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-                let clone = socket.try_clone().map_err(|_| SourceError::Transient)?;
-                *self
-                    .stop
-                    .socket
-                    .lock()
-                    .map_err(|_| SourceError::Transient)? = Some(clone);
-                return Ok(IdleStream {
-                    socket,
-                    stop: self.stop.clone(),
-                });
-            }
-        }
-        Err(SourceError::Transient)
-    }
-
     fn on_origin(&self, url: &Url) -> bool {
         self.server.same_origin(url)
             && url.username().is_empty()
             && url.password().is_none()
             && url.fragment().is_none()
     }
+}
+
+pub(super) fn interruptible<T: Send + 'static>(
+    stop: &StopHandle,
+    work: impl FnOnce() -> Result<T, SourceError> + Send + 'static,
+) -> Result<T, SourceError> {
+    static WORKERS: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+    interruptible_with_gate(
+        stop,
+        WORKERS
+            .get_or_init(|| Arc::new(AtomicUsize::new(0)))
+            .clone(),
+        work,
+    )
+}
+fn interruptible_with_gate<T: Send + 'static>(
+    stop: &StopHandle,
+    workers: Arc<AtomicUsize>,
+    work: impl FnOnce() -> Result<T, SourceError> + Send + 'static,
+) -> Result<T, SourceError> {
+    if stop.is_stopped() {
+        return Err(SourceError::Cancelled);
+    }
+    let mut count = workers.load(Ordering::Acquire);
+    loop {
+        if count >= MAX_BLOCKING_WORKERS {
+            return Err(SourceError::Transient);
+        }
+        match workers.compare_exchange_weak(count, count + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(current) => count = current,
+        }
+    }
+    struct Ticket(Arc<AtomicUsize>);
+    impl Drop for Ticket {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let ticket = Ticket(workers);
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("fairplay-update-network".into())
+        .spawn(move || {
+            let _ticket = ticket;
+            let _ = sender.send(work());
+        })
+        .map_err(|_| SourceError::Transient)?;
+    loop {
+        if stop.is_stopped() {
+            return Err(SourceError::Cancelled);
+        }
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(result) => {
+                return if stop.is_stopped() {
+                    Err(SourceError::Cancelled)
+                } else {
+                    result
+                };
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(SourceError::Transient),
+        }
+    }
+}
+
+pub(super) fn proxy_route(stop: &StopHandle, url: &Url) -> Result<ProxyRoute, SourceError> {
+    let url = url.to_string();
+    interruptible(stop, move || {
+        resolve_proxy(&url).map_err(|_| SourceError::Transient)
+    })
+}
+
+pub(super) fn connect_socket(
+    stop: &StopHandle,
+    host: &str,
+    port: u16,
+    route: &ProxyRoute,
+) -> Result<IdleStream, SourceError> {
+    let host = host.to_owned();
+    let route = route.clone();
+    let work_stop = stop.clone();
+    interruptible(stop, move || {
+        let stop = work_stop;
+        let (host, port) = match &route {
+            ProxyRoute::Direct => (host.as_str(), port),
+            ProxyRoute::HttpConnect { host, port } => (host.as_str(), *port),
+        };
+        let addresses = (host, port)
+            .to_socket_addrs()
+            .map_err(|_| SourceError::Transient)?;
+        for address in addresses.take(32) {
+            if stop.is_stopped() {
+                return Err(SourceError::Cancelled);
+            }
+            if let Ok(socket) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+                let clone = socket.try_clone().map_err(|_| SourceError::Transient)?;
+                let mut pending = stop.socket.lock().map_err(|_| SourceError::Transient)?;
+                if stop.is_stopped() {
+                    return Err(SourceError::Cancelled);
+                }
+                *pending = Some(clone);
+                drop(pending);
+                return Ok(IdleStream {
+                    socket,
+                    stop: stop.clone(),
+                });
+            }
+        }
+        Err(SourceError::Transient)
+    })
 }
 
 impl ByteSource for PinnedSource {
@@ -269,14 +360,14 @@ impl ByteSource for PinnedSource {
         let request = build_get(url, start).ok_or(SourceError::Refused)?;
         let route = match &self.route {
             Some(route) => route.clone(),
-            None => resolve_proxy(url.as_str()).map_err(|_| SourceError::Transient)?,
+            None => proxy_route(&self.stop, url)?,
         };
         let host = url
             .host_str()
             .ok_or(SourceError::Refused)?
             .trim_matches(['[', ']']);
         let port = url.port_or_known_default().ok_or(SourceError::Refused)?;
-        let mut stream = self.connect(host, port, &route)?;
+        let mut stream = connect_socket(&self.stop, host, port, &route)?;
         let classify = |stop: &StopHandle, fallback| {
             if stop.is_stopped() {
                 SourceError::Cancelled
@@ -397,6 +488,82 @@ mod tests {
     use fp_core::config::DevelopmentConfig;
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn cancelled_resolution_returns_promptly_and_keeps_bounded_slot_until_worker_finishes() {
+        let workers = Arc::new(AtomicUsize::new(0));
+        let gate = workers.clone();
+        let stop = StopHandle::default();
+        let cancel = stop.clone();
+        let (entered, started) = mpsc::sync_channel(1);
+        let (release, wait) = mpsc::sync_channel(1);
+        let caller = thread::spawn(move || {
+            interruptible_with_gate(&stop, gate, move || {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+                Ok(())
+            })
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let now = std::time::Instant::now();
+        cancel.stop();
+        assert_eq!(caller.join().unwrap(), Err(SourceError::Cancelled));
+        assert!(now.elapsed() < Duration::from_secs(1));
+        assert_eq!(workers.load(Ordering::Acquire), 1);
+        release.send(()).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while workers.load(Ordering::Acquire) != 0 {
+            assert!(std::time::Instant::now() < until);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let occupied = Arc::new(AtomicUsize::new(MAX_BLOCKING_WORKERS));
+        let refused: Result<(), SourceError> =
+            interruptible_with_gate(&StopHandle::default(), occupied, || {
+                panic!("exhausted gate spawned work")
+            });
+        assert_eq!(refused, Err(SourceError::Transient));
+    }
+
+    #[test]
+    fn api_cancellation_aborts_pending_response_and_refuses_followup() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, received) = std::sync::mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                    break;
+                }
+                request.push(byte[0]);
+            }
+            seen.send(()).unwrap();
+            let _ = stream.read(&mut byte);
+        });
+        let cfg = DevelopmentConfig::from_environment(|name| {
+            (name == "FAIRPLAY_SERVER").then(|| format!("http://127.0.0.1:{port}"))
+        })
+        .unwrap();
+        let api = PinnedApi::from_development(&cfg, "1.0.0").unwrap();
+        let cancel = api.cancel_handle();
+        let worker = thread::spawn(move || {
+            let reply = api.get("api/app/update", None);
+            assert!(reply.is_none());
+            assert!(api.cancelled());
+            assert!(api.get("api/app/update", None).is_none());
+        });
+        received.recv_timeout(Duration::from_secs(5)).unwrap();
+        let started = std::time::Instant::now();
+        cancel.cancel();
+        worker.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server.join().unwrap();
+    }
 
     fn dev_source(port: u16) -> PinnedSource {
         let cfg = DevelopmentConfig::from_environment(|n| {

@@ -41,6 +41,8 @@ pub enum State {
     Staged,
     Swapping,
     Swapped,
+    #[serde(rename = "rollingback")]
+    RollingBack,
     Confirmed,
     #[serde(rename = "rolledback")]
     RolledBack,
@@ -288,7 +290,9 @@ pub fn begin_rollback(layout: &Layout, launcher: &dyn Launcher, own_pid: u32) ->
 }
 
 pub fn begin_recovery(layout: &Layout, launcher: &dyn Launcher, own_pid: u32) -> Result<()> {
-    if !Journal::load(layout)?.is_some_and(|journal| journal.state == State::Swapping) {
+    if !Journal::load(layout)?
+        .is_some_and(|journal| matches!(journal.state, State::Swapping | State::RollingBack))
+    {
         return Err(UpdateError::Journal("no interrupted update to recover"));
     }
     MarkerActivity {
@@ -334,12 +338,16 @@ pub enum StartupAction {
     /// The new version failed to confirm in too many starts: call [`begin_rollback`] and exit.
     RollbackNow,
     RecoveryRequired,
+    SetupRecoveryRequired,
     /// The updater is working right now: do not start; try again in a few seconds.
     UpdaterBusy,
 }
 
 /// Called by the app at the very start (before any window, before the lock code).
 pub fn startup_check(layout: &Layout, running_version: &str, now: u64) -> StartupAction {
+    if crate::setup_transaction::pending(layout) {
+        return StartupAction::SetupRecoveryRequired;
+    }
     let mut journal = match Journal::load(layout) {
         Ok(Some(journal)) => journal,
         Ok(None) => return StartupAction::Proceed,
@@ -348,9 +356,9 @@ pub fn startup_check(layout: &Layout, running_version: &str, now: u64) -> Startu
     let fresh = now.saturating_sub(journal.updated) < BUSY_SECONDS;
     match journal.state {
         State::Confirmed | State::RolledBack => StartupAction::Proceed,
-        State::Staged | State::Swapping if fresh => StartupAction::UpdaterBusy,
+        State::Staged | State::Swapping | State::RollingBack if fresh => StartupAction::UpdaterBusy,
         State::Staged => StartupAction::Proceed,
-        State::Swapping => {
+        State::Swapping | State::RollingBack => {
             #[cfg(windows)]
             let Ok(_gate) = fp_windows::lock_marker::OperationGuard::acquire(&layout.data_dir())
             else {
@@ -419,6 +427,7 @@ pub fn confirm_healthy(layout: &Layout, version: &str, now: u64) -> Result<()> {
     if journal.state != State::Swapped || journal.to != version {
         return Ok(());
     }
+    crate::install::record_updated_version(layout, version, now)?;
     write_atomic(&layout.health_file(), version.as_bytes())?;
     journal.state = State::Confirmed;
     journal.updated = now;
@@ -429,41 +438,75 @@ pub fn confirm_healthy(layout: &Layout, version: &str, now: u64) -> Result<()> {
 }
 
 /// Restore folders after a helper that died between its two renames. Idempotent.
+pub(crate) fn directory_present(path: &Path) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(UpdateError::Journal("update directory is a reparse point"));
+        }
+    }
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(UpdateError::Journal(
+            "update directory is not a regular directory",
+        ));
+    }
+    Ok(true)
+}
+
 pub fn recover_interrupted(layout: &Layout, now: u64) -> Result<()> {
-    let Some(journal) = Journal::load(layout)? else {
+    let Some(mut journal) = Journal::load(layout)? else {
         return Ok(());
     };
-    if journal.state != State::Swapping {
+    if !matches!(journal.state, State::Swapping | State::RollingBack) {
         return Ok(());
     }
     let (current, previous) = (layout.current(), layout.previous());
-    let staged_app = staged_app_dir(layout, &journal.to);
-    if !current.exists() && previous.exists() {
-        // between the two renames: the old version is in `previous`
-        rename_retry(&previous, &current, &crate::download::ThreadSleeper)?;
-        Journal {
-            state: State::Staged,
-            updated: now,
-            ..journal
+    let current_present = directory_present(&current)?;
+    let previous_present = directory_present(&previous)?;
+    if journal.state == State::RollingBack {
+        let failed_present = directory_present(&layout.root().join("failed"))?;
+        match (current_present, previous_present, failed_present) {
+            (true, true, false) | (false, true, false | true) => {
+                swap_back(layout, &crate::download::ThreadSleeper)?;
+            }
+            (true, false, _) => {}
+            _ => return Err(UpdateError::Journal("ambiguous interrupted rollback")),
         }
-        .write(layout)?;
-    } else if current.exists() && previous.exists() && !staged_app.exists() {
-        // both renames happened: the new version is in place and still unconfirmed
-        Journal {
-            state: State::Swapped,
-            starts: 0,
-            updated: now,
-            ..journal
-        }
-        .write(layout)?;
-    } else {
-        Journal {
-            state: State::Staged,
-            updated: now,
-            ..journal
-        }
-        .write(layout)?;
+        crate::install::record_updated_version(layout, &journal.from, now)?;
+        journal.state = State::RolledBack;
+        journal.updated = now;
+        journal.write(layout)?;
+        cache::add_rejected(&layout.update_state(), &journal.to);
+        let _ = remove_dir_all_if_exists(&layout.root().join("failed"));
+        let _ = remove_dir_all_if_exists(&layout.staging());
+        let _ = remove_file_if_exists(&layout.health_file());
+        return Ok(());
     }
+    let staged_app = staged_app_dir(layout, &journal.to);
+    let staged_present = directory_present(&staged_app)?;
+    let next = match (current_present, previous_present, staged_present) {
+        (false, true, _) => {
+            rename_retry(&previous, &current, &crate::download::ThreadSleeper)?;
+            State::Staged
+        }
+        (true, true, false) => {
+            let manifest = load_manifest(layout, &journal.to)?;
+            verify_tree(&current, &manifest)?;
+            State::Swapped
+        }
+        (true, false, true) => State::Staged,
+        _ => return Err(UpdateError::Journal("ambiguous interrupted update")),
+    };
+    journal.state = next;
+    journal.starts = 0;
+    journal.updated = now;
+    journal.write(layout)?;
     Ok(())
 }
 
@@ -550,8 +593,13 @@ fn roll_back(
     if let Some(child) = child {
         child.kill();
     }
+    journal.state = State::RollingBack;
+    journal.updated = now;
+    journal.reason = Some(reason.to_owned());
+    journal.write(layout)?;
     swap_back(layout, services.sleeper)?;
     cache::add_rejected(&layout.update_state(), &journal.to);
+    crate::install::record_updated_version(layout, &journal.from, now)?;
     journal.state = State::RolledBack;
     journal.updated = now;
     journal.reason = Some(reason.to_owned());
@@ -613,10 +661,7 @@ pub fn run_apply(
     journal.updated = now();
     journal.write(layout)?;
     let _ = remove_file_if_exists(&layout.health_file());
-    if let Err(error) = swap(layout, &journal.to, services.sleeper) {
-        abandon(layout, services);
-        return Err(error);
-    }
+    swap(layout, &journal.to, services.sleeper)?;
     journal.state = State::Swapped;
     journal.starts = 0;
     journal.updated = now();
@@ -718,7 +763,7 @@ pub fn run_recovery(
     let Some(journal) = Journal::load(layout)? else {
         return Ok(Outcome::Nothing);
     };
-    if journal.state != State::Swapping {
+    if !matches!(journal.state, State::Swapping | State::RollingBack) {
         return Ok(Outcome::Nothing);
     }
     if wait_pid != 0 && !services.waiter.wait_exit(wait_pid, PARENT_EXIT_TIMEOUT) {
@@ -739,6 +784,10 @@ pub fn run_recovery(
         services
             .launcher
             .start_app(&layout.main_exe(), &["--after-recovery"])?;
+    } else if recovered.state == State::RolledBack {
+        services
+            .launcher
+            .start_app(&layout.main_exe(), &["--after-rollback"])?;
     } else {
         return Err(UpdateError::Journal("unexpected recovered update state"));
     }
@@ -1295,6 +1344,14 @@ mod tests {
         assert!(!fx.layout.previous().exists());
         assert!(!fx.layout.staging().exists());
         assert_eq!(Journal::read(&fx.layout).unwrap().state, State::Confirmed);
+        assert_eq!(
+            crate::install::read_installed_version(&fx.layout).as_deref(),
+            Some("1.1.0")
+        );
+        let record: crate::install::InstallRecord =
+            serde_json::from_slice(&fs::read(fx.layout.root().join("install.json")).unwrap())
+                .unwrap();
+        assert_eq!(record.version, "1.1.0");
         assert_eq!(l.started.borrow()[0].1, ["--first-start", "1.1.0"]);
     }
 
@@ -1315,6 +1372,10 @@ mod tests {
         assert_eq!(read(fx.layout.main_exe()), "old shell");
         assert!(!fx.layout.previous().exists());
         assert_eq!(Journal::read(&fx.layout).unwrap().state, State::RolledBack);
+        assert_eq!(
+            crate::install::read_installed_version(&fx.layout).as_deref(),
+            Some("1.0.0")
+        );
         assert_eq!(cache::read_rejected(&fx.layout.update_state()), ["1.1.0"]);
         // the old app was relaunched
         assert_eq!(l.started.borrow().last().unwrap().1, ["--after-rollback"]);
@@ -1644,6 +1705,121 @@ mod tests {
         assert_eq!(
             startup_check(&fx.layout, "1.0.0", 5000),
             StartupAction::Proceed
+        );
+    }
+
+    #[test]
+    fn failed_swap_preserves_its_journal_until_recovery_succeeds() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        fs::write(fx.layout.previous(), b"blocked slot").unwrap();
+        let launcher = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+        assert!(run_apply(&fx.layout, &services(&launcher, &Gone, &Free), 1, &|| 200).is_err());
+        assert_eq!(
+            Journal::load(&fx.layout).unwrap().unwrap().state,
+            State::Swapping
+        );
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert!(launcher.started.borrow().is_empty());
+        assert!(recover_interrupted(&fx.layout, 500).is_err());
+        assert_eq!(read(fx.layout.previous()), "blocked slot");
+        fs::remove_file(fx.layout.previous()).unwrap();
+        recover_interrupted(&fx.layout, 500).unwrap();
+        assert_eq!(
+            Journal::load(&fx.layout).unwrap().unwrap().state,
+            State::Staged
+        );
+    }
+
+    #[test]
+    fn recovery_refuses_ambiguous_or_tampered_swap_without_destroying_evidence() {
+        let fx = fixture();
+        Journal::at(State::Swapping, "1.0.0", "1.1.0", 0)
+            .write(&fx.layout)
+            .unwrap();
+        fs::remove_dir_all(staged_app_dir(&fx.layout, "1.1.0")).unwrap();
+        assert!(recover_interrupted(&fx.layout, 500).is_err());
+        assert_eq!(
+            Journal::load(&fx.layout).unwrap().unwrap().state,
+            State::Swapping
+        );
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        let fx = fixture();
+        Journal::at(State::Swapping, "1.0.0", "1.1.0", 0)
+            .write(&fx.layout)
+            .unwrap();
+        swap(&fx.layout, "1.1.0", &NoSleep).unwrap();
+        fs::write(fx.layout.main_exe(), b"altered new version").unwrap();
+        assert!(recover_interrupted(&fx.layout, 500).is_err());
+        assert_eq!(
+            Journal::load(&fx.layout).unwrap().unwrap().state,
+            State::Swapping
+        );
+        assert_eq!(read(fx.layout.previous().join(MAIN_EXE)), "old shell");
+    }
+
+    #[test]
+    fn every_interrupted_rollback_rename_recovers_the_old_version() {
+        for point in 0..4 {
+            let fx = fixture();
+            swap(&fx.layout, "1.1.0", &NoSleep).unwrap();
+            Journal::at(State::RollingBack, "1.0.0", "1.1.0", 0)
+                .write(&fx.layout)
+                .unwrap();
+            let failed = fx.layout.root().join("failed");
+            if point >= 1 {
+                fs::rename(fx.layout.current(), &failed).unwrap();
+            }
+            if point >= 2 {
+                fs::rename(fx.layout.previous(), fx.layout.current()).unwrap();
+            }
+            if point >= 3 {
+                fs::remove_dir_all(&failed).unwrap();
+            }
+            assert_eq!(
+                startup_check(&fx.layout, "1.1.0", 500),
+                StartupAction::RecoveryRequired
+            );
+            recover_interrupted(&fx.layout, 500).unwrap();
+            assert_eq!(read(fx.layout.main_exe()), "old shell");
+            assert_eq!(
+                Journal::load(&fx.layout).unwrap().unwrap().state,
+                State::RolledBack
+            );
+            assert_eq!(cache::read_rejected(&fx.layout.update_state()), ["1.1.0"]);
+            assert!(!failed.exists());
+            recover_interrupted(&fx.layout, 501).unwrap();
+            assert_eq!(read(fx.layout.main_exe()), "old shell");
+        }
+    }
+
+    #[test]
+    fn rollback_recovery_respects_exam_activity_and_relaunches_only_after_restoring() {
+        let fx = fixture();
+        swap(&fx.layout, "1.1.0", &NoSleep).unwrap();
+        Journal::at(State::RollingBack, "1.0.0", "1.1.0", 0)
+            .write(&fx.layout)
+            .unwrap();
+        let launcher = FakeLauncher::new(&fx.layout, Behavior::Silent);
+        let locked = Busy(UpdateContext {
+            installed: true,
+            locked: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            run_recovery(&fx.layout, &services(&launcher, &Gone, &locked), 1, &|| 500).unwrap(),
+            Outcome::RefusedLocked
+        );
+        assert!(launcher.started.borrow().is_empty());
+        assert_eq!(read(fx.layout.main_exe()), "new shell 1.1.0");
+        assert_eq!(
+            run_recovery(&fx.layout, &services(&launcher, &Gone, &Free), 1, &|| 500).unwrap(),
+            Outcome::Nothing
+        );
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert_eq!(
+            launcher.started.borrow().last().unwrap().1,
+            ["--after-rollback"]
         );
     }
 

@@ -96,7 +96,7 @@ impl StateFiles {
         Ok(self.directory.join(name))
     }
 
-    fn directories(&self) -> io::Result<Vec<File>> {
+    pub(crate) fn directories(&self) -> io::Result<Vec<File>> {
         if !self.directory.is_absolute() {
             return Err(invalid());
         }
@@ -117,7 +117,7 @@ impl StateFiles {
         Ok(held)
     }
 
-    fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    fn read_file(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
         let file = match OpenOptions::new()
             .read(true)
             .access_mode(GENERIC_READ | WRITE_DAC)
@@ -130,24 +130,30 @@ impl StateFiles {
             Err(error) => return Err(error),
         };
         plain_file(&file)?;
-        if file.metadata()?.len() > MAX_STATE_BYTES as u64 {
+        if file.metadata()?.len() > limit as u64 {
             return Err(invalid());
         }
         protected_file::private_acl(&file).map_err(|_| invalid())?;
         let mut bytes = Vec::new();
-        file.take(MAX_STATE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_STATE_BYTES {
+        file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
             return Err(invalid());
         }
         Ok(Some(bytes))
     }
 
     pub fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        self.read_bounded(name, MAX_STATE_BYTES)
+    }
+
+    pub(crate) fn read_bounded(&self, name: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        if limit == 0 || limit > 6_000_000 {
+            return Err(invalid());
+        }
         let path = self.path(name)?;
         let _operation = self.operation.lock().map_err(|_| invalid())?;
         let _directories = self.directories()?;
-        Self::read_file(&path)
+        Self::read_file(&path, limit)
     }
 
     pub fn read_identified(
@@ -219,8 +225,15 @@ impl StateFiles {
     }
 
     pub fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.write_bounded(name, bytes, MAX_STATE_BYTES)
+    }
+
+    pub(crate) fn write_bounded(&self, name: &str, bytes: &[u8], limit: usize) -> io::Result<()> {
+        if limit == 0 || limit > 6_000_000 {
+            return Err(invalid());
+        }
         let path = self.path(name)?;
-        if bytes.len() > MAX_STATE_BYTES {
+        if bytes.len() > limit {
             return Err(invalid());
         }
         let _operation = self.operation.lock().map_err(|_| invalid())?;
@@ -255,7 +268,7 @@ impl StateFiles {
             {
                 return Err(io::Error::last_os_error());
             }
-            if Self::read_file(&path)?.as_deref() != Some(bytes) {
+            if Self::read_file(&path, limit)?.as_deref() != Some(bytes) {
                 return Err(invalid());
             }
             Ok(())

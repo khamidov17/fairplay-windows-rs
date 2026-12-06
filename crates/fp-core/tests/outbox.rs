@@ -399,3 +399,249 @@ fn full_length_session_tokens_survive_queue_and_attempt_bound_reauthorization() 
         1
     );
 }
+
+fn notice(episode: u64) -> fp_core::watchdog_report::NoticeId {
+    fp_core::watchdog_report::NoticeId {
+        owner: fp_core::recovery::Owner {
+            pid: 45,
+            creation_filetime: 67,
+            generation: 89,
+        },
+        episode,
+    }
+}
+
+#[test]
+fn refresh_preserves_inflight_request_when_watchdog_appends_and_complete_keeps_notice() {
+    let memory = Memory::default();
+    let mut app = Outbox::open(memory.clone()).unwrap();
+    app.enqueue(event("a1", "network"), 0).unwrap();
+    let request = app.next_request(0).unwrap().unwrap();
+    let report = event("a1", fp_core::watchdog_report::MISSING_KIND);
+    let snapshot = memory
+        .0
+        .borrow()
+        .snapshot
+        .record_watchdog_notice(notice(1), report.clone(), 15_000)
+        .unwrap();
+    memory.0.borrow_mut().snapshot = snapshot;
+    assert_eq!(
+        app.enqueue(event("a1", "focus_lost"), 0),
+        Err(Error::Conflict)
+    );
+    app.refresh().unwrap();
+    app.enqueue(event("a1", "focus_lost"), 0).unwrap();
+    assert_eq!(
+        app.complete(request, Some(200), None, 0, |_| None)
+            .unwrap()
+            .delivered,
+        1
+    );
+    assert_eq!(memory.0.borrow().snapshot.pending(), 2);
+    assert_eq!(
+        memory.0.borrow().snapshot.watchdog_event(notice(1)),
+        Some(report)
+    );
+}
+
+#[test]
+fn refresh_preserves_permanent_batch_split_and_refuses_changed_inflight_authority() {
+    let memory = Memory::default();
+    let mut app = Outbox::open(memory.clone()).unwrap();
+    app.enqueue(event("a1", "network"), 0).unwrap();
+    app.enqueue(event("a1", "focus_lost"), 0).unwrap();
+    assert_eq!(done(&mut app, Some(422), 0), Outcome::default());
+    app.refresh().unwrap();
+    let request = app.next_request(0).unwrap().unwrap();
+    assert_eq!(request.count(), 1);
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&memory.0.borrow().snapshot.encode().unwrap()).unwrap();
+    json["entries"][0]["event"]["token"] = "replacement-token".into();
+    memory.0.borrow_mut().snapshot = Snapshot::decode(&serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(app.refresh(), Err(Error::Conflict));
+    assert_eq!(
+        app.complete(request, Some(200), None, 0, |_| None),
+        Err(Error::Conflict)
+    );
+    assert_eq!(memory.0.borrow().snapshot.pending(), 2);
+}
+
+#[test]
+fn watchdog_reservation_expires_and_exact_ack_preserves_other_events_and_receipt() {
+    let memory = Memory::default();
+    let mut app = Outbox::open(memory.clone()).unwrap();
+    app.enqueue(event("other", "network"), 0).unwrap();
+    let id = notice(1);
+    let report = event("a1", id.kind());
+    let snapshot = memory
+        .0
+        .borrow()
+        .snapshot
+        .record_watchdog_notice(id, report.clone(), 15_000)
+        .unwrap();
+    memory.0.borrow_mut().snapshot = snapshot;
+    app.refresh().unwrap();
+    assert_eq!(done(&mut app, Some(200), 0).delivered, 1);
+    assert!(app.next_request(14_999).unwrap().is_none());
+    let mut forged = report.clone();
+    forged.token = "different".into();
+    assert_eq!(
+        memory
+            .0
+            .borrow()
+            .snapshot
+            .finish_watchdog_notice(id, &forged, true, 10_000),
+        Err(Error::Conflict)
+    );
+    let sent = memory
+        .0
+        .borrow()
+        .snapshot
+        .finish_watchdog_notice(id, &report, true, 10_000)
+        .unwrap();
+    assert_eq!(sent.pending(), 0);
+    assert_eq!(
+        sent.record_watchdog_notice(id, report.clone(), 0).unwrap(),
+        sent
+    );
+    let expired = memory.0.borrow().snapshot.clone();
+    memory.0.borrow_mut().snapshot = expired;
+    app.refresh().unwrap();
+    assert_eq!(app.next_request(15_000).unwrap().unwrap().count(), 1);
+}
+
+#[test]
+fn watchdog_failure_releases_reservation_and_missing_episodes_do_not_suppress_crash() {
+    let first = notice(1);
+    let event_one = event("a1", first.kind());
+    let snapshot = Snapshot::default()
+        .record_watchdog_notice(first, event_one.clone(), 15_000)
+        .unwrap();
+    let retriable = snapshot
+        .finish_watchdog_notice(first, &event_one, false, 500)
+        .unwrap();
+    let second = notice(2);
+    let retriable = retriable
+        .record_watchdog_notice(second, event("a1", second.kind()), 0)
+        .unwrap();
+    let killed = notice(0);
+    let retriable = retriable
+        .record_watchdog_notice(killed, event("a1", killed.kind()), 0)
+        .unwrap();
+    assert_eq!(retriable.pending(), 3);
+    assert_eq!(retriable.watchdog_missing_episode(first.owner), 2);
+    assert_eq!(
+        retriable
+            .record_watchdog_notice(first, event_one, 0)
+            .unwrap(),
+        retriable
+    );
+    let memory = Memory::default();
+    memory.0.borrow_mut().snapshot = retriable;
+    let mut app = Outbox::open(memory).unwrap();
+    assert_eq!(app.next_request(500).unwrap().unwrap().count(), 1);
+}
+
+#[test]
+fn concurrent_ack_and_append_do_not_cancel_unrelated_inflight_app_event() {
+    let memory = Memory::default();
+    let mut app = Outbox::open(memory.clone()).unwrap();
+    app.enqueue(event("a1", "network"), 0).unwrap();
+    let id = notice(1);
+    let report = event("a1", id.kind());
+    let snapshot = memory
+        .0
+        .borrow()
+        .snapshot
+        .record_watchdog_notice(id, report.clone(), 15_000)
+        .unwrap();
+    memory.0.borrow_mut().snapshot = snapshot;
+    app.refresh().unwrap();
+    let request = app.next_request(0).unwrap().unwrap();
+    assert_eq!(request.count(), 1);
+    let snapshot = memory
+        .0
+        .borrow()
+        .snapshot
+        .finish_watchdog_notice(id, &report, true, 100)
+        .unwrap();
+    memory.0.borrow_mut().snapshot = snapshot;
+    assert_eq!(
+        app.complete(request, Some(200), None, 100, |_| None)
+            .unwrap()
+            .delivered,
+        1
+    );
+    assert_eq!(app.pending(), 0);
+}
+
+#[test]
+fn corrupted_notice_identity_and_conflicting_missing_episode_are_refused() {
+    let id = notice(1);
+    let report = event("a1", id.kind());
+    let snapshot = Snapshot::default()
+        .record_watchdog_notice(id, report.clone(), 0)
+        .unwrap();
+    let mut changed = report.clone();
+    changed.token = "changed-token".to_owned();
+    assert_eq!(
+        snapshot.record_watchdog_notice(id, changed, 0),
+        Err(Error::Conflict)
+    );
+    let mut json: serde_json::Value = serde_json::from_slice(&snapshot.encode().unwrap()).unwrap();
+    let mut duplicate = json["entries"][0].clone();
+    duplicate["id"] = 2.into();
+    json["entries"].as_array_mut().unwrap().push(duplicate);
+    json["next_id"] = 3.into();
+    assert_eq!(
+        Snapshot::decode(&serde_json::to_vec(&json).unwrap()),
+        Err(Error::InvalidData)
+    );
+    let mut json: serde_json::Value = serde_json::from_slice(&snapshot.encode().unwrap()).unwrap();
+    json["entries"][0]["watchdog"]["episode"] = 0.into();
+    assert_eq!(
+        Snapshot::decode(&serde_json::to_vec(&json).unwrap()),
+        Err(Error::InvalidData)
+    );
+}
+
+#[test]
+fn ordinary_queue_pressure_never_evicts_durable_watchdog_evidence() {
+    let memory = Memory::default();
+    let template = Snapshot::default()
+        .record_watchdog_notice(notice(1), event("a1", notice(1).kind()), 0)
+        .unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&template.encode().unwrap()).unwrap();
+    let original = json["entries"][0].clone();
+    json["entries"] = (1..=MAX_ENTRIES)
+        .map(|index| {
+            let mut entry = original.clone();
+            entry["id"] = index.into();
+            entry["watchdog"]["episode"] = index.into();
+            entry
+        })
+        .collect::<Vec<_>>()
+        .into();
+    json["next_id"] = (MAX_ENTRIES + 1).into();
+    json["last_watchdog_missing"]["episode"] = MAX_ENTRIES.into();
+    memory.0.borrow_mut().snapshot = Snapshot::decode(&serde_json::to_vec(&json).unwrap()).unwrap();
+    let mut app = Outbox::open(memory.clone()).unwrap();
+    assert_eq!(app.enqueue(event("other", "network"), 0), Ok(1));
+    assert_eq!(memory.0.borrow().snapshot.pending(), MAX_ENTRIES);
+    assert!(
+        memory
+            .0
+            .borrow()
+            .snapshot
+            .watchdog_event(notice(1))
+            .is_some()
+    );
+    assert!(
+        memory
+            .0
+            .borrow()
+            .snapshot
+            .watchdog_event(notice(MAX_ENTRIES as u64))
+            .is_some()
+    );
+}

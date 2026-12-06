@@ -3,20 +3,27 @@
 use crate::ports::{KeyboardFactory, KeyboardPort};
 use fp_core::input_session::{HookPolicy, KeyboardEvent};
 use fp_windows::keyboard::KeyboardHook;
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// A running hook plus the policy it was started with (needed to reinstall it).
 pub struct WindowsKeyboard {
     hook: Option<KeyboardHook>,
     policy: Mutex<HookPolicy>,
+    synthetic: Arc<AtomicU64>,
 }
 
 impl WindowsKeyboard {
     pub fn start(policy: HookPolicy) -> Result<Self, String> {
-        let hook = KeyboardHook::start(policy).map_err(|error| error.to_string())?;
+        let synthetic = Arc::new(AtomicU64::new(0));
+        let hook = KeyboardHook::start_counted(policy, synthetic.clone())
+            .map_err(|error| error.to_string())?;
         Ok(Self {
             hook: Some(hook),
             policy: Mutex::new(policy),
+            synthetic,
         })
     }
 }
@@ -43,7 +50,7 @@ impl KeyboardPort for WindowsKeyboard {
             return false;
         }
         let policy = self.policy.lock().map_or_else(|e| *e.into_inner(), |p| *p);
-        match KeyboardHook::start(policy) {
+        match KeyboardHook::start_counted(policy, self.synthetic.clone()) {
             Ok(hook) => {
                 self.hook = Some(hook);
                 true
@@ -62,9 +69,7 @@ impl KeyboardPort for WindowsKeyboard {
     }
 
     fn synthetic_count(&self) -> u64 {
-        self.hook
-            .as_ref()
-            .map_or(0, KeyboardHook::synthetic_input_count)
+        self.synthetic.load(Ordering::Relaxed)
     }
 
     fn next_event(&mut self) -> Option<KeyboardEvent> {

@@ -1,10 +1,20 @@
+#[cfg(not(windows))]
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(not(windows))]
+use std::io::{Read, Write};
 use std::path::Path;
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(crate) fn present(path: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+#[cfg(not(windows))]
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(not(windows))]
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
@@ -35,6 +45,7 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+#[cfg(not(windows))]
 pub(crate) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
@@ -44,4 +55,81 @@ pub(crate) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
         return Err(io::Error::other("journal size limit exceeded"));
     }
     Ok(bytes)
+}
+
+#[cfg(windows)]
+fn location(path: &Path) -> io::Result<(fp_windows::state_files::StateFiles, &str)> {
+    let folder = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing journal directory"))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("invalid journal name"))?;
+    Ok((
+        fp_windows::state_files::StateFiles::new(folder.to_owned()),
+        name,
+    ))
+}
+
+#[cfg(windows)]
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (files, name) = location(path)?;
+    let _existing = files.read_identified(name, fp_windows::state_files::MAX_STATE_BYTES)?;
+    files.write(name, bytes)
+}
+
+#[cfg(windows)]
+pub(crate) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let (files, name) = location(path)?;
+    let limit = usize::try_from(limit).map_err(|_| io::Error::other("invalid journal bound"))?;
+    files
+        .read_identified(name, limit)?
+        .map(|record| record.0)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+}
+
+pub(crate) fn remove_matching(path: &Path, expected: &[u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let (files, name) = location(path)?;
+        let Some((bytes, identity)) = files.read_identified(name, expected.len().max(1))? else {
+            return Ok(());
+        };
+        if bytes != expected {
+            return Err(io::Error::other("journal changed before deletion"));
+        }
+        files.remove_identified(name, &identity, expected)
+    }
+    #[cfg(not(windows))]
+    {
+        if read(path, expected.len() as u64)? != expected {
+            return Err(io::Error::other("journal changed before deletion"));
+        }
+        fs::remove_file(path)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    #[test]
+    fn bounded_private_journal_rejects_redirects_and_changed_deletion() {
+        let directory = crate::testkit::temp_dir("journal-security");
+        let path = directory.join("journal.json");
+        write(&path, b"original").unwrap();
+        assert_eq!(read(&path, 8).unwrap(), b"original");
+        assert!(read(&path, 7).is_err());
+        assert!(remove_matching(&path, b"other").is_err());
+        assert_eq!(read(&path, 8).unwrap(), b"original");
+        let link = directory.join("linked.json");
+        std::fs::hard_link(&path, &link).unwrap();
+        assert!(read(&path, 8).is_err());
+        assert!(write(&path, b"changed").is_err());
+        assert!(remove_matching(&path, b"original").is_err());
+        assert_eq!(std::fs::read(&link).unwrap(), b"original");
+        std::fs::remove_file(&link).unwrap();
+        remove_matching(&path, b"original").unwrap();
+        assert!(!path.exists());
+    }
 }

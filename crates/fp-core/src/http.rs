@@ -165,6 +165,17 @@ impl ApiResponse {
 }
 
 pub fn read_response(reader: &mut impl BufRead, head: bool) -> io::Result<ApiResponse> {
+    read_response_limited(reader, head, MAX_RESPONSE_BYTES)
+}
+
+pub fn read_response_limited(
+    reader: &mut impl BufRead,
+    head: bool,
+    maximum_body: usize,
+) -> io::Result<ApiResponse> {
+    if maximum_body > MAX_RESPONSE_BYTES {
+        return Err(invalid());
+    }
     let mut total_headers = 0;
     let (status, headers) = loop {
         let raw = read_header_block(reader, &mut total_headers)?;
@@ -194,7 +205,7 @@ pub fn read_response(reader: &mut impl BufRead, head: bool) -> io::Result<ApiRes
                     return Err(invalid());
                 }
                 let count: usize = value.parse().map_err(|_| invalid())?;
-                if !head && status != 304 && count > MAX_RESPONSE_BYTES {
+                if !head && status != 304 && count > maximum_body {
                     return Err(invalid());
                 }
                 length = Some(count);
@@ -223,15 +234,15 @@ pub fn read_response(reader: &mut impl BufRead, head: bool) -> io::Result<ApiRes
     let mut body = Zeroizing::new(Vec::new());
     if !head && status != 204 && status != 304 {
         if chunked {
-            read_chunked(reader, &mut body)?;
+            read_chunked(reader, &mut body, maximum_body)?;
         } else if let Some(length) = length {
             body.resize(length, 0);
             reader.read_exact(&mut body)?;
         } else {
             reader
-                .take((MAX_RESPONSE_BYTES + 1) as u64)
+                .take((maximum_body + 1) as u64)
                 .read_to_end(&mut body)?;
-            if body.len() > MAX_RESPONSE_BYTES {
+            if body.len() > maximum_body {
                 return Err(invalid());
             }
         }
@@ -396,7 +407,11 @@ fn read_line(reader: &mut impl BufRead, total: &mut usize) -> io::Result<Vec<u8>
     }
 }
 
-fn read_chunked(reader: &mut impl BufRead, body: &mut Vec<u8>) -> io::Result<()> {
+fn read_chunked(
+    reader: &mut impl BufRead,
+    body: &mut Vec<u8>,
+    maximum_body: usize,
+) -> io::Result<()> {
     let mut metadata = 0;
     loop {
         let line = read_line(reader, &mut metadata)?;
@@ -436,7 +451,7 @@ fn read_chunked(reader: &mut impl BufRead, body: &mut Vec<u8>) -> io::Result<()>
             }
         }
         let next = body.len().checked_add(size).ok_or_else(invalid)?;
-        if next > MAX_RESPONSE_BYTES {
+        if next > maximum_body {
             return Err(invalid());
         }
         let old = body.len();

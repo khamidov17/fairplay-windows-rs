@@ -51,6 +51,27 @@ fn smoke_site(args: &[String]) -> Option<String> {
 
 pub fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        println!("{}", fp_app::config::APP_VERSION);
+        return 0;
+    }
+    if args == ["--asset-manifest-sha256"] {
+        println!("{}", crate::asset_server::embedded_manifest_sha256());
+        return 0;
+    }
+    if args.iter().any(|argument| argument == "--restore-only") {
+        return if args == ["--restore-only"] {
+            fp_app::win::restore_only()
+        } else {
+            2
+        };
+    }
+    if args
+        .iter()
+        .any(|argument| argument == fp_lockdown::exam_desktop::SELF_TEST_ARG)
+    {
+        return crate::desktop::run_self_test(&args);
+    }
     if let Some(code) = fp_update::win::run_helper_if_requested(&args)
         .or_else(|| fp_update::win::run_velopack_hook_if_requested(&args))
     {
@@ -61,11 +82,19 @@ pub fn run() -> i32 {
         eprintln!("Browser smoke mode is available only in debug builds.");
         return 2;
     }
+    let _diagnostics = if !args.iter().any(|argument| argument.starts_with(SMOKE_FLAG)) {
+        crate::diagnostics::start()
+    } else {
+        None
+    };
     let config = if smoke.is_none() {
         match fp_app::config::AppConfig::load() {
             Ok(config) => Some(Arc::new(config)),
             Err(_) => {
-                eprintln!("FairPlay cannot start without valid trusted configuration.");
+                crate::diagnostics::write(
+                    "error",
+                    "FairPlay cannot start without valid trusted configuration.",
+                );
                 return 2;
             }
         }
@@ -75,6 +104,35 @@ pub fn run() -> i32 {
     if args.iter().any(|a| a.starts_with(SMOKE_FLAG)) && smoke.is_none() {
         eprintln!("Usage: --smoke-headless=http://127.0.0.1:<port>/<page>");
         return 2;
+    }
+    if args.iter().any(|argument| argument == "--check") {
+        if args != ["--check"] {
+            eprintln!("Usage: fairplay.exe --check");
+            return 2;
+        }
+        let Some(config) = config else {
+            return 2;
+        };
+        return crate::check_window::run(config);
+    }
+    match fp_windows::session_account::startup_allowed() {
+        Ok(true) => {}
+        result => {
+            let text = if result.is_ok() {
+                "FairPlay was started with a different account's administrator rights. Start it normally from the student's own account."
+            } else {
+                "FairPlay could not verify the current Windows account. Close this copy and start FairPlay normally from the student's own account."
+            };
+            unsafe {
+                MessageBoxW(
+                    None,
+                    &HSTRING::from(text),
+                    &HSTRING::from("FairPlay — Windows account"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+            return 2;
+        }
     }
     let link = link_pipe::link_argument(&args).cloned();
     let mut desktop = match config
@@ -120,16 +178,22 @@ pub fn run() -> i32 {
         unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version) };
     let _version = CoTaskMemPWSTR::from(version);
     if available.is_err() {
-        eprintln!("Install the Microsoft Edge WebView2 Runtime to open FairPlay.");
+        crate::diagnostics::write(
+            "webview-init",
+            "Install the Microsoft Edge WebView2 Runtime to open FairPlay.",
+        );
         return 3;
     }
     let native_relock = args.iter().any(|argument| argument == "--relock");
     match execute(smoke, link, config, native_relock) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!(
-                "FairPlay could not start (HRESULT 0x{:08x}).",
-                error.code().0 as u32
+            crate::diagnostics::write(
+                "error",
+                &format!(
+                    "FairPlay could not start (HRESULT 0x{:08x}).",
+                    error.code().0 as u32
+                ),
             );
             1
         }
@@ -147,7 +211,7 @@ pub(crate) fn activate_running() {
     }
 }
 
-fn make_brain() -> Box<dyn Brain> {
+pub(crate) fn make_brain() -> Box<dyn Brain> {
     let started = std::time::Instant::now();
     let base = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -175,23 +239,46 @@ fn execute_with_brain(
     native_relock: bool,
     brain: Box<dyn Brain>,
 ) -> Result<i32> {
+    let mode = match &smoke {
+        Some(site) => RunMode::Smoke { site: site.clone() },
+        None => RunMode::Normal,
+    };
+    execute_mode(mode, link, config, native_relock, brain)
+}
+
+pub(crate) fn execute_self_test() -> Result<i32> {
+    execute_mode(RunMode::SelfTest, None, None, false, make_brain())
+}
+
+fn execute_mode(
+    mode: RunMode,
+    link: Option<String>,
+    config: Option<Arc<fp_app::config::AppConfig>>,
+    native_relock: bool,
+    brain: Box<dyn Brain>,
+) -> Result<i32> {
+    let isolated = mode != RunMode::Normal;
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let _apartment = Apartment;
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let mut profile = if smoke.is_some() {
+    let mut profile_failed = false;
+    let mut profile = if isolated {
         Profile::new()
     } else {
-        Profile::persistent_in_folder("FairPlay")
+        Profile::persistent_in_folder("FairPlay").or_else(|_| {
+            profile_failed = true;
+            crate::diagnostics::write(
+                "webview-init",
+                "persistent browser profile unavailable; using temporary profile",
+            );
+            Profile::new()
+        })
     }
     .map_err(|_| Error::from(E_FAIL))?;
     let links: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let mode = match &smoke {
-        Some(site) => RunMode::Smoke { site: site.clone() },
-        None => RunMode::Normal,
-    };
-    let mut server = if smoke.is_none() {
+    let mut server = if !isolated {
         LinkServer::start(links.clone())
     } else {
         None
@@ -202,14 +289,23 @@ fn execute_with_brain(
             .unwrap_or_else(|e| e.into_inner())
             .push_back(raw);
     }
-    let shell = Shell::create(brain, mode, links, smoke.is_none())?;
+    let shell = Shell::create(brain, mode, links, !isolated)?;
     if let Some(config) = config {
         shell
             .install_application(config, native_relock)
             .map_err(|error| {
-                eprintln!("FairPlay platform could not start: {error}");
+                crate::diagnostics::write(
+                    "error",
+                    &format!("FairPlay platform could not start: {error}"),
+                );
                 Error::from(E_FAIL)
             })?;
+    }
+    if profile_failed {
+        shell.application_event(fp_app::api::Event::GuardEvent {
+            kind: "client_webview_profile_error".into(),
+            detail: "persistent browser profile unavailable".into(),
+        });
     }
     profile.browser_requested();
     let started = shell
@@ -240,9 +336,12 @@ fn execute_with_brain(
     let mut budget = shell.shutdown_budget();
     while !shell.lifecycle_settled() {
         if shell.budget_expired(&mut budget) {
-            eprintln!(
-                "WebView2 shutdown exceeded the bounded wait for {}.",
-                shell.lifecycle_stage()
+            crate::diagnostics::write(
+                "webview",
+                &format!(
+                    "WebView2 shutdown exceeded the bounded wait for {}.",
+                    shell.lifecycle_stage()
+                ),
             );
             result = 1;
             break;
@@ -267,10 +366,13 @@ fn execute_with_brain(
     if let Some(server) = server.as_mut() {
         server.stop();
     }
+    if !shell.cleanup_fallback_profile(stopped) {
+        result = 1;
+    }
     drop(shell);
     match profile.cleanup(stopped) {
         Ok(()) => {
-            if smoke.is_some() {
+            if isolated {
                 println!("Private profile cleanup passed.");
             }
         }

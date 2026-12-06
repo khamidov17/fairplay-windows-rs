@@ -78,7 +78,39 @@ fn dpapi_scoped(
     if max_plain == 0 || max_plain > MAX_BOUNDED_PLAIN {
         return Err(StoreError);
     }
-    let max_cipher = max_plain + 16_384;
+    dpapi_limits(
+        input,
+        entropy,
+        protect,
+        max_plain,
+        max_plain + 16_384,
+        machine_scope,
+    )
+}
+
+pub(crate) fn dpapi_draft(
+    input: &[u8],
+    entropy: &[u8],
+    protect: bool,
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    dpapi_limits(
+        input,
+        entropy,
+        protect,
+        fp_core::draft::MAX_PLAIN,
+        fp_core::draft::MAX_CIPHER,
+        false,
+    )
+}
+
+fn dpapi_limits(
+    input: &[u8],
+    entropy: &[u8],
+    protect: bool,
+    max_plain: usize,
+    max_cipher: usize,
+    machine_scope: bool,
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
     if input.is_empty()
         || input.len() > if protect { max_plain } else { max_cipher }
         || entropy.is_empty()
@@ -329,6 +361,19 @@ impl SharedFileGate {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
             .map_err(|_| StoreError)?;
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let metadata = file.metadata().map_err(|_| StoreError)?;
+        let mut information = BY_HANDLE_FILE_INFORMATION::default();
+        if !metadata.is_file()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0
+            || information.nNumberOfLinks != 1
+        {
+            return Err(StoreError);
+        }
         reject_reparse(path)?;
         private_acl(&file)?;
         let mut overlapped = OVERLAPPED::default();

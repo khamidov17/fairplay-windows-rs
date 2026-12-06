@@ -13,7 +13,7 @@ use crate::paths::Layout;
 use crate::payload;
 use crate::setup_args::{self, SetupArgs};
 use crate::webview2::{self, BOOTSTRAPPER_ARGS, BOOTSTRAPPER_FILE, BOOTSTRAPPER_LINK, HiveReader};
-use crate::win::process::WinWaiter;
+use crate::win::process::{SHELL_INSTANCE_MUTEX, ShellExclusion, WinWaiter};
 use crate::win::registry::{WinHiveReader, WinRegistry};
 use crate::win::secure_dir::ProtectedDirs;
 use crate::win::shortcuts::ShellShortcuts;
@@ -75,6 +75,7 @@ pub struct SetupEnv {
     pub launch: bool,
     /// Run the WebView2 bootstrapper (tests skip it: it needs the network and installs system software).
     pub run_bootstrapper: bool,
+    pub instance_mutex: String,
 }
 
 impl SetupEnv {
@@ -89,6 +90,7 @@ impl SetupEnv {
             temp: std::env::temp_dir(),
             launch: true,
             run_bootstrapper: true,
+            instance_mutex: SHELL_INSTANCE_MUTEX.into(),
         })
     }
 }
@@ -130,7 +132,7 @@ pub fn run_with(env: &mut SetupEnv, args: &[String]) -> i32 {
         Ok(()) => 0,
         Err(error) => {
             log(&env.layout, &format!("failed: {error}"));
-            if !(parsed.quiet && parsed.uninstall) {
+            if !parsed.quiet {
                 env.messages.error(&friendly(&error));
             }
             1
@@ -160,6 +162,7 @@ fn install_flow(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
     };
     let now = unix_now();
     let installed = {
+        let _instance = ShellExclusion::acquire(&env.instance_mutex)?;
         let _gate = fp_windows::lock_marker::OperationGuard::acquire(&env.layout.data_dir())?;
         let mut services = InstallServices {
             registry: &mut env.registry,
@@ -314,10 +317,12 @@ fn finish_uninstall(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
 }
 
 fn do_uninstall(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
+    let _instance = ShellExclusion::acquire(&env.instance_mutex)?;
     let _gate = fp_windows::lock_marker::OperationGuard::acquire(&env.layout.data_dir())?;
     let activity = MarkerActivity {
         data_dir: env.layout.data_dir(),
     };
+    crate::stage::SecureDirs::create_private(&ProtectedDirs, &env.layout.root())?;
     let outcome = install::uninstall(&env.layout, &mut env.registry, &activity)?;
     log(
         &env.layout,
@@ -400,6 +405,7 @@ mod tests {
             temp: base.join("Temp"),
             launch: false,
             run_bootstrapper: false,
+            instance_mutex: format!(r"Local\{reg_prefix}"),
         }
     }
 
@@ -547,6 +553,24 @@ mod tests {
     }
 
     #[test]
+    fn quiet_failed_install_returns_an_error_without_an_unattended_modal() {
+        let base = scratch("quiet-refusal");
+        let setup = build_setup(&base, "0.9.0", false);
+        let messages = Recorder::default();
+        let mut env = env_in(&base, setup, Box::new(HasWebView), messages.clone());
+        fs::create_dir_all(env.layout.data_dir()).unwrap();
+        fs::write(env.layout.data_dir().join("locked.marker"), b"fixture").unwrap();
+        assert_eq!(
+            run_with(&mut env, &["--quiet".into(), "--no-launch".into()]),
+            1
+        );
+        assert!(messages.0.borrow().is_empty());
+        assert!(!env.layout.main_exe().exists());
+        env.registry.delete_prefix().unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn install_and_uninstall_are_refused_while_an_exam_is_locked() {
         let base = scratch("lock");
         let setup = build_setup(&base, "0.9.0", false);
@@ -593,6 +617,32 @@ mod tests {
         assert!(!env.layout.main_exe().exists());
         env.registry.delete_prefix().unwrap();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn setup_and_uninstall_exclude_existing_csharp_and_rust_shells() {
+        let base = scratch("shell-exclusion");
+        let setup = build_setup(&base, "0.9.0", false);
+        let mut env = env_in(&base, setup, Box::new(HasWebView), Recorder::default());
+        let shell = ShellExclusion::acquire(&env.instance_mutex).unwrap();
+        assert_eq!(run_with(&mut env, &[]), 1);
+        assert!(!env.layout.main_exe().exists());
+        drop(shell);
+        assert_eq!(run_with(&mut env, &[]), 0);
+        let shell = ShellExclusion::acquire(&env.instance_mutex).unwrap();
+        assert_eq!(
+            run_with(&mut env, &["--uninstall".into(), "--quiet".into()]),
+            1
+        );
+        assert!(env.layout.main_exe().is_file());
+        assert!(registry_plan::protocol_is_ours(&env.registry, &env.layout.main_exe()).unwrap());
+        drop(shell);
+        assert_eq!(
+            run_with(&mut env, &["--uninstall".into(), "--quiet".into()]),
+            0
+        );
+        env.registry.delete_prefix().unwrap();
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

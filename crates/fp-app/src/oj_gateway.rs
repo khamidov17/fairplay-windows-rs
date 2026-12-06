@@ -40,6 +40,9 @@ pub struct OjReply {
 }
 
 pub trait OjGateway: Send + Sync {
+    fn cancel(&self);
+    fn prepare(&self) -> Result<OjIdentity, NetFailure>;
+    fn prepare_abort(&self, session: &str) -> Result<(), NetFailure>;
     /// The native browser identity, or `None` when this copy has none (the exam then cannot start).
     fn identity(&self) -> Option<OjIdentity>;
     /// One call. Blocks until the answer, the timeout or a failure; the host runs it on a worker thread.

@@ -1,6 +1,6 @@
 # Round 6 footprint and measurement
 
-No production Windows download size or comparable idle RAM result is available yet. The user's baseline is approximately 192 MB installed and 79 MB downloaded for the .NET/WPF application; those numbers were not remeasured in this round. The target remains a complete production download below 20 MB and substantially lower idle host-process memory with equivalent behavior.
+No production Windows download size or comparable idle RAM result is available yet. The user's baseline is approximately 192 MB installed and 79 MB downloaded for the .NET/WPF application; those numbers were not remeasured in this round. The target remains a complete production download strictly below 20,000,000 bytes (decimal 20 MB) and substantially lower idle host-process memory with equivalent behavior.
 
 The Rust shell uses native Win32 controls and the shared Evergreen WebView2 runtime, with the WebView2 loader linked statically. It has no bundled .NET/WPF runtime. Release settings are size optimization, LTO, one codegen unit and stripped symbols. These implementation choices are not measurements and do not prove the target has been met. WebView2 child processes and runtime prerequisites still matter when comparing total installation and memory.
 

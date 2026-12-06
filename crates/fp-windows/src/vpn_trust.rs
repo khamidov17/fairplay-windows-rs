@@ -30,6 +30,25 @@ const TRUST_FLAGS: u32 = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NON
 const CHAIN_FLAGS: u32 =
     CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE;
 
+pub struct TrustedCiscoClient {
+    path: PathBuf,
+    name: &'static str,
+    _evidence: ImageEvidence,
+}
+
+impl TrustedCiscoClient {
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub fn launch(&self) -> Result<u32, WindowError> {
+        let child = std::process::Command::new(&self.path)
+            .spawn()
+            .map_err(|_| WindowError::UntrustedVpn)?;
+        Ok(child.id())
+    }
+}
+
 pub struct CiscoVerifier {
     root: PathBuf,
 }
@@ -58,6 +77,27 @@ impl CiscoVerifier {
         let _held = hold_directories(&path)?;
         let root = std::fs::canonicalize(path).map_err(|_| WindowError::UntrustedVpn)?;
         Ok(Self { root })
+    }
+
+    pub fn installed(&self) -> Result<Option<TrustedCiscoClient>, WindowError> {
+        let root = self.root.to_str().ok_or(WindowError::UntrustedVpn)?;
+        for (path, name) in vpn::client_paths(root)
+            .into_iter()
+            .zip(["Cisco Secure Client", "Cisco AnyConnect"])
+        {
+            let path = PathBuf::from(path);
+            if !path.try_exists().unwrap_or(false) {
+                continue;
+            }
+            if let Ok(Some(evidence)) = self.verify_image(&path) {
+                return Ok(Some(TrustedCiscoClient {
+                    path,
+                    name,
+                    _evidence: evidence,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn verify_image(&self, path: &Path) -> Result<Option<ImageEvidence>, WindowError> {
@@ -355,6 +395,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn installed_client_refuses_unsigned_images_at_both_approved_paths() {
+        let fixture = Fixture::new();
+        let root = std::fs::canonicalize(&fixture.0).unwrap();
+        let verifier = CiscoVerifier { root: root.clone() };
+        assert!(verifier.installed().unwrap().is_none());
+        for path in vpn::client_paths(root.to_str().unwrap()) {
+            let path = PathBuf::from(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"not a signed Cisco executable").unwrap();
+        }
+        assert!(verifier.installed().unwrap().is_none());
     }
 
     #[test]

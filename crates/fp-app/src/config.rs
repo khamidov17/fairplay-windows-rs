@@ -11,7 +11,7 @@ use fp_core::config::{
 use fp_core::managed_session::{ManagedSession, SessionError};
 use url::Url;
 
-pub const APP_VERSION: &str = "0.9.0";
+pub const APP_VERSION: &str = embedded::EMBEDDED_APP_VERSION;
 pub const BUILD_TAG_RELEASE: &str = "release";
 pub const BUILD_TAG_DEV: &str = "dev";
 

@@ -222,6 +222,7 @@ fn the_box_page_policy_is_enforced() {
         );
     }
     let res = |url: &str, kind| Query::Resource {
+        method: Some("GET".into()),
         url: url.into(),
         kind,
         source: String::new(),
@@ -765,6 +766,7 @@ impl FakeDevice {
 }
 
 impl RememberDevice for FakeDevice {
+    fn cancel(&self) {}
     fn can_gate(&self) -> bool {
         self.can_gate
     }
@@ -921,4 +923,54 @@ fn unlocking_with_nothing_remembered_says_so() {
     rig.app.set_remember_device(FakeDevice::new(true));
     forward_hw(&mut rig, UNLOCK);
     assert!(told_contains(&rig, "Nothing is remembered"));
+}
+
+#[test]
+fn box_resource_rules_receive_the_actual_http_method() {
+    let (mut rig, view) = locked_rig_with_box();
+    for (method, allowed) in [("GET", true), ("POST", false), ("post", false)] {
+        assert_eq!(
+            rig.app.query(
+                view,
+                &Query::Resource {
+                    method: Some(method.into()),
+                    url: "https://duke.app.box.com/api/2.0/folders".into(),
+                    kind: ResourceKind::Subresource,
+                    source: BOX_START.into(),
+                }
+            ),
+            Answer::Allow(allowed)
+        );
+    }
+}
+
+#[test]
+fn remembered_availability_and_name_reach_the_authenticated_page_state_without_a_token() {
+    let mut rig = Rig::new();
+    let device = FakeDevice::new(true);
+    rig.app.set_remember_device(device.clone());
+    let view = rig.app.server_view();
+    rig.pump();
+    rig.send(Event::ViewReady { view });
+    rig.send(Event::SourceChanged {
+        view,
+        url: format!("{}/student", crate::testkit::SERVER),
+    });
+    rig.send(Event::PageMessage {
+        view,
+        source: format!("{}/student", crate::testkit::SERVER),
+        json: r#"{"action":"hello"}"#.into(),
+    });
+    assert!(told_contains(&rig, "homeworkRemember"));
+    assert!(told_contains(&rig, "\"available\":true"));
+    rig.take();
+    forward_hw(&mut rig, &save_json(REMEMBERED));
+    assert!(told_contains(&rig, "Student One"));
+    assert!(!told_contains(&rig, REMEMBERED));
+    rig.take();
+    rig.send(Event::RememberAvailabilityChanged);
+    assert!(told_contains(&rig, "homeworkRemember"));
+    assert!(!told_contains(&rig, REMEMBERED));
+    forward_hw(&mut rig, r#"{"action":"rememberForget"}"#);
+    assert!(told_contains(&rig, "\"name\":null"));
 }

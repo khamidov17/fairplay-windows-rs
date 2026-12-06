@@ -255,3 +255,35 @@ fn connect_interim_responses_are_bounded_and_never_consume_tunnel_bytes() {
     let raw = "HTTP/1.1 100 Continue\r\n\r\n".repeat(1500);
     assert!(read_connect_response(&mut Cursor::new(raw)).is_err());
 }
+
+#[test]
+fn caller_body_limit_applies_before_all_body_framing_allocations() {
+    use fp_core::http::read_response_limited;
+    use std::io::Cursor;
+    for raw in [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n12345".as_slice(),
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n0\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\n\r\n12345".as_slice(),
+    ] {
+        assert!(read_response_limited(&mut Cursor::new(raw), false, 4).is_err());
+        assert_eq!(
+            read_response_limited(&mut Cursor::new(raw), false, 5)
+                .unwrap()
+                .body
+                .as_slice(),
+            b"12345"
+        );
+    }
+    assert!(read_response_limited(&mut Cursor::new(b""), false, usize::MAX).is_err());
+    assert_eq!(
+        read_response_limited(
+            &mut Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n"),
+            true,
+            4
+        )
+        .unwrap()
+        .body
+        .len(),
+        0
+    );
+}

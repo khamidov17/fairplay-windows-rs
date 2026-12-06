@@ -19,6 +19,19 @@ pub struct NetworkSnapshot(Vec<(String, Vec<String>)>);
 pub struct InvalidSnapshot;
 
 impl NetworkSnapshot {
+    pub fn available(&self) -> bool {
+        self.0
+            .iter()
+            .flat_map(|(_, addresses)| addresses)
+            .any(|address| {
+                address
+                    .split('%')
+                    .next()
+                    .and_then(|address| address.parse::<std::net::IpAddr>().ok())
+                    .is_some_and(|address| !address.is_loopback() && !address.is_unspecified())
+            })
+    }
+
     pub fn from_adapters(adapters: &[Adapter]) -> Result<Self, InvalidSnapshot> {
         if adapters.len() > MAX_ADAPTERS {
             return Err(InvalidSnapshot);
