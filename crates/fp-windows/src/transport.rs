@@ -516,16 +516,99 @@ mod tests {
 
     struct ServerIdentity {
         credentials: SchannelCred,
-        _certificate: CertContext,
+        certificate: Option<CertContext>,
         _store: CertStore,
+    }
+
+    impl Drop for ServerIdentity {
+        fn drop(&mut self) {
+            if let Some(certificate) = self.certificate.take() {
+                delete_persisted_key(&certificate);
+            }
+        }
+    }
+
+    /// Schannel runs the inbound handshake in LSASS, which cannot reach a key that only exists in
+    /// this process (`NO_PERSIST_KEY`), so the public test key is persisted and deleted again here.
+    fn delete_persisted_key(certificate: &CertContext) {
+        use schannel::RawPointer;
+        use windows_sys::Win32::Security::Cryptography::{
+            CERT_KEY_PROV_INFO_PROP_ID, CRYPT_DELETEKEYSET, CRYPT_KEY_PROV_INFO,
+            CertGetCertificateContextProperty, CryptAcquireContextW, NCryptDeleteKey,
+            NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider,
+        };
+        // SAFETY: the pointer is only used while `certificate` is borrowed.
+        let context = unsafe { certificate.as_ptr() }.cast();
+        let mut size = 0u32;
+        // SAFETY: `context` is a live certificate context; the size query writes only `size`.
+        if unsafe {
+            CertGetCertificateContextProperty(
+                context,
+                CERT_KEY_PROV_INFO_PROP_ID,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        } == 0
+        {
+            return;
+        }
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        // SAFETY: the buffer is at least `size` bytes and 8-byte aligned for CRYPT_KEY_PROV_INFO.
+        if unsafe {
+            CertGetCertificateContextProperty(
+                context,
+                CERT_KEY_PROV_INFO_PROP_ID,
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+            )
+        } == 0
+        {
+            return;
+        }
+        // SAFETY: a successful property read fills the buffer with a CRYPT_KEY_PROV_INFO whose
+        // strings live inside the same buffer.
+        let info = unsafe { &*(buffer.as_ptr().cast::<CRYPT_KEY_PROV_INFO>()) };
+        if info.dwProvType == 0 {
+            let mut provider = 0;
+            let mut key = 0;
+            // SAFETY: the names come from the property above and the handles are local.
+            unsafe {
+                if NCryptOpenStorageProvider(&mut provider, info.pwszProvName, 0) != 0 {
+                    return;
+                }
+                if NCryptOpenKey(
+                    provider,
+                    &mut key,
+                    info.pwszContainerName,
+                    info.dwKeySpec,
+                    info.dwFlags & 0x20,
+                ) == 0
+                {
+                    // On success the key handle is consumed by the delete.
+                    NCryptDeleteKey(key, 0);
+                }
+                NCryptFreeObject(provider);
+            }
+        } else {
+            let mut provider = 0;
+            // SAFETY: CRYPT_DELETEKEYSET removes the named container and returns no usable handle.
+            unsafe {
+                CryptAcquireContextW(
+                    &mut provider,
+                    info.pwszContainerName,
+                    info.pwszProvName,
+                    info.dwProvType,
+                    CRYPT_DELETEKEYSET,
+                );
+            }
+        }
     }
 
     fn credentials(pfx: &[u8]) -> ServerIdentity {
         let store = PfxImportOptions::new()
-            .no_persist_key(true)
             .password("fairplay-public-test")
             .import(pfx)
-            .expect("public test PKCS12 import must succeed without key persistence");
+            .expect("public test PKCS12 import must succeed");
         assert_eq!(store.certs().count(), 2);
         let leaf = store
             .certs()
@@ -535,10 +618,10 @@ mod tests {
             .enabled_protocols(&[Protocol::Tls12])
             .cert(leaf.clone())
             .acquire(Direction::Inbound)
-            .expect("Schannel must acquire the fixture's ephemeral server key");
+            .expect("Schannel must acquire the fixture's server key");
         ServerIdentity {
             credentials,
-            _certificate: leaf,
+            certificate: Some(leaf),
             _store: store,
         }
     }
