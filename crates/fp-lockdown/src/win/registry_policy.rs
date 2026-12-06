@@ -13,12 +13,12 @@
 
 use crate::ports::RegistryPolicy;
 use fp_core::recovery::{Policy, RecoveryError};
-use fp_windows::{recovery::WindowsPolicyJournal, runtime::ApplicationLease};
+use fp_windows::{recovery::WindowsPolicyJournal, runtime::LeaseIdentity};
 use std::{
     path::PathBuf,
     ptr::null_mut,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -30,22 +30,12 @@ use windows_sys::Win32::{
     },
 };
 
-/// The application lease is deliberately thread-bound in fp-windows (it owns a file gate), so it
-/// cannot be `Send`. The journal only ever reads the lease's immutable process identity
-/// (`ApplicationLease::owner`) and takes its own short-lived gate on the calling thread, so a
-/// shared reference to a lease that lives for the whole process is safe to use from any thread.
-#[derive(Clone, Copy)]
-struct LeaseRef(&'static ApplicationLease);
-
-// SAFETY: only `ApplicationLease::owner()` (plain data, set at acquisition) is reached through
-// this reference; the thread-bound gate inside the lease is never touched from here.
-unsafe impl Send for LeaseRef {}
-unsafe impl Sync for LeaseRef {}
-
 pub struct WindowsRegistryPolicy {
-    lease: LeaseRef,
+    lease: LeaseIdentity,
     journal_path: PathBuf,
-    generation: AtomicU64,
+    /// Shared with the accessibility journal: both are bound to the generation the watchdog
+    /// was told about.
+    generation: Arc<AtomicU64>,
     /// Serialises apply / restore / has_pending inside this process.
     gate: Mutex<()>,
     /// Test hook: a registry prefix inserted before every sub key.
@@ -54,21 +44,22 @@ pub struct WindowsRegistryPolicy {
 }
 
 impl WindowsRegistryPolicy {
-    /// `lease` is the application's single-instance lease (held by the shell for the whole life of
-    /// the process, so `'static`); `journal_path` is the policy journal file in the state folder.
-    pub fn new(lease: &'static ApplicationLease, journal_path: PathBuf) -> Self {
+    /// `lease` is the identity of the application's single-instance lease (held by the shell for
+    /// the whole life of the process); `journal_path` is the policy journal file in the state
+    /// folder; `generation` counts the locks of this run.
+    pub fn new(lease: LeaseIdentity, journal_path: PathBuf, generation: Arc<AtomicU64>) -> Self {
         Self {
-            lease: LeaseRef(lease),
+            lease,
             journal_path,
-            generation: AtomicU64::new(0),
+            generation,
             gate: Mutex::new(()),
             #[cfg(test)]
             root: None,
         }
     }
 
-    fn open(&self) -> Result<WindowsPolicyJournal<'_>, RecoveryError> {
-        WindowsPolicyJournal::open(self.journal_path.clone(), self.lease.0)
+    fn open(&self) -> Result<WindowsPolicyJournal, RecoveryError> {
+        WindowsPolicyJournal::open_with_identity(self.journal_path.clone(), self.lease.clone())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -220,6 +211,7 @@ fn delete_default_values(root: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fp_windows::runtime::ApplicationLease;
     use std::{path::Path, ptr::null};
     use windows_sys::Win32::System::Registry::{
         KEY_QUERY_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, RegCreateKeyExW, RegDeleteTreeW,
@@ -327,9 +319,8 @@ mod tests {
         }
         let journal = fx.dir.join("policy.journal");
         std::fs::write(&journal, b"not a journal").unwrap();
-        let lease: &'static ApplicationLease =
-            Box::leak(Box::new(ApplicationLease::acquire(&fx.dir).unwrap()));
-        let mut reg = WindowsRegistryPolicy::new(lease, journal.clone());
+        let lease = ApplicationLease::acquire(&fx.dir).unwrap();
+        let mut reg = WindowsRegistryPolicy::new(lease.identity(), journal.clone(), Arc::default());
         reg.root = Some(fx.root.clone());
         assert!(reg.restore_defaults());
         for policy in Policy::ALL {
@@ -347,9 +338,12 @@ mod tests {
     #[test]
     fn no_journal_means_nothing_pending_and_restore_succeeds() {
         let fx = Fixture::new("none");
-        let lease: &'static ApplicationLease =
-            Box::leak(Box::new(ApplicationLease::acquire(&fx.dir).unwrap()));
-        let reg = WindowsRegistryPolicy::new(lease, fx.dir.join("policy.journal"));
+        let lease = ApplicationLease::acquire(&fx.dir).unwrap();
+        let reg = WindowsRegistryPolicy::new(
+            lease.identity(),
+            fx.dir.join("policy.journal"),
+            Arc::default(),
+        );
         assert!(!reg.has_pending());
         assert!(reg.restore());
     }

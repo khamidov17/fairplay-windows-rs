@@ -4,18 +4,17 @@
 pub const LOCK_STARTED: &str = "lock_started";
 pub const LOCK_ENDED: &str = "lock_ended";
 pub const TAP_UNAVAILABLE: &str = "tap_unavailable";
-pub const OTHER_APP_FOREGROUND: &str = "other_app_foreground";
+pub use fp_core::foreground::OTHER_FOREGROUND_EVENT as OTHER_APP_FOREGROUND;
 pub const PROCESS_BLOCKED: &str = "process_blocked";
 pub const TAP_LOST: &str = "tap_lost";
 pub const SYNTHETIC_INPUT: &str = "synthetic_input";
 pub const BLOCKED_SHORTCUT: &str = "blocked_shortcut";
 
-pub const SESSION_LOCKED: &str = "win_session_locked";
-pub const SESSION_UNLOCKED: &str = "win_session_unlocked";
-pub const OTHER_USER_SESSION: &str = "win_other_user_session";
+pub use fp_core::wts_session::{
+    OTHER_USER_SESSION, SESSION_ENDING, SESSION_LOCKED, SESSION_UNLOCKED,
+};
 pub const POLICY_RESTORED: &str = "win_policy_restored";
-pub const SESSION_ENDING: &str = "win_session_ending";
-pub const CLIPBOARD_WIPE_FAILED: &str = "win_clipboard_wipe_failed";
+pub use fp_core::clipboard::WIPE_FAILED_EVENT as CLIPBOARD_WIPE_FAILED;
 pub const VIRTUAL_DESKTOP_SWITCH: &str = "win_virtual_desktop_switch";
 pub const FOREIGN_DESKTOP: &str = "win_foreign_desktop";
 

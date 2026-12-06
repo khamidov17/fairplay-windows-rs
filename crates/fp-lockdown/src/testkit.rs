@@ -1,9 +1,9 @@
 //! Fakes shared by the portable tests.
 
-use crate::geometry::PxRect;
 use crate::ports::{
     ClipboardHost, Clock, DesktopHost, ForegroundInfo, Hwnd, ProcessEntry, ProcessHost, WindowEntry,
 };
+use fp_core::screen::Rect;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -22,9 +22,9 @@ pub struct DesktopState {
     pub taskbars: Vec<(Hwnd, bool)>,
     pub foreground: Option<ForegroundInfo>,
     pub force_ok: bool,
-    pub cover: PxRect,
-    pub own_rect: Option<PxRect>,
-    pub placed: Vec<(Hwnd, PxRect)>,
+    pub cover: Rect,
+    pub own_rect: Option<Rect>,
+    pub placed: Vec<(Hwnd, Rect)>,
     pub calls: Vec<String>,
     pub escapes: u64,
     pub vdm: Option<i32>,
@@ -171,13 +171,13 @@ impl DesktopHost for FakeDesktop {
     fn restore(&self, hwnd: Hwnd) {
         self.with(|s| s.calls.push(format!("restore {hwnd}")));
     }
-    fn cover_target(&self, _hwnd: Hwnd) -> PxRect {
+    fn cover_target(&self, _hwnd: Hwnd) -> Rect {
         self.with(|s| s.cover)
     }
-    fn window_rect(&self, _hwnd: Hwnd) -> Option<PxRect> {
+    fn window_rect(&self, _hwnd: Hwnd) -> Option<Rect> {
         self.with(|s| s.own_rect)
     }
-    fn place_topmost(&self, hwnd: Hwnd, rect: PxRect) -> bool {
+    fn place_topmost(&self, hwnd: Hwnd, rect: Rect) -> bool {
         self.with(|s| {
             s.placed.push((hwnd, rect));
             s.own_rect = Some(rect);
@@ -307,16 +307,16 @@ impl FakeClipboard {
 }
 
 impl ClipboardHost for FakeClipboard {
-    fn sequence_number(&self) -> u32 {
-        self.seq.load(Ordering::SeqCst)
+    fn sequence(&self) -> Result<u32, fp_core::clipboard::ClipboardError> {
+        Ok(self.seq.load(Ordering::SeqCst))
     }
-    fn empty(&self) -> bool {
+    fn clear_and_sequence(&self) -> Result<u32, fp_core::clipboard::ClipboardError> {
         self.empties.fetch_add(1, Ordering::SeqCst);
-        let ok = *self.empty_ok.lock().unwrap();
-        if ok {
-            self.seq.fetch_add(1, Ordering::SeqCst);
+        if *self.empty_ok.lock().unwrap() {
+            Ok(self.seq.fetch_add(1, Ordering::SeqCst) + 1)
+        } else {
+            Err(fp_core::clipboard::ClipboardError::Unavailable)
         }
-        ok
     }
 }
 
@@ -401,4 +401,9 @@ impl crate::ports::ProcessRules for FakeRules {
     ) -> String {
         description.unwrap_or(process).to_owned()
     }
+}
+
+/// A rectangle for a test; the numbers are always valid.
+pub fn rect(left: i32, top: i32, width: i32, height: i32) -> Rect {
+    Rect::new(left, top, width, height).expect("valid test rectangle")
 }

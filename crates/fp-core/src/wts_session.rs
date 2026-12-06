@@ -1,9 +1,13 @@
 //! Windows session-state changes (C# `SessionMonitor`): Win+L lock, unlock, fast-user-switch
 //! disconnect, remote-session connect and logoff. They cannot be blocked by a user-mode app, so
-//! the exam flags them for the teacher. The shell registers its window (see
-//! `crate::win::session`), forwards `WM_WTSSESSION_CHANGE` and emits the event returned here.
+//! the exam flags them for the teacher. The shell registers its window (the Windows
+//! session adapter of fp-lockdown), forwards `WM_WTSSESSION_CHANGE` and emits the event returned here.
 
-use crate::events;
+/// Event types the session changes raise (the server stores the `win_*` names as `client_*`).
+pub const SESSION_LOCKED: &str = "win_session_locked";
+pub const SESSION_UNLOCKED: &str = "win_session_unlocked";
+pub const OTHER_USER_SESSION: &str = "win_other_user_session";
+pub const SESSION_ENDING: &str = "win_session_ending";
 
 pub const WTS_CONSOLE_DISCONNECT: usize = 2;
 pub const WTS_REMOTE_CONNECT: usize = 3;
@@ -18,16 +22,16 @@ pub const REMOTE_SESSION_EVENT: &str = "remote_session";
 pub fn interpret(wparam: usize) -> Option<(&'static str, &'static str)> {
     match wparam {
         WTS_SESSION_LOCK => Some((
-            events::SESSION_LOCKED,
+            SESSION_LOCKED,
             "screen locked (Win+L or Ctrl+Alt+Del) during the exam",
         )),
-        WTS_SESSION_UNLOCK => Some((events::SESSION_UNLOCKED, "screen unlocked")),
+        WTS_SESSION_UNLOCK => Some((SESSION_UNLOCKED, "screen unlocked")),
         WTS_CONSOLE_DISCONNECT => Some((
-            events::OTHER_USER_SESSION,
+            OTHER_USER_SESSION,
             "session disconnected (fast user switching)",
         )),
         WTS_REMOTE_CONNECT => Some((REMOTE_SESSION_EVENT, "remote session connected")),
-        WTS_SESSION_LOGOFF => Some((events::SESSION_ENDING, "user logged off")),
+        WTS_SESSION_LOGOFF => Some((SESSION_ENDING, "user logged off")),
         _ => None,
     }
 }
@@ -35,10 +39,7 @@ pub fn interpret(wparam: usize) -> Option<(&'static str, &'static str)> {
 /// `WM_ENDSESSION`: the OS is logging off or shutting down while locked. Only an actual ending
 /// (`ending == true`) is an event.
 pub fn interpret_end_session(ending: bool) -> Option<(&'static str, &'static str)> {
-    ending.then_some((
-        events::SESSION_ENDING,
-        "Windows is logging off or shutting down",
-    ))
+    ending.then_some((SESSION_ENDING, "Windows is logging off or shutting down"))
 }
 
 #[cfg(test)]

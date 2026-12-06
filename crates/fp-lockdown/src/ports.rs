@@ -3,13 +3,14 @@
 //! Every Win32 call lives behind one of these traits. The portable modules (`hider`,
 //! `shell_guard`, `process_guard`, `foreground`, `clipboard`, `lockdown`, ...) only talk to the
 //! traits, so their decisions are tested on any machine; `crate::win` provides the real
-//! implementations. Two groups of ports are meant to be backed by the existing
-//! `fp-core` / `fp-windows` code (see `docs/claude-lockdown.md`): [`ProcessRules`],
-//! [`SystemProbe`] and [`CheckEngine`].
+//! implementations. Two ports are meant to be backed by the existing `fp-core` / `fp-windows`
+//! code (see `docs/claude-lockdown.md`): [`ProcessRules`] and [`SystemProbe`]. The decision of a
+//! check cycle is `fp_core::checks::evaluate`, called directly.
 
-use crate::geometry::PxRect;
+use fp_core::clipboard::ClipboardError;
 use fp_core::input_session::{HookPolicy, KeyboardEvent};
 use fp_core::process_consent::AppAction;
+use fp_core::screen::Rect;
 use std::collections::BTreeSet;
 
 /// A native window handle (`HWND` as an integer).
@@ -75,10 +76,10 @@ pub trait DesktopHost: Send + Sync {
 
     /// The rectangle the window must cover (virtual screen united with every monitor and the
     /// window's own monitor), in physical pixels.
-    fn cover_target(&self, hwnd: Hwnd) -> PxRect;
-    fn window_rect(&self, hwnd: Hwnd) -> Option<PxRect>;
+    fn cover_target(&self, hwnd: Hwnd) -> Rect;
+    fn window_rect(&self, hwnd: Hwnd) -> Option<Rect>;
     /// Place the window topmost in physical pixels without activating it.
-    fn place_topmost(&self, hwnd: Hwnd, rect: PxRect) -> bool;
+    fn place_topmost(&self, hwnd: Hwnd, rect: Rect) -> bool;
     /// If the window is not on the current virtual desktop, move it to the desktop of the
     /// foreground window. `Some(hresult)` when a move was attempted. `None` when nothing to do
     /// or the virtual-desktop manager is not available (separate exam desktop).
@@ -194,50 +195,6 @@ pub trait SystemProbe: Send + Sync {
     fn machine_policy_summary(&self) -> String;
 }
 
-/// The facts one check cycle gathers (mirrors `fp_core::checks::CheckFacts`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckFacts {
-    pub vm: bool,
-    pub vm_detail: String,
-    pub display_count: u32,
-    pub mirrored: bool,
-    pub on_console: bool,
-    pub hook_healthy: bool,
-    pub input_ok: bool,
-    pub input_detail: String,
-    pub blocked_processes: Vec<String>,
-    pub pending_processes: Vec<String>,
-    pub input_desktop_ours: bool,
-    pub separate_desktop: bool,
-    pub separate_desktop_required: bool,
-    pub elevated: bool,
-}
-
-/// One event a check cycle reports once per lock, de-duplicated by `key`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckReport {
-    pub key: String,
-    pub event_type: String,
-    pub detail: String,
-}
-
-/// The pure decision of one check cycle (mirrors `fp_core::checks::CheckOutcome`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckOutcome {
-    /// e.g. `vm=0,disp=1,mir=0,console=1,tap=1,inp=1,proc=0,...`
-    pub summary: String,
-    pub reports: Vec<CheckReport>,
-    /// Text of the red blocking screen, or `None` when nothing blocks.
-    pub blocking_text: Option<String>,
-    /// The blocking screen offers "Close these apps now".
-    pub can_close: bool,
-}
-
-/// `fp_core::checks::evaluate`, adapted.
-pub trait CheckEngine: Send + Sync {
-    fn evaluate(&self, facts: &CheckFacts) -> CheckOutcome;
-}
-
 /// A running low-level keyboard hook (session-wide). Backed by `fp_windows::keyboard`.
 pub trait KeyboardPort: Send {
     /// Inject the liveness sentinel for this cycle.
@@ -270,11 +227,13 @@ pub trait MouseFactory: Send + Sync {
     fn start(&self) -> Option<Box<dyn MousePort>>;
 }
 
-/// Clipboard primitives.
+/// Clipboard primitives for the wipe guard (`fp_core::clipboard::ClipboardGuard` decides).
 pub trait ClipboardHost: Send + Sync {
-    fn sequence_number(&self) -> u32;
-    /// Empty the clipboard. False when another window holds it.
-    fn empty(&self) -> bool;
+    /// The clipboard change counter.
+    fn sequence(&self) -> Result<u32, ClipboardError>;
+    /// Empty the clipboard and read the counter while it is still held, so a write that lands
+    /// right after the wipe is a new change. `Err` when another window holds the clipboard.
+    fn clear_and_sequence(&self) -> Result<u32, ClipboardError>;
 }
 
 /// Window capture exclusion (`SetWindowDisplayAffinity`).

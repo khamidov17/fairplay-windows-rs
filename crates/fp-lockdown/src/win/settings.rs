@@ -3,7 +3,9 @@
 
 use crate::machine_policy::{MachineBackend, PriorValue, runs_as_session_user};
 use crate::ports::ExamDesktopLink;
-use crate::settings::{HotkeyBackend, HotkeyFlags};
+use crate::settings::HotkeyJournal;
+use fp_core::accessibility::Error as AccessibilityError;
+use fp_windows::accessibility::WindowsAccessibility;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE},
@@ -18,85 +20,31 @@ use windows_sys::Win32::{
         Threading::{GetCurrentProcess, OpenProcessToken},
         WindowsProgramming::GetUserNameW,
     },
-    UI::WindowsAndMessaging::{
-        SPI_GETFILTERKEYS, SPI_GETSTICKYKEYS, SPI_GETTOGGLEKEYS, SPI_SETFILTERKEYS,
-        SPI_SETSTICKYKEYS, SPI_SETTOGGLEKEYS, SystemParametersInfoW,
-    },
 };
 
 // ---- accessibility hotkeys -----------------------------------------------------------------
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct StickyKeys {
-    cb_size: u32,
-    flags: u32,
-}
+/// The hotkey journal of the application directory: `fp_windows::accessibility` (owner-bound,
+/// DPAPI-protected, per-feature progress, `SystemParametersInfo` without `SPIF_UPDATEINIFILE`, so
+/// a crash never leaves a changed setting on disk).
+pub struct WindowsHotkeyJournal(pub WindowsAccessibility);
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct ToggleKeys {
-    cb_size: u32,
-    flags: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct FilterKeys {
-    cb_size: u32,
-    flags: u32,
-    wait_ms: u32,
-    delay_ms: u32,
-    repeat_ms: u32,
-    bounce_ms: u32,
-}
-
-/// Sticky / Filter / Toggle Keys flags through `SystemParametersInfoW`, session only (no
-/// `SPIF_UPDATEINIFILE`, so a crash never leaves a changed setting on disk).
-pub struct WindowsHotkeys;
-
-fn get<T: Default>(action: u32, set_size: impl FnOnce(&mut T, u32)) -> Option<T> {
-    let mut value = T::default();
-    let size = std::mem::size_of::<T>() as u32;
-    set_size(&mut value, size);
-    let ok = unsafe { SystemParametersInfoW(action, size, (&mut value as *mut T).cast(), 0) };
-    (ok != 0).then_some(value)
-}
-
-fn put<T>(action: u32, value: &mut T) -> bool {
-    let size = std::mem::size_of::<T>() as u32;
-    unsafe { SystemParametersInfoW(action, size, (value as *mut T).cast(), 0) != 0 }
-}
-
-impl HotkeyBackend for WindowsHotkeys {
-    fn get(&self) -> Option<HotkeyFlags> {
-        let sticky = get::<StickyKeys>(SPI_GETSTICKYKEYS, |v, s| v.cb_size = s)?;
-        let filter = get::<FilterKeys>(SPI_GETFILTERKEYS, |v, s| v.cb_size = s)?;
-        let toggle = get::<ToggleKeys>(SPI_GETTOGGLEKEYS, |v, s| v.cb_size = s)?;
-        Some(HotkeyFlags {
-            sticky: sticky.flags,
-            filter: filter.flags,
-            toggle: toggle.flags,
-        })
+impl HotkeyJournal for WindowsHotkeyJournal {
+    fn disable(&self, generation: u64) -> Result<(), AccessibilityError> {
+        self.0.disable(generation)
     }
 
-    fn set(&self, flags: HotkeyFlags) -> bool {
-        // Read the whole structure again so every other field (delays, bounce time) is kept.
-        let (Some(mut sticky), Some(mut filter), Some(mut toggle)) = (
-            get::<StickyKeys>(SPI_GETSTICKYKEYS, |v, s| v.cb_size = s),
-            get::<FilterKeys>(SPI_GETFILTERKEYS, |v, s| v.cb_size = s),
-            get::<ToggleKeys>(SPI_GETTOGGLEKEYS, |v, s| v.cb_size = s),
-        ) else {
-            return false;
-        };
-        sticky.flags = flags.sticky;
-        filter.flags = flags.filter;
-        toggle.flags = flags.toggle;
-        // Non-short-circuit: try all three even when one is refused.
-        let a = put(SPI_SETSTICKYKEYS, &mut sticky);
-        let b = put(SPI_SETFILTERKEYS, &mut filter);
-        let c = put(SPI_SETTOGGLEKEYS, &mut toggle);
-        a & b & c
+    fn recover_stale(&self) -> Result<(), AccessibilityError> {
+        self.0.recover_stale()
+    }
+
+    fn restore_legacy(&self) -> Result<bool, AccessibilityError> {
+        self.0.restore_legacy()
+    }
+
+    fn has_pending(&self) -> bool {
+        // An unreadable journal counts as pending: it must not be silently forgotten.
+        self.0.pending().map_or(true, |record| record.is_some())
     }
 }
 
@@ -324,9 +272,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hotkey_flags_read_all_three_or_none() {
-        // A headless runner may refuse the query; when it answers, all three come back.
-        let _ = WindowsHotkeys.get();
+    fn a_fresh_state_folder_has_no_pending_hotkey_journal_and_no_legacy_file() {
+        let dir = std::env::temp_dir().join(format!("fp-lockdown-hotkeys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lease = fp_windows::runtime::ApplicationLease::acquire(&dir).unwrap();
+        let journal = WindowsHotkeyJournal(
+            WindowsAccessibility::open_with_identity(dir.clone(), lease.identity()).unwrap(),
+        );
+        assert!(!journal.has_pending());
+        assert_eq!(journal.restore_legacy(), Ok(false));
+        assert_eq!(journal.recover_stale(), Ok(()));
+        drop(lease);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

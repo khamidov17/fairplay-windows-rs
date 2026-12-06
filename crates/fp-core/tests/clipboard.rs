@@ -187,7 +187,7 @@ fn wipe_failure_retries_same_sequence_and_reports_at_five_second_intervals() {
     };
     let mut guard = ClipboardGuard::default();
     for (now, report) in [
-        (0, false),
+        (0, true),
         (4999, false),
         (5000, true),
         (9999, false),

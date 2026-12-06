@@ -4,18 +4,30 @@
 
 use crate::events::{self, EventSink};
 use crate::ports::{ClipboardHost, Clock};
+use fp_core::clipboard::{self, ClipboardError, ClipboardWiper, PollResult};
 use std::sync::Arc;
 
 /// A failed-wipe event is rate-limited to once per this interval.
-pub const FAIL_REPORT_INTERVAL_MS: u64 = 5000;
+pub const FAIL_REPORT_INTERVAL_MS: u64 = clipboard::FAILURE_REPORT_MS;
 
+/// The lock's clipboard guard: `fp_core::clipboard::ClipboardGuard` (sequence polling, atomic
+/// wipe, rate-limited failure report) driven over the host's clipboard.
 pub struct ClipboardGuard {
     host: Arc<dyn ClipboardHost>,
     clock: Arc<dyn Clock>,
     event: EventSink,
-    last_seq: u32,
-    primed: bool,
-    last_fail_report_ms: Option<u64>,
+    core: clipboard::ClipboardGuard,
+}
+
+struct HostWiper<'a>(&'a dyn ClipboardHost);
+
+impl ClipboardWiper for HostWiper<'_> {
+    fn current_sequence(&mut self) -> Result<u32, ClipboardError> {
+        self.0.sequence()
+    }
+    fn wipe_and_sequence(&mut self) -> Result<u32, ClipboardError> {
+        self.0.clear_and_sequence()
+    }
 }
 
 impl ClipboardGuard {
@@ -24,53 +36,38 @@ impl ClipboardGuard {
             host,
             clock,
             event,
-            last_seq: 0,
-            primed: false,
-            last_fail_report_ms: None,
+            core: clipboard::ClipboardGuard::default(),
         }
     }
 
     /// Unconditional wipe (at lock: clears anything pre-loaded before the exam).
     pub fn clear_now(&mut self) {
-        if self.host.empty() {
-            self.last_seq = self.host.sequence_number();
-            self.primed = true;
-        }
+        let result = self
+            .core
+            .clear_now(&mut HostWiper(self.host.as_ref()), self.clock.now_ms());
+        self.report(result);
     }
 
     /// Poll: wipe only when the clipboard changed since the last check. With `allow_copy_paste`
     /// we never wipe: the change is accepted so in-app copy/paste works.
     pub fn clear_if_changed(&mut self, allow_copy_paste: bool) {
-        let seq = self.host.sequence_number();
-        if self.primed && seq == self.last_seq {
-            return;
-        }
-        if allow_copy_paste {
-            self.last_seq = seq;
-            self.primed = true;
-            return;
-        }
-        if self.host.empty() {
-            // Success: accept the post-wipe token.
-            self.last_seq = self.host.sequence_number();
-            self.primed = true;
-        } else {
-            // A failed wipe is NOT recorded as handled (the next poll retries the same change)
-            // and is made server-visible, rate-limited.
-            self.report("clipboard wipe failed (clipboard held by another window)");
-        }
+        let result = self.core.poll(
+            &mut HostWiper(self.host.as_ref()),
+            allow_copy_paste,
+            self.clock.now_ms(),
+        );
+        self.report(result);
     }
 
-    fn report(&mut self, detail: &str) {
-        let now = self.clock.now_ms();
-        if self
-            .last_fail_report_ms
-            .is_some_and(|last| now.saturating_sub(last) < FAIL_REPORT_INTERVAL_MS)
-        {
-            return;
+    fn report(&self, result: PollResult) {
+        // A failed wipe is NOT recorded as handled (the next poll retries the same change) and
+        // is made server-visible, rate-limited by the core guard.
+        if result == (PollResult::Failed { report: true }) {
+            (self.event)(
+                events::CLIPBOARD_WIPE_FAILED,
+                "clipboard wipe failed (clipboard held by another window)",
+            );
         }
-        self.last_fail_report_ms = Some(now);
-        (self.event)(events::CLIPBOARD_WIPE_FAILED, detail);
     }
 }
 

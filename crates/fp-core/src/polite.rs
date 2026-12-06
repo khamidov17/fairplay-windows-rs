@@ -1,11 +1,11 @@
 //! Polite-lock consent gate (C# `PoliteLock`), on top of the portable decision model in
-//! `fp_core::process_consent`.
+//! `crate::process_consent`.
 //!
 //! Under the polite policy nothing is closed, hidden or killed without the student's yes; only
 //! the apps listed on the question before the lock are ever asked to quit, and nothing is ever
 //! forced. The default policy (DKU) changes nothing for existing exams.
 
-use fp_core::process_consent::{
+use crate::process_consent::{
     AppAction, ClosePolicy, PreLockChoice, ProcessConsent, ProcessId, ProcessMove,
 };
 use std::sync::{Mutex, MutexGuard};

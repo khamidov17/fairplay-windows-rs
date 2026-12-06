@@ -14,10 +14,10 @@
 
 use crate::events::{self, EventSink, LogSink};
 use crate::foreground::VpnFront;
-use crate::geometry;
 use crate::hider::{HiddenApps, WindowHider};
 use crate::polite::PoliteLock;
 use crate::ports::{Clock, DesktopHost, Hwnd, ProcessHost};
+use fp_core::screen;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -183,13 +183,13 @@ impl ShellGuardCore {
         // The same rectangle the window itself uses (virtual screen, never less than its own
         // monitor), so the two never disagree.
         let target = self.p.desktop.cover_target(self.p.hwnd);
-        if target.width <= 0 || target.height <= 0 {
+        if target.is_empty() {
             return;
         }
         let Some(current) = self.p.desktop.window_rect(self.p.hwnd) else {
             return;
         };
-        if geometry::covers(current, target, 2, 1) {
+        if screen::covers(current, target) {
             return; // no gap on any edge
         }
         self.p.desktop.place_topmost(self.p.hwnd, target);
@@ -355,7 +355,6 @@ impl Drop for ShellGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::PxRect;
     use crate::ports::ForegroundInfo;
     use crate::testkit::{Events, FakeClock, FakeDesktop, FakeProcesses, entry, temp_dir};
 
@@ -376,8 +375,8 @@ mod tests {
         let desktop = Arc::new(FakeDesktop::new());
         desktop.with(|s| {
             s.taskbars = vec![(500, true), (501, true)];
-            s.cover = PxRect::new(0, 0, 1920, 1080);
-            s.own_rect = Some(PxRect::new(0, 0, 1920, 1080));
+            s.cover = crate::testkit::rect(0, 0, 1920, 1080);
+            s.own_rect = Some(crate::testkit::rect(0, 0, 1920, 1080));
         });
         let procs = Arc::new(FakeProcesses::default());
         procs.add(entry(1, 0, "fairplay.exe", 10));
@@ -534,11 +533,11 @@ mod tests {
     fn the_window_is_refitted_when_it_does_not_cover_the_screen() {
         let mut r = rig(true, false);
         r.desktop
-            .with(|s| s.own_rect = Some(PxRect::new(0, 0, 1920, 1032)));
+            .with(|s| s.own_rect = Some(crate::testkit::rect(0, 0, 1920, 1032)));
         r.core.step();
         assert_eq!(
             r.desktop.with(|s| s.placed.clone()),
-            vec![(OWN, PxRect::new(0, 0, 1920, 1080))]
+            vec![(OWN, crate::testkit::rect(0, 0, 1920, 1080))]
         );
         assert_eq!(
             r.logs
@@ -551,13 +550,13 @@ mod tests {
         );
         // covered now: nothing more; a 1 px shortfall is fine
         r.desktop
-            .with(|s| s.own_rect = Some(PxRect::new(0, 0, 1919, 1080)));
+            .with(|s| s.own_rect = Some(crate::testkit::rect(0, 0, 1919, 1080)));
         r.core.step();
         assert_eq!(r.desktop.with(|s| s.placed.len()), 1);
         // an empty target is ignored
         r.desktop.with(|s| {
-            s.cover = PxRect::default();
-            s.own_rect = Some(PxRect::new(0, 0, 10, 10));
+            s.cover = fp_core::screen::Rect::default();
+            s.own_rect = Some(crate::testkit::rect(0, 0, 10, 10));
         });
         r.core.step();
         assert_eq!(r.desktop.with(|s| s.placed.len()), 1);

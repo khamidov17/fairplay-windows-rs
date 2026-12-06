@@ -199,3 +199,21 @@ pub fn restore(
 pub fn merge_hotkey(flags: u32, active: bool) -> u32 {
     (flags & !HOTKEY_ACTIVE) | if active { HOTKEY_ACTIVE } else { 0 }
 }
+
+/// Reads the journal the C# app wrote (`accessibility-keys.json`, `{"Sticky":n,"Filter":n,"Toggle":n}`
+/// with the raw `dwFlags`) as the original hotkey state of `[Sticky, Filter, Toggle]`. Anything
+/// that is not exactly that shape is `None`.
+pub fn legacy_hotkeys(bytes: &[u8]) -> Option<[bool; 3]> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Saved {
+        sticky: u32,
+        filter: u32,
+        toggle: u32,
+    }
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let saved: Saved = serde_json::from_slice(bytes).ok()?;
+    Some([saved.sticky, saved.filter, saved.toggle].map(|flags| flags & HOTKEY_ACTIVE != 0))
+}

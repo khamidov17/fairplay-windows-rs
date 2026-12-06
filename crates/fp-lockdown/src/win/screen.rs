@@ -3,7 +3,7 @@
 //! The process is PerMonitorV2-aware, so on any thread that keeps the process default these
 //! calls measure and place in physical pixels.
 
-use crate::geometry::{self, PxRect};
+use fp_core::screen::{self as geometry, Rect};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
@@ -25,19 +25,21 @@ pub(crate) fn hwnd(h: isize) -> HWND {
     h as HWND
 }
 
-fn rect(r: &RECT) -> PxRect {
-    PxRect::from_ltrb(r.left, r.top, r.right, r.bottom)
+/// A rectangle from Win32 edges; `None` when the numbers cannot be a rectangle.
+fn rect(r: &RECT) -> Option<Rect> {
+    Rect::from_ltrb(r.left, r.top, r.right, r.bottom).ok()
 }
 
 /// The whole virtual screen (all monitors).
-pub fn virtual_screen() -> PxRect {
+pub fn virtual_screen() -> Rect {
     unsafe {
-        PxRect::new(
+        Rect::new(
             GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN),
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         )
+        .unwrap_or_default()
     }
 }
 
@@ -48,28 +50,30 @@ unsafe extern "system" fn collect_monitor(
     data: isize,
 ) -> i32 {
     if !area.is_null() && data != 0 {
-        let list = unsafe { &mut *(data as *mut Vec<PxRect>) };
-        list.push(rect(unsafe { &*area }));
+        let list = unsafe { &mut *(data as *mut Vec<Rect>) };
+        if let Some(area) = rect(unsafe { &*area }) {
+            list.push(area);
+        }
     }
     1
 }
 
 /// Every monitor Windows enumerates now (full areas, physical pixels), negative origins included.
-pub fn all_monitors() -> Vec<PxRect> {
-    let mut list: Vec<PxRect> = Vec::new();
+pub fn all_monitors() -> Vec<Rect> {
+    let mut list: Vec<Rect> = Vec::new();
     unsafe {
         EnumDisplayMonitors(
             null_mut(),
             std::ptr::null(),
             Some(collect_monitor),
-            &mut list as *mut Vec<PxRect> as isize,
+            &mut list as *mut Vec<Rect> as isize,
         );
     }
     list
 }
 
 /// The window's client area in screen pixels.
-pub fn client_screen_rect(window: isize) -> Option<PxRect> {
+pub fn client_screen_rect(window: isize) -> Option<Rect> {
     let mut client = RECT {
         left: 0,
         top: 0,
@@ -84,16 +88,17 @@ pub fn client_screen_rect(window: isize) -> Option<PxRect> {
             return None;
         }
     }
-    Some(PxRect::new(
+    Rect::new(
         origin.x,
         origin.y,
-        client.right - client.left,
-        client.bottom - client.top,
-    ))
+        client.right.checked_sub(client.left)?,
+        client.bottom.checked_sub(client.top)?,
+    )
+    .ok()
 }
 
 /// The monitor nearest to the window: `(full area, work area)`.
-pub fn monitor_of(window: isize) -> Option<(PxRect, PxRect)> {
+pub fn monitor_of(window: isize) -> Option<(Rect, Rect)> {
     unsafe {
         let monitor = MonitorFromWindow(hwnd(window), MONITOR_DEFAULTTONEAREST);
         if monitor.is_null() {
@@ -104,7 +109,7 @@ pub fn monitor_of(window: isize) -> Option<(PxRect, PxRect)> {
         if GetMonitorInfoW(monitor, &mut info) == 0 {
             return None;
         }
-        Some((rect(&info.rcMonitor), rect(&info.rcWork)))
+        Some((rect(&info.rcMonitor)?, rect(&info.rcWork)?))
     }
 }
 
@@ -117,14 +122,17 @@ pub fn dpi_of(window: isize) -> u32 {
 }
 
 /// The window's current outer rectangle.
-pub fn window_rect(window: isize) -> Option<PxRect> {
+pub fn window_rect(window: isize) -> Option<Rect> {
     let mut r: RECT = unsafe { std::mem::zeroed() };
-    (unsafe { GetWindowRect(hwnd(window), &mut r) } != 0).then(|| rect(&r))
+    if unsafe { GetWindowRect(hwnd(window), &mut r) } == 0 {
+        return None;
+    }
+    rect(&r)
 }
 
 /// Move/size the window in physical pixels. `topmost`: `HWND_TOPMOST` (and frame recompute and
 /// show); otherwise keep the z-order.
-pub fn place(window: isize, target: PxRect, topmost: bool) -> bool {
+pub fn place(window: isize, target: Rect, topmost: bool) -> bool {
     if window == 0 || target.is_empty() {
         return false;
     }
@@ -139,10 +147,10 @@ pub fn place(window: isize, target: PxRect, topmost: bool) -> bool {
         SetWindowPos(
             hwnd(window),
             after,
-            target.left,
-            target.top,
-            target.width,
-            target.height,
+            target.left(),
+            target.top(),
+            target.width(),
+            target.height(),
             flags,
         ) != 0
     }
@@ -160,13 +168,14 @@ pub fn thread_dpi_awareness() -> i32 {
 }
 
 /// The rectangle a lock or preview window must cover, in physical pixels.
-pub fn cover_target(window: isize) -> PxRect {
+pub fn cover_target(window: isize) -> Rect {
     let own = if window == 0 {
         None
     } else {
         monitor_of(window).map(|(monitor, _)| monitor)
     };
-    geometry::cover_target(virtual_screen(), &all_monitors(), own)
+    let virtual_screen = Some(virtual_screen()).filter(|area| !area.is_empty());
+    geometry::cover_target(virtual_screen, &all_monitors(), own).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -190,8 +199,8 @@ mod tests {
         assert!(window_rect(0).is_none());
         assert!(client_screen_rect(0).is_none());
         assert_eq!(dpi_of(0), 96);
-        assert!(!place(0, PxRect::new(0, 0, 10, 10), true));
-        assert!(!place(1, PxRect::default(), false));
+        assert!(!place(0, Rect::new(0, 0, 10, 10).unwrap(), true));
+        assert!(!place(1, Rect::default(), false));
         assert!(thread_dpi_awareness() >= -1);
     }
 }

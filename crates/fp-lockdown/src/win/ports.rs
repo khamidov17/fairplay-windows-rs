@@ -9,8 +9,7 @@ use crate::events::LogSink;
 use crate::lockdown::Ports;
 use crate::machine_policy::MachinePolicy;
 use crate::ports::{
-    AccessibilityLauncherHost, CheckEngine, LockSurface, MonotonicClock, ProcessHost, ProcessRules,
-    SystemProbe,
+    AccessibilityLauncherHost, LockSurface, MonotonicClock, ProcessHost, ProcessRules, SystemProbe,
 };
 use crate::settings::{AccessibilityKeys, Settings};
 use crate::win::{
@@ -22,10 +21,13 @@ use crate::win::{
     keyboard::WindowsKeyboardFactory,
     mouse::WindowsMouseFactory,
     registry_policy::WindowsRegistryPolicy,
-    settings::{WindowsExamDesktopLink, WindowsHotkeys, WindowsMachineBackend},
+    settings::{WindowsExamDesktopLink, WindowsHotkeyJournal, WindowsMachineBackend},
 };
-use fp_windows::runtime::ApplicationLease;
-use std::{path::PathBuf, sync::Arc};
+use fp_windows::{accessibility::WindowsAccessibility, runtime::LeaseIdentity};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicU64},
+};
 
 /// The ports the Windows layer cannot build by itself.
 pub struct External {
@@ -33,7 +35,6 @@ pub struct External {
     pub procs: Arc<dyn ProcessHost>,
     pub rules: Arc<dyn ProcessRules>,
     pub probe: Arc<dyn SystemProbe>,
-    pub checks: Arc<dyn CheckEngine>,
 }
 
 pub struct WindowsSetup {
@@ -41,22 +42,36 @@ pub struct WindowsSetup {
     pub state_dir: PathBuf,
     /// The policy journal file (inside `state_dir`).
     pub policy_journal: PathBuf,
-    /// The application lease for the whole life of the process.
-    pub lease: &'static ApplicationLease,
+    /// The identity of the application lease the process holds for its whole life
+    /// (`ApplicationLease::identity`). Plain data, so any thread may use it.
+    pub lease: LeaseIdentity,
     pub log: LogSink,
+}
+
+/// Why the Windows ports could not be built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupError {
+    /// The accessibility journal could not be opened in `state_dir` (not the lease's folder).
+    AccessibilityJournal(fp_core::accessibility::Error),
 }
 
 /// Build every Windows port. Call on the thread that will run the lock surface's message loop,
 /// after the process is on the desktop it will run on (the desktop host detects it).
-pub fn windows_ports(external: External, setup: WindowsSetup) -> Ports {
+pub fn windows_ports(external: External, setup: WindowsSetup) -> Result<Ports, SetupError> {
     let log_one = |log: &LogSink, category: &'static str| {
         let log = log.clone();
         move |message: &str| log(category, message)
     };
+    // One generation counter: the policy journal and the hotkey journal are bound to the same
+    // generation, the one the watchdog is told about.
+    let generation = Arc::new(AtomicU64::new(0));
+    let hotkeys =
+        WindowsAccessibility::open_with_identity(setup.state_dir.clone(), setup.lease.clone())
+            .map_err(SetupError::AccessibilityJournal)?;
     let settings = Settings {
         keys: AccessibilityKeys::new(
-            setup.state_dir.clone(),
-            Arc::new(WindowsHotkeys),
+            Arc::new(WindowsHotkeyJournal(hotkeys)),
+            generation.clone(),
             setup.log.clone(),
         ),
         machine: MachinePolicy::new(
@@ -68,14 +83,13 @@ pub fn windows_ports(external: External, setup: WindowsSetup) -> Ports {
     let accessibility: Arc<dyn AccessibilityLauncherHost> = Arc::new(
         WindowsAccessibilityLauncher::new(log_one(&setup.log, "lock")),
     );
-    Ports {
+    Ok(Ports {
         surface: external.surface,
         desktop: Arc::new(WindowsDesktopHost::detect()),
         procs: external.procs,
         rules: external.rules,
         clock: Arc::new(MonotonicClock),
         probe: external.probe,
-        checks: external.checks,
         keyboard: Arc::new(WindowsKeyboardFactory),
         mouse: Arc::new(WindowsMouseFactory),
         clipboard: Arc::new(WindowsClipboard),
@@ -85,8 +99,9 @@ pub fn windows_ports(external: External, setup: WindowsSetup) -> Ports {
         registry: Arc::new(WindowsRegistryPolicy::new(
             setup.lease,
             setup.policy_journal,
+            generation,
         )),
         settings: Arc::new(settings),
         exam_desktop: Arc::new(WindowsExamDesktopLink),
-    }
+    })
 }

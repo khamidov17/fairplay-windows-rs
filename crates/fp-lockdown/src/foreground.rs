@@ -3,6 +3,7 @@
 //! (C# `VpnFront`).
 
 use crate::ports::{Clock, DesktopHost, Hwnd};
+use fp_core::foreground::{self, Decision, ForegroundPolicy, Observation};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -11,10 +12,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 /// How often the guard re-asserts the window.
-pub const TICK: Duration = Duration::from_millis(300);
+pub const TICK: Duration = Duration::from_millis(foreground::POLL_INTERVAL_MS);
 /// `other_app_foreground` is emitted at most once per distinct target process, and at most once
 /// per interval for the same one, instead of every tick.
-pub const REPORT_INTERVAL_MS: u64 = 5000;
+pub const REPORT_INTERVAL_MS: u64 = foreground::REPORT_INTERVAL_MS;
 
 type PidCheck = Arc<dyn Fn(u32) -> bool + Send + Sync>;
 
@@ -59,8 +60,7 @@ pub struct ForegroundCore {
     my_pid: u32,
     on_other_foreground: Box<dyn Fn(&str) + Send + Sync>,
     on_reclaim_failed: Option<Box<dyn Fn() + Send + Sync>>,
-    last_reported_pid: u32,
-    last_report_ms: u64,
+    policy: ForegroundPolicy,
 }
 
 impl ForegroundCore {
@@ -85,38 +85,38 @@ impl ForegroundCore {
             my_pid,
             on_other_foreground,
             on_reclaim_failed,
-            last_reported_pid: 0,
-            last_report_ms: 0,
+            policy: ForegroundPolicy::default(),
         }
     }
 
+    /// One turn. The decision (leave alone, reclaim, report once per process) is
+    /// `fp_core::foreground::ForegroundPolicy`; this only observes and acts.
     pub fn tick(&mut self) {
         let foreground = self.host.foreground();
-        if foreground.as_ref().is_some_and(|f| f.hwnd == self.hwnd) {
+        let observation = match &foreground {
+            Some(front) if front.hwnd == self.hwnd => Observation::ExamWindow,
+            Some(front) if front.pid == self.my_pid => Observation::OwnProcess,
+            Some(front) if self.vpn.holds(front.pid) => Observation::TrustedVpn,
+            Some(front) => Observation::OtherProcess(front.pid),
+            None => Observation::NoWindow,
+        };
+        let Decision::Reclaim { report_pid } =
+            self.policy.observe(observation, self.clock.now_ms())
+        else {
             return;
+        };
+        if let Some(pid) = report_pid {
+            (self.on_other_foreground)(&format!("pid={pid}"));
         }
-        if let Some(front) = &foreground {
-            if front.pid == self.my_pid || self.vpn.holds(front.pid) {
-                return;
-            }
-            let now = self.clock.now_ms();
-            if front.pid != self.last_reported_pid
-                || now.saturating_sub(self.last_report_ms) > REPORT_INTERVAL_MS
-            {
-                self.last_reported_pid = front.pid;
-                self.last_report_ms = now;
-                (self.on_other_foreground)(&format!("pid={}", front.pid));
-            }
-        }
-        if !self.host.force_foreground(self.hwnd)
+        let reclaimed = self.host.force_foreground(self.hwnd);
+        if !reclaimed
             && let Some(front) = foreground
-            && self
-                .host
-                .foreground()
-                .is_some_and(|now| now.hwnd == front.hwnd)
             && let Some(failed) = &self.on_reclaim_failed
         {
-            failed();
+            let current = self.host.foreground().map_or(0, |now| now.hwnd);
+            if foreground::reclaim_failed(front.hwnd as usize, current as usize, reclaimed) {
+                failed();
+            }
         }
     }
 

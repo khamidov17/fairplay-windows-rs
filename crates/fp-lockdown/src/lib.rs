@@ -10,18 +10,20 @@ pub mod clipboard;
 pub mod events;
 pub mod exam_desktop;
 pub mod foreground;
-pub mod geometry;
 pub mod hider;
 pub mod input_language;
 pub mod lockdown;
 pub mod machine_policy;
-pub mod polite;
 pub mod ports;
 pub mod process_guard;
 pub mod restore;
-pub mod session;
 pub mod settings;
 pub mod shell_guard;
+
+/// The polite-lock consent gate lives in `fp_core::polite`.
+pub use fp_core::polite;
+/// The WTS session mapping lives in `fp_core::wts_session`.
+pub use fp_core::wts_session as session;
 
 #[cfg(test)]
 mod testkit;
