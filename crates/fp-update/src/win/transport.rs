@@ -108,17 +108,22 @@ struct IdleStream {
 impl Read for IdleStream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.stop.is_stopped() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "stopped"));
         }
         self.socket.set_read_timeout(Some(IDLE_TIMEOUT))?;
-        self.socket.read(out)
+        let got = self.socket.read(out);
+        // A shutdown by the stop handle can surface as a clean end of stream; report it as an interruption.
+        if self.stop.is_stopped() {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "stopped"));
+        }
+        got
     }
 }
 
 impl Write for IdleStream {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         if self.stop.is_stopped() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "stopped"));
         }
         self.socket.set_write_timeout(Some(IDLE_TIMEOUT))?;
         self.socket.write(input)

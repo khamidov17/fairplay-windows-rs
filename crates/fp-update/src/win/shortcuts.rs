@@ -71,9 +71,16 @@ mod tests {
     /// Read the shortcut back with the Windows scripting host: proves the shell accepts it and sees our values.
     #[test]
     fn a_created_shortcut_is_read_back_by_the_shell() {
-        let base = std::env::temp_dir().join(format!("fp-update-lnk-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("work dir")).unwrap();
+        let short = std::env::temp_dir().join(format!("fp-update-lnk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&short);
+        std::fs::create_dir_all(short.join("work dir")).unwrap();
+        // The runner's temp path may use 8.3 short names; the shell reports long names.
+        let base = std::path::PathBuf::from(
+            std::fs::canonicalize(&short)
+                .unwrap()
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\"),
+        );
         let exe = base.join("FairPlay.Shell.exe");
         std::fs::write(&exe, b"MZ").unwrap();
         let lnk = base.join("Menu").join("FairPlay.lnk");
