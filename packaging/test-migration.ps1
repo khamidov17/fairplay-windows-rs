@@ -101,7 +101,12 @@ try {
     # Fetch the public C# installer (the user-named URL).
     $csharp = Join-Path $work "csharp/FairPlay-Windows-Setup.exe"
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $csharp) | Out-Null
-    Invoke-WebRequest -Uri $CSharpUrl -OutFile $csharp -UseBasicParsing
+    $fetched = $false
+    for ($try = 1; $try -le 4 -and -not $fetched; $try++) {
+        try { Invoke-WebRequest -Uri $CSharpUrl -OutFile $csharp -UseBasicParsing -TimeoutSec 600; $fetched = $true }
+        catch { Write-Host "download try $try failed: $($_.Exception.Message)"; Start-Sleep -Seconds (10 * $try) }
+    }
+    if (-not $fetched) { throw "The C# installer could not be downloaded from $CSharpUrl on this runner after 4 tries (see the log)." }
     $csharpSize = (Get-Item -LiteralPath $csharp).Length
     $sig = Get-AuthenticodeSignature -LiteralPath $csharp
     Check "C# installer downloaded" ($csharpSize -gt 1MB) "$csharpSize bytes, sha256 $(Hash $csharp), signature $($sig.Status)"

@@ -108,6 +108,13 @@ jobs:
         with:
           name: fairplay-rust-windows-package
           path: out/packaging
+      - name: Reachability of the public C# installer from this runner
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Resolve-DnsName dku.speakupai.uz | Format-Table -AutoSize | Out-String | Write-Host
+          (Invoke-RestMethod https://api.ipify.org) | ForEach-Object { "runner public ip: $_" }
+          curl.exe -sI -m 40 -w "http %{http_code} connect %{time_connect}s\n" https://dku.speakupai.uz/app/windows/FairPlay-Windows-Setup.exe
       - name: Migrate from the public C# install
         shell: pwsh
         run: ./packaging/test-migration.ps1
