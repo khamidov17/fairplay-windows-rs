@@ -28,6 +28,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify byte-exact asset checkout
         run: python -B packaging/test-asset-checkout.py
+      - name: Test native installer acceptance script
+        shell: pwsh
+        run: ./packaging/test-update-script.ps1
       - name: Prepare stable Rust
         shell: pwsh
         run: |

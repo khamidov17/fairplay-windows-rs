@@ -331,6 +331,7 @@ fn real_host_drives_webview_start_navigation_home_and_parked_reuse() {
     let server = std::thread::spawn(move || {
         while !server_stop.load(Ordering::Acquire) {
             if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                 let _ = stream.read(&mut [0; 4096]);

@@ -225,6 +225,22 @@ pub fn install(
     request: &InstallRequest<'_>,
     services: &mut InstallServices<'_>,
 ) -> Result<Installed> {
+    let mut phase = "preflight";
+    install_inner(layout, request, services, &mut phase).map_err(|error| match error {
+        UpdateError::Io(error) => UpdateError::Io(std::io::Error::new(
+            error.kind(),
+            format!("setup {phase}: {error}"),
+        )),
+        other => other,
+    })
+}
+
+fn install_inner(
+    layout: &Layout,
+    request: &InstallRequest<'_>,
+    services: &mut InstallServices<'_>,
+    phase: &mut &'static str,
+) -> Result<Installed> {
     refuse_pending_update(layout)?;
     refuse_saved_native_registry(services.registry)?;
     services
@@ -232,15 +248,23 @@ pub fn install(
         .context()
         .may_install()
         .map_err(UpdateError::Refused)?;
+    *phase = "protect installation root";
+    let root_existed = apply::directory_present(&layout.root())?;
     #[cfg(windows)]
     let _root = crate::win::secure_dir::InstallRootGuard::acquire(&layout.root())?;
+    *phase = "recover prior setup";
     crate::setup_transaction::recover(layout, services.registry, services.sleeper)?;
+    *phase = "inspect payload and prior installation";
     let info = payload::read_info(request.payload)?;
     let version = info.version.clone();
     if !crate::paths::valid_version_component(&version) || !is_newer(&version, "0.0.0") {
         return Err(UpdateError::Install("payload version is invalid"));
     }
-    let previous_kind = detect_install(layout);
+    let previous_kind = if root_existed {
+        detect_install(layout)
+    } else {
+        InstallKind::None
+    };
     if let Some(installed) = read_installed_version(layout)
         && is_newer(&installed, &version)
     {
@@ -261,6 +285,7 @@ pub fn install(
         registry_plan::RegistrySnapshot::capture(&registration, services.registry)?;
 
     // 1. Unpack into the private staging folder and hash-verify before anything is replaced.
+    *phase = "create staging directory";
     services.dirs.create_private(&layout.staging())?;
     let version_dir = layout.staged(&version);
     remove_dir_all_if_exists(&version_dir)?;
@@ -270,6 +295,7 @@ pub fn install(
     let mut prior_files = Some(prior_files);
     let mut prior_registry = Some(prior_registry);
     let placed = (|| -> Result<()> {
+        *phase = "extract payload";
         let manifest: Manifest = extract(
             Cursor::new(request.payload),
             Source::Payload,
@@ -279,6 +305,7 @@ pub fn install(
             },
             &app,
         )?;
+        *phase = "verify extracted payload";
         verify_tree(&app, &manifest)?;
         refuse_saved_native_registry(services.registry)?;
         services
@@ -287,8 +314,10 @@ pub fn install(
             .may_install()
             .map_err(UpdateError::Refused)?;
         // 2. Place it: current -> previous, staged -> current (or just staged -> current on a fresh install).
+        *phase = "prepare placement";
         services.dirs.create_private(&layout.root())?;
         remove_dir_all_if_exists(&layout.previous())?;
+        *phase = "record setup transaction";
         transaction = Some(crate::setup_transaction::Transaction::install(
             layout,
             manifest,
@@ -301,6 +330,7 @@ pub fn install(
                 .take()
                 .ok_or(UpdateError::Install("missing registry snapshot"))?,
         )?);
+        *phase = "place payload";
         if had_current {
             apply::swap(layout, &version, services.sleeper)
         } else {
@@ -320,6 +350,7 @@ pub fn install(
 
     // 3. Registration. A failure from here on restores the old folder (or removes the fresh one).
     let result = (|| -> Result<()> {
+        *phase = "write uninstaller";
         write_atomic(&layout.uninstaller(), request.stub)?;
         let reg = registry_plan::install_plan(
             layout,
@@ -329,7 +360,9 @@ pub fn install(
                 estimated_size_kb: dir_size_kb(&layout.current()),
             },
         )?;
+        *phase = "register installation";
         registry_plan::apply(&reg, services.registry)?;
+        *phase = "create shortcuts";
         services.shortcuts.create(
             &layout.start_menu_shortcut(),
             &layout.main_exe(),
@@ -346,6 +379,7 @@ pub fn install(
                 PRODUCT_NAME,
             )?;
         }
+        *phase = "write install record";
         let record = serde_json::to_vec(&InstallRecord {
             version: version.clone(),
             installed_unix: request.now_unix,
@@ -358,6 +392,7 @@ pub fn install(
         crate::setup_transaction::recover(layout, services.registry, services.sleeper)?;
         return Err(error);
     }
+    *phase = "finalize setup";
     let finalized = (|| -> Result<()> {
         if previous_kind == InstallKind::Velopack {
             migration::write_record(layout, &version, &data_before)?;
@@ -378,6 +413,7 @@ pub fn install(
         crate::setup_transaction::recover(layout, services.registry, services.sleeper)?;
         return Err(error);
     }
+    *phase = "clean committed setup";
     crate::setup_transaction::recover(layout, services.registry, services.sleeper)?;
 
     Ok(Installed {

@@ -15,6 +15,8 @@ pub mod apply;
 pub mod cache;
 pub mod check;
 #[cfg(any(windows, test))]
+mod child_wait;
+#[cfg(any(windows, test))]
 mod command_line;
 pub mod decision;
 pub mod development_feed;

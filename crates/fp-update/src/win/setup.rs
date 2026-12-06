@@ -110,17 +110,23 @@ fn environment_failure(args: &[String], messages: &dyn Messages) -> i32 {
 }
 
 fn log(layout: &Layout, line: &str) {
-    let dir = layout.data_dir().join("logs");
-    if fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("setup.log"))
-    {
-        let _ = writeln!(file, "{} {line}", yyyymmdd(unix_now()));
-    }
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    };
+    let path = layout.data_dir().join("logs").join("setup.log");
+    let _ = (|| -> std::io::Result<()> {
+        let _parents = super::secure_dir::InstallRootGuard::hold_parents(&path)?;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .access_mode(FILE_APPEND_DATA | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        super::secure_dir::validate_single_file_handle(&file)?;
+        writeln!(file, "{} {line}", yyyymmdd(unix_now()))
+    })();
 }
 
 pub fn run_with(env: &mut SetupEnv, args: &[String]) -> i32 {
@@ -227,6 +233,7 @@ fn ensure_webview2(env: &SetupEnv, installed: &Installed) -> bool {
             let ok = (|| -> std::io::Result<bool> {
                 let _parents = super::secure_dir::InstallRootGuard::hold_parents(&folder)?;
                 fs::create_dir(&folder)?;
+                let mut cleanup = true;
                 let result = (|| {
                     let _folder = super::secure_dir::InstallRootGuard::acquire(&folder)?;
                     let exe = folder.join(BOOTSTRAPPER_FILE);
@@ -242,20 +249,21 @@ fn ensure_webview2(env: &SetupEnv, installed: &Installed) -> bool {
                         .creation_flags(CREATE_NO_WINDOW)
                         .spawn()?;
                     let started = Instant::now();
-                    loop {
-                        if child.try_wait()?.is_some() {
-                            break;
-                        }
-                        if started.elapsed() > BOOTSTRAPPER_WAIT {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(500));
+                    let outcome = crate::child_wait::wait(
+                        &mut child,
+                        BOOTSTRAPPER_WAIT,
+                        || started.elapsed(),
+                        std::thread::sleep,
+                    );
+                    cleanup = outcome != crate::child_wait::Outcome::Unconfirmed;
+                    if outcome != crate::child_wait::Outcome::Completed {
+                        return Ok(false);
                     }
                     Ok(webview2::runtime_version(env.hives.as_ref()).is_some())
                 })();
-                let _ = fs::remove_dir_all(&folder);
+                if cleanup {
+                    let _ = fs::remove_dir_all(&folder);
+                }
                 result
             })()
             .unwrap_or(false);
@@ -295,7 +303,7 @@ fn begin_uninstall(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
         let copy = env
             .temp
             .join(format!("FairPlay-Uninstall-{}.exe", std::process::id()));
-        fs::copy(&env.me, &copy)?;
+        let _parents = copy_uninstaller(&env.me, &copy)?;
         let mut command = Command::new(&copy);
         command
             .args([
@@ -309,29 +317,71 @@ fn begin_uninstall(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
             // keep the final report (success or error) visible
             command.args(["--silent"]);
         }
-        command.spawn()?;
+        if let Err(error) = command.spawn() {
+            let _ = fs::remove_file(&copy);
+            return Err(error.into());
+        }
         return Ok(());
     }
     do_uninstall(env, parsed)
 }
 
+fn copy_uninstaller(
+    source: &Path,
+    target: &Path,
+) -> std::io::Result<super::secure_dir::InstallRootGuard> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    let parents = super::secure_dir::InstallRootGuard::hold_parents(target)?;
+    let mut source = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(source)?;
+    super::secure_dir::validate_single_file_handle(&source)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    let result = std::io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = result {
+        let _ = fs::remove_file(target);
+        return Err(error);
+    }
+    Ok(parents)
+}
+
 fn finish_uninstall(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
-    if parsed.wait_pid != 0 {
-        use crate::apply::ParentWaiter;
-        WinWaiter.wait_exit(parsed.wait_pid, Duration::from_secs(30));
+    finish_uninstall_with_waiter(env, parsed, &WinWaiter)
+}
+
+fn finish_uninstall_with_waiter(
+    env: &mut SetupEnv,
+    parsed: &SetupArgs,
+    waiter: &dyn crate::apply::ParentWaiter,
+) -> Result<()> {
+    if parsed.wait_pid != 0 && !waiter.wait_exit(parsed.wait_pid, Duration::from_secs(30)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "uninstall parent did not exit",
+        )
+        .into());
     }
     let result = do_uninstall(env, parsed);
     if result.is_ok() {
-        // this copy is in %TEMP%: remove it once it has exited
-        let me = env.me.display().to_string();
-        let _ = Command::new("cmd.exe")
-            .raw_arg(format!(
-                "/S /C \"ping -n 3 127.0.0.1 >nul & del /F /Q \"{me}\"\""
-            ))
-            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-            .spawn();
+        let _ = deferred_delete_command(&env.me).spawn();
     }
     result
+}
+
+fn deferred_delete_command(path: &Path) -> Command {
+    let mut command = Command::new("cmd.exe");
+    command
+        .env("FAIRPLAY_UNINSTALL_DELETE_PATH", path)
+        .raw_arg(r#"/D /V:OFF /S /C "ping -n 3 127.0.0.1 >nul & del /F /Q "%FAIRPLAY_UNINSTALL_DELETE_PATH%"""#)
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    command
 }
 
 fn do_uninstall(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
@@ -588,6 +638,154 @@ mod tests {
             assert_eq!(run_with(&mut env, &["--quiet".into()]), 0);
             assert!(messages.0.borrow().is_empty());
             env.registry.delete_prefix().unwrap();
+            fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[test]
+    fn deferred_uninstall_cleanup_preserves_literal_percent_and_shell_characters() {
+        let base = scratch("uninstall-literal-path");
+        let literal = base.join("%FAIRPLAY_CLEANUP_TEST% & !literal");
+        let expanded = base.join("expanded & !literal");
+        fs::create_dir(&literal).unwrap();
+        fs::create_dir(&expanded).unwrap();
+        let copy = literal.join("copy.exe");
+        let other = expanded.join("copy.exe");
+        fs::write(&copy, b"remove owned copy").unwrap();
+        fs::write(&other, b"keep unrelated file").unwrap();
+        let mut command = deferred_delete_command(&copy);
+        command.env("FAIRPLAY_CLEANUP_TEST", "expanded");
+        assert!(command.status().unwrap().success());
+        assert!(!copy.exists());
+        assert_eq!(fs::read(other).unwrap(), b"keep unrelated file");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn uninstall_copy_preserves_occupied_targets_and_redirected_parents() {
+        let base = scratch("uninstall-copy");
+        let source = base.join("source");
+        let original = base.join("original");
+        fs::write(&source, b"uninstaller").unwrap();
+        fs::write(&original, b"keep").unwrap();
+        let target = base.join("temp/copy.exe");
+        fs::create_dir(target.parent().unwrap()).unwrap();
+        fs::hard_link(&original, &target).unwrap();
+        assert!(copy_uninstaller(&source, &target).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"keep");
+        fs::remove_file(&target).unwrap();
+        fs::remove_dir(target.parent().unwrap()).unwrap();
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        crate::testutil::directory_link(&outside, target.parent().unwrap());
+        assert!(copy_uninstaller(&source, &target).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        crate::testutil::remove_directory_link(target.parent().unwrap());
+        let guard = copy_uninstaller(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"uninstaller");
+        drop(guard);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn uninstall_finish_refuses_unconfirmed_parent_before_mutation() {
+        struct Running;
+        impl crate::apply::ParentWaiter for Running {
+            fn wait_exit(&self, pid: u32, timeout: Duration) -> bool {
+                assert_eq!(pid, 42);
+                assert_eq!(timeout, Duration::from_secs(30));
+                false
+            }
+        }
+        let base = scratch("uninstall-parent");
+        let mut env = env_in(
+            &base,
+            base.join("copy.exe"),
+            Box::new(HasWebView),
+            Recorder::default(),
+        );
+        fs::create_dir_all(env.layout.current()).unwrap();
+        fs::write(env.layout.main_exe(), b"keep installation").unwrap();
+        let args = setup_args::parse(&[
+            "--uninstall-finish".into(),
+            "--quiet".into(),
+            "--wait-pid".into(),
+            "42".into(),
+        ]);
+        assert!(finish_uninstall_with_waiter(&mut env, &args, &Running).is_err());
+        assert_eq!(
+            fs::read(env.layout.main_exe()).unwrap(),
+            b"keep installation"
+        );
+        assert!(!env.layout.data_dir().exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn setup_logging_appends_without_replacing_prior_records() {
+        let base = scratch("log-append");
+        let env = env_in(
+            &base,
+            base.join("missing"),
+            Box::new(HasWebView),
+            Recorder::default(),
+        );
+        log(&env.layout, "first record");
+        log(&env.layout, "second record");
+        let text = fs::read_to_string(env.layout.data_dir().join("logs/setup.log")).unwrap();
+        assert!(text.contains("first record\n"));
+        assert!(text.ends_with("second record\n"));
+        assert_eq!(text.lines().count(), 2);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn setup_failure_logging_preserves_hardlinked_target() {
+        let base = scratch("log-hardlink");
+        let messages = Recorder::default();
+        let mut env = env_in(
+            &base,
+            base.join("missing"),
+            Box::new(HasWebView),
+            messages.clone(),
+        );
+        let logs = env.layout.data_dir().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let original = base.join("original");
+        fs::write(&original, b"keep").unwrap();
+        fs::hard_link(&original, logs.join("setup.log")).unwrap();
+        assert_eq!(run_with(&mut env, &["--quiet".into()]), 1);
+        assert!(messages.0.borrow().is_empty());
+        assert_eq!(fs::read(original).unwrap(), b"keep");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn setup_failure_logging_preserves_redirected_parent() {
+        for redirected_data in [false, true] {
+            let base = scratch("log-junction");
+            let messages = Recorder::default();
+            let mut env = env_in(
+                &base,
+                base.join("missing"),
+                Box::new(HasWebView),
+                messages.clone(),
+            );
+            let link = if redirected_data {
+                env.layout.data_dir()
+            } else {
+                env.layout.data_dir().join("logs")
+            };
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let original = base.join("original");
+            fs::create_dir(&original).unwrap();
+            fs::write(original.join("keep"), b"keep").unwrap();
+            crate::testutil::directory_link(&original, &link);
+            assert_eq!(run_with(&mut env, &["--quiet".into()]), 1);
+            assert!(messages.0.borrow().is_empty());
+            assert_eq!(fs::read(original.join("keep")).unwrap(), b"keep");
+            assert_eq!(fs::read_dir(&original).unwrap().count(), 1);
+            crate::testutil::remove_directory_link(&link);
             fs::remove_dir_all(base).unwrap();
         }
     }

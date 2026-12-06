@@ -2908,7 +2908,7 @@ impl Shell {
         let Some(pane) = view.main_pane() else { return };
         let weak = Rc::downgrade(self);
         pane.eval(
-            "JSON.stringify({inputs:document.querySelectorAll('input').length,links:[].map.call(document.querySelectorAll('.quiet'),function(b){return b.textContent}),test:document.getElementById('test').textContent,cont:document.getElementById('continue').textContent,placeholder:document.getElementById('q').placeholder,honesty:document.getElementById('honesty').textContent})",
+            "JSON.stringify({inputs:document.querySelectorAll('input').length,links:[].map.call(document.querySelectorAll('.quiet'),function(b){return b.textContent.trim()}),test:document.getElementById('test').textContent.trim(),cont:document.getElementById('continue').textContent.trim(),placeholder:document.getElementById('q').placeholder,honesty:document.getElementById('honesty').textContent})",
             Box::new(move |result| {
                 let Some(shell) = weak.upgrade() else { return };
                 let inner: String = serde_json::from_str(&result).unwrap_or_default();

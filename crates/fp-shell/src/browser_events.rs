@@ -238,3 +238,44 @@ mod certificate_tests {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfTestFailure {
+    Engine,
+    Lifecycle,
+    FallbackProfile,
+    Profile,
+}
+
+impl SelfTestFailure {
+    pub fn exit_code(self, self_test: bool) -> i32 {
+        if !self_test {
+            return 1;
+        }
+        match self {
+            Self::Engine => 20,
+            Self::Lifecycle => 21,
+            Self::FallbackProfile => 22,
+            Self::Profile => 23,
+        }
+    }
+}
+
+#[cfg(test)]
+mod self_test_failure_tests {
+    use super::SelfTestFailure;
+
+    #[test]
+    fn self_test_failures_identify_phase_without_changing_normal_app_failure() {
+        for (failure, expected) in [
+            (SelfTestFailure::Engine, 20),
+            (SelfTestFailure::Lifecycle, 21),
+            (SelfTestFailure::FallbackProfile, 22),
+            (SelfTestFailure::Profile, 23),
+        ] {
+            assert_eq!(failure.exit_code(true), expected);
+            assert_eq!(failure.exit_code(false), 1);
+            assert_ne!(failure.exit_code(true), 0);
+        }
+    }
+}

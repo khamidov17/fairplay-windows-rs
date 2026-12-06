@@ -156,6 +156,7 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     let server = std::thread::spawn(move || {
         while !stopped.load(Ordering::Acquire) {
             if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                 let _ = stream.read(&mut [0; 4096]);
@@ -486,6 +487,7 @@ fn default_profile_keeps_offline_answers_across_browser_environment_restart() {
     let server = std::thread::spawn(move || {
         while !stopped.load(Ordering::Acquire) {
             if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                 let _ = stream.read(&mut [0; 4096]);
@@ -1002,7 +1004,7 @@ fn exercise_connect_reference_profiles(shell: &Rc<Shell>, rules: &Rules, origin:
         assert_eq!(
             evaluate(
                 pane,
-                "['insertFromPaste','insertFromDrop','insertFromPasteAsQuotation','deleteByCut','insertFromYank'].every(n=>!document.dispatchEvent(new InputEvent('beforeinput',{inputType:n,bubbles:true,cancelable:true}))) && document.dispatchEvent(new InputEvent('beforeinput',{inputType:'insertText',bubbles:true,cancelable:true}))"
+                "['insertFromPaste','insertFromDrop','insertFromPasteAsQuotation','deleteByCut','insertFromYank'].every(n=>{let e=new InputEvent('beforeinput',{inputType:n,bubbles:true,cancelable:true});Object.defineProperty(e,'inputType',{value:n});return !document.dispatchEvent(e)}) && document.dispatchEvent(new InputEvent('beforeinput',{inputType:'insertText',bubbles:true,cancelable:true}))"
             ),
             true
         );
@@ -1040,7 +1042,7 @@ fn exercise_connect_reference_profiles(shell: &Rc<Shell>, rules: &Rules, origin:
     assert_eq!(
         evaluate(
             &child,
-            "var f=document.getElementById('clipboard-frame'); var d=f.contentDocument; ['contextmenu','copy','cut','paste','dragstart','dragenter','dragover','drop'].every(n=>!d.dispatchEvent(new Event(n,{bubbles:true,cancelable:true}))) && ['copy','cut','paste','insertfrompaste'].every(n=>d.execCommand(n)===false) && ['insertFromPaste','insertFromDrop','insertFromPasteAsQuotation','deleteByCut','insertFromYank'].every(n=>!d.dispatchEvent(new f.contentWindow.InputEvent('beforeinput',{inputType:n,bubbles:true,cancelable:true}))) && Object.getOwnPropertyDescriptor(f.contentWindow.Navigator.prototype,'clipboard').configurable===false"
+            "var f=document.getElementById('clipboard-frame'); var d=f.contentDocument; ['contextmenu','copy','cut','paste','dragstart','dragenter','dragover','drop'].every(n=>!d.dispatchEvent(new Event(n,{bubbles:true,cancelable:true}))) && ['copy','cut','paste','insertfrompaste'].every(n=>d.execCommand(n)===false) && ['insertFromPaste','insertFromDrop','insertFromPasteAsQuotation','deleteByCut','insertFromYank'].every(n=>{let e=new f.contentWindow.InputEvent('beforeinput',{inputType:n,bubbles:true,cancelable:true});Object.defineProperty(e,'inputType',{value:n});return !d.dispatchEvent(e)}) && Object.getOwnPropertyDescriptor(f.contentWindow.Navigator.prototype,'clipboard').configurable===false"
         ),
         true
     );

@@ -2,6 +2,26 @@
 
 STATUS: IN PROGRESS
 
+## Round 16 checkpoint
+
+Inherited round-15 edits were preserved and externally checkpointed as `1dda67d`. Four available runtime slots covered CI/packaging and directory ownership, App/shell flows, independent updater review, and integration/server validation. This team made no Git mutations, pushes, remote service calls or source-sibling writes.
+
+CI advanced from historical package timeout `47684701676` to workspace failure `47685538600` at `ad1f489` (five targets), then package failure **`47686470114` at `1dda67d`**. Quiet native Setup now exits promptly with **Access is denied (Windows error 5)**; only 1/9 package acceptance checks passed. Its failing operation is not yet known. Current installation phase diagnostics, widened failure digest and native fixes require a new Windows run; no CI green claim is made.
+
+Implemented and independently reviewed: directory guards request list access so deny-delete sharing participates in rename protection; protected setup log appends and exclusive uninstaller copies preserve linked/occupied paths; bootstrapper termination is bounded and unconfirmed children retain their files; uninstall refuses a live/unconfirmed parent and safely transports literal-percent cleanup paths. Fresh Windows installations retain their original classification. Setup acceptance waits cover the installer's ten-minute prerequisite allowance, fail immediately on nonzero exit and dispose processes. Connect Exit now shows its actual countdown without granting early leave. Shell smoke fixtures preserve visible-label whitespace semantics, synthetic input types and blocking socket I/O; configuration refusal precedes diagnostic state creation, and check-window tests inject a disclosed screen probe rather than relaunch libtest as the app. Native deletion/preview/selftest diagnostics distinguish unresolved failure phases. The Windows digest now retains up to 56 failures instead of hiding 27 of the observed 39.
+
+Validation: **1,439 native workspace tests pass, zero failed/ignored**, followed by **292 focused shell/updater tests** after final edits, including one additional selftest-code regression. Host and Windows all-target Clippy pass with warnings denied and optional App driver enabled; Windows all-target check, final formatting and diff checks pass. Python tools pass **69 cases**. Copied-real-server HTTP/verified HTTPS suites pass **731 assertions** (493 coordinator/managed plus 119 actual-App per transport); OS/browser/storage are simulated. All **943 source paths** match initial/final hashes. Disk stayed above 2 GiB, about 5.1 GiB at handoff. Exact commands, logs and evidence limits: `docs/validation-round-16.md`.
+
+Component evidence (not full feature acceptance):
+
+- [x] Countdown deadline authority and bounded child termination: portable regressions pass and independent review completed.
+- [x] Bounded diagnostic digest preserving 39 failures and their assertions: ten Python regressions pass.
+- [ ] Windows execution of directory rename protection, setup log/copy/link preservation, parent wait, literal-path cleanup and PowerShell process regressions: compiled/reviewed, not executed locally.
+- [ ] Resolve native setup error 5 using phase-tagged output; actual install/update/health/rollback acceptance remains failed.
+- [ ] Resolve private profile Deleted timeout, hidden-screen selftest and preview readiness using the new diagnostics; native behavior remains unconfirmed.
+
+Remaining gates also include physical lockdown/device/restoration, crash/relaunch and legacy migration, institutional browser/SSO/clipboard/Exit UX, corrected package/download measurements and comparable production RAM. STATUS remains IN PROGRESS.
+
 ## Round 15 checkpoint
 
 Inherited round-14 work was preserved and externally checkpointed as `ad1f489`. This team made no Git mutations, remote calls or source-sibling writes. Startup CI reported pre-x64-fix run `47683438784` at `bed0225`. The report advanced during this round to `47684701676` at `d7e1cca`: packaging reached install/update validation, then native Setup timed out after five minutes. The failed checkpoint used `--silent` (error dialogs remain enabled); the inherited round-14 `--quiet --no-launch` repair addresses that unattended modal path. The supplied log does not identify the underlying setup error. Fresh corrected installer and separate workspace Windows outcomes remain required.
@@ -349,11 +369,11 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md` and supplied full Windows logs. Handoff report is failed package run `47684701676` at `d7e1cca`: first native Setup exceeded five minutes. Verify current `--quiet --no-launch` invocation, inspect retained `update-path-setup.log`/bounded log tail for the actual error, and fix it before new work. Require a separate current workspace test result; packaging is not workspace acceptance.
-2. Preserve round-15 changes and read `docs/validation-round-15.md` and `docs/round-15-{app,ci,review}.md`. Coordinator owns commits/pushes. Check disk and source hashes, serialize Cargo/heavy crypto suites, and use four runtime slots with distinct ownership and independent review.
-3. Execute the new Windows occupied/junction health/bootstrapper regressions and recursive asset/pane shutdown regression. Run the PowerShell script regression, native install/update/apply/rollback and strict dist-profile readiness/memory collection. Cross-compilation here is not Windows runtime proof.
-4. Validate parked queued-challenge refusal, renderer/initialization disposal, delayed generic consent/reconnect, covered release/wipe and private-profile cleanup on actual Windows. Portable/server fixtures simulate browser and OS effects.
-5. Complete physical lockdown/restoration/device, cross-process crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Validate configured `/api/app/update` install/apply/health/rollback; remeasure corrected downloads and comparable production host RAM.
+1. Read `ci/LAST-RUN.md` and full Windows logs. Handoff report is failed package run `47686470114` at `1dda67d`, with Setup exit 1 and Windows error 5. Current phase diagnostics must locate the exact failing operation before changing ACL/sharing semantics. A separate current workspace result is required; the previous workspace run had five failed targets and 27 omitted failures.
+2. Preserve round-16 edits; read `docs/validation-round-16.md` and `docs/round-16-{app,ci,review}.md`. Coordinator owns commits/pushes. Check disk/source hashes, serialize heavy builds, and use four runtime slots with distinct ownership and independent review.
+3. Run the strengthened Windows directory-sharing/rename tests, updater path-preservation and parent-wait tests, literal-percent self-cleanup and PowerShell acceptance regressions. Verify actual installation, feed download, apply, health and rollback. Do not infer Windows execution from cross-compilation.
+4. Inspect private-profile deletion phase/HRESULT/ledger diagnostics and per-hook preview health. Hidden-screen failure codes are 20 engine setup, 21 lifecycle wait, 22 fallback-profile cleanup, 23 private-profile cleanup; other existing refusals remain distinct. Fix actual failing stages while retaining zero-only success and strict ownership/acknowledgment checks.
+5. Complete physical lockdown/restoration/device, cross-process crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Remeasure corrected downloads and comparable production host RAM.
 6. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and fresh Windows CI pass.
 
-Suggested checkpoint groups: parked App authority and real-server regression; updater temporary ownership and parent validation; shell reentrant asset teardown; CI cleanup/quiet diagnostics and consolidated validation records.
+Suggested checkpoint groups: Windows sharing/fixture fixes; updater lifecycle and path ownership; setup acceptance and diagnostics; Connect countdown and validation records.

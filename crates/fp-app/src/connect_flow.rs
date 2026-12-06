@@ -595,15 +595,16 @@ impl App {
             button("stay", "Keep working"),
             DialogButton {
                 id: "leave".into(),
-                label: if wait.is_zero() {
-                    "Leave".into()
-                } else {
-                    format!("Leave in {} seconds", wait.as_secs())
-                },
+                label: "Leave".into(),
                 enabled: wait.is_zero(),
             },
         ];
         spec.default_button = Some("stay".into());
+        spec.countdown_seconds = (!wait.is_zero()).then(|| {
+            wait.as_secs()
+                .saturating_add(u64::from(wait.subsec_nanos() != 0))
+                .min(u64::from(u32::MAX)) as u32
+        });
         let id = self.ask(spec, |app, result| {
             app.connect.exit_dialog = None;
             if let Some(timer) = app.connect.confirmation_timer.take() {

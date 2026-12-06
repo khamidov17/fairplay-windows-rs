@@ -222,6 +222,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             while !server_stop.load(Ordering::Acquire) {
                 if let Ok((mut connection, _)) = listener.accept() {
+                    connection.set_nonblocking(false).unwrap();
                     connection
                         .set_read_timeout(Some(Duration::from_secs(1)))
                         .unwrap();
@@ -243,7 +244,15 @@ mod tests {
             }
         });
         let shell = Shell::native_owner(crate::prod::make_brain()).unwrap();
-        let check = Arc::new(WinReadinessCheck::new(config).unwrap());
+        let check = Arc::new(
+            WinReadinessCheck::with_screen_probe(config, |_| {
+                Some((
+                    false,
+                    "Synthetic screen probe for the native check-window fixture".into(),
+                ))
+            })
+            .unwrap(),
+        );
         let window = Rc::new(CheckWindow {
             shell,
             check,

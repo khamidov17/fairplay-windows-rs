@@ -200,7 +200,13 @@ pub fn run_self_test(args: &[String]) -> i32 {
         if available.is_err() {
             return 3;
         }
-        let result = crate::prod::execute_self_test().unwrap_or(1);
+        let result = crate::prod::execute_self_test().unwrap_or_else(|error| {
+            eprintln!(
+                "Screen-check engine failed: HRESULT 0x{:08x}",
+                error.code().0 as u32
+            );
+            crate::browser_events::SelfTestFailure::Engine.exit_code(true)
+        });
         if result == 0 && unsafe { SetEvent(event) }.is_err() {
             return 1;
         }

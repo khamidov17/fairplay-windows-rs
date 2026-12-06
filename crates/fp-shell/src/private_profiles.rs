@@ -183,6 +183,10 @@ impl Deletion {
         let Some(profile) = profile.filter(|_| {
             owned_name(&deletion.name) && deletion.ledger.names.borrow().contains(&deletion.name)
         }) else {
+            crate::diagnostics::write(
+                "webview",
+                "private profile deletion refused: profile interface or owned ledger identity unavailable",
+            );
             deletion.finish(false);
             return deletion;
         };
@@ -192,15 +196,25 @@ impl Deletion {
             profile.add_Deleted(
                 &ProfileDeletedEventHandler::create(Box::new(move |_, _| {
                     if let Some(deletion) = weak.upgrade() {
-                        let saved = deletion.ledger.retire(&deletion.name).is_ok();
-                        deletion.finish(saved);
+                        let retired = deletion.ledger.retire(&deletion.name);
+                        if let Err(error) = &retired {
+                            crate::diagnostics::write("webview", &format!("private profile deletion acknowledged but ledger retirement failed: {:?}, OS code {:?}", error.kind(), error.raw_os_error()));
+                        }
+                        deletion.finish(retired.is_ok());
                     }
                     Ok(())
                 })),
                 &mut token,
             )
         };
-        if subscribed.is_err() {
+        if let Err(error) = subscribed {
+            crate::diagnostics::write(
+                "webview",
+                &format!(
+                    "private profile Deleted subscription failed: HRESULT 0x{:08x}",
+                    error.code().0 as u32
+                ),
+            );
             deletion.finish(false);
             return deletion;
         }
@@ -216,7 +230,14 @@ impl Deletion {
                 },
             )))
         };
-        if clear.is_err() {
+        if let Err(error) = clear {
+            crate::diagnostics::write(
+                "webview",
+                &format!(
+                    "private profile data clear could not start: HRESULT 0x{:08x}",
+                    error.code().0 as u32
+                ),
+            );
             deletion.request_delete();
         }
         deletion
@@ -227,8 +248,19 @@ impl Deletion {
             return;
         }
         let profile = self.profile.borrow().clone();
-        if profile.is_none_or(|profile| unsafe { profile.Delete().is_err() }) {
-            self.finish(false);
+        match profile.map(|profile| unsafe { profile.Delete() }) {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                crate::diagnostics::write(
+                    "webview",
+                    &format!(
+                        "private profile Delete failed: HRESULT 0x{:08x}",
+                        error.code().0 as u32
+                    ),
+                );
+                self.finish(false);
+            }
+            None => self.finish(false),
         }
     }
 
@@ -255,6 +287,14 @@ impl Deletion {
 
     pub fn poll(&self) -> bool {
         if self.result.get().is_none() && Instant::now() >= self.deadline {
+            crate::diagnostics::write(
+                "webview",
+                if self.delete_requested.get() {
+                    "private profile deletion timed out waiting for Deleted acknowledgement"
+                } else {
+                    "private profile deletion timed out waiting for data clear completion"
+                },
+            );
             self.finish(false);
         }
         self.result.get().is_some()

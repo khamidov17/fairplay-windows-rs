@@ -14,9 +14,9 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
-    WRITE_DAC,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FileDispositionInfo, GetFileInformationByHandle,
+    SetFileInformationByHandle, WRITE_DAC,
 };
 use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
@@ -70,6 +70,9 @@ fn open_owned_path(
     secure: bool,
 ) -> io::Result<File> {
     let mut access = FILE_READ_ATTRIBUTES.0;
+    if directory {
+        access |= FILE_LIST_DIRECTORY.0;
+    }
     if removable {
         access |= DELETE.0;
     }
@@ -715,6 +718,24 @@ mod tests {
             b"private cookie"
         );
         assert!(sweep_legacy(&app_root, LegacyKind::CSharp, &mut budget, &mut report).is_err());
+        root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn held_profile_ancestors_cannot_be_renamed_while_children_are_live() {
+        let mut root = Profile::new().unwrap();
+        let ancestor = root.path().join("parent");
+        let mut child = Profile::persistent_at(ancestor.join("webview")).unwrap();
+        let replacement = ancestor.with_extension("moved");
+        assert!(std::fs::rename(&ancestor, &replacement).is_err());
+        std::fs::write(child.path().join("saved"), b"offline answers").unwrap();
+        child.cleanup(true).unwrap();
+        drop(child);
+        std::fs::rename(&ancestor, &replacement).unwrap();
+        assert_eq!(
+            std::fs::read(replacement.join("webview/saved")).unwrap(),
+            b"offline answers"
+        );
         root.cleanup(true).unwrap();
     }
 

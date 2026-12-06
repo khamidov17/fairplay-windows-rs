@@ -30,6 +30,65 @@ $diagnosticFunctions = @($ast.FindAll({ param($node)
 if ($diagnosticFunctions.Count -ne 1) { throw "Expected exactly one setup diagnostic function." }
 . ([scriptblock]::Create($diagnosticFunctions[0].Extent.Text))
 
+$setupFunctions = @($ast.FindAll({ param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Invoke-Setup"
+}, $true))
+if ($setupFunctions.Count -ne 1) { throw "Expected exactly one setup invocation function." }
+. ([scriptblock]::Create($setupFunctions[0].Extent.Text))
+function Start-Process {
+    param($FilePath, $ArgumentList, [switch]$PassThru)
+    if ($FilePath -ne "fixture.exe" -or -not $PassThru) { throw "Unexpected setup process invocation." }
+    return $script:fixtureSetup
+}
+$installAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "test-install-ci.ps1"), [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { throw "Install script did not parse." }
+$installFunctions = @($installAst.FindAll({ param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Run-Setup"
+}, $true))
+if ($installFunctions.Count -ne 1) { throw "Expected exactly one install invocation function." }
+. ([scriptblock]::Create($installFunctions[0].Extent.Text))
+$setup = "fixture.exe"
+foreach ($invoker in @("Invoke-Setup", "Run-Setup")) {
+    foreach ($case in @(
+        @{ ExitCode = 0; Finished = $true; Error = "" },
+        @{ ExitCode = 1; Finished = $true; Error = "Setup returned exit code 1." },
+        @{ ExitCode = 2; Finished = $true; Error = "Setup returned exit code 2." },
+        @{ ExitCode = 0; Finished = $false; Error = "Setup did not finish in 12 minutes." }
+    )) {
+        $script:fixtureSetup = [pscustomobject]@{ ExitCode = $case.ExitCode; Finished = $case.Finished; Killed = $false; Disposed = $false }
+        $script:fixtureSetup | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+            param($milliseconds)
+            if ($milliseconds -ne 720000) { throw "Incorrect setup deadline." }
+            return $this.Finished
+        }
+        $script:fixtureSetup | Add-Member -MemberType ScriptMethod -Name Kill -Value { param($entireProcessTree)
+            if (-not $entireProcessTree) { throw "Setup timeout must terminate its process tree." }
+            $this.Killed = $true
+        }
+        $script:fixtureSetup | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed = $true }
+        $expected = $case.Error
+        if ($invoker -eq "Run-Setup") {
+            if (-not $case.Finished) { $expected = "Installer exceeded the twelve-minute test deadline." }
+            elseif ($case.ExitCode -ne 0) { $expected = "Installer returned $($case.ExitCode)." }
+        }
+        $failure = ""
+        try {
+            if ($invoker -eq "Invoke-Setup") {
+                $code = Invoke-Setup "fixture.exe" @("--quiet", "--no-launch")
+                if ($code -ne 0) { throw "Invalid successful setup code." }
+            } else {
+                Run-Setup @("--quiet", "--no-launch")
+            }
+        } catch {
+            $failure = $_.Exception.Message
+        }
+        if ($failure -ne $expected) { throw "Setup failure was not preserved: '$failure'." }
+        if ($script:fixtureSetup.Killed -eq $case.Finished -or -not $script:fixtureSetup.Disposed) {
+            throw "Setup process cleanup did not match its completion state."
+        }
+    }
+}
+
 function Get-Process {
     param($ErrorAction)
     return $script:fixtureProcesses

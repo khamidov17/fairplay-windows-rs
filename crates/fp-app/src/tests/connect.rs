@@ -337,6 +337,36 @@ fn exit_confirmation_waits_and_rechecks_progress_when_the_button_is_pressed() {
 }
 
 #[test]
+fn exit_countdown_is_visible_without_authorizing_leave_before_its_deadline() {
+    let (mut rig, _, _) = running(PAGE);
+    exit(&mut rig);
+    let spec = &rig.dialogs.front().unwrap().1;
+    assert_eq!(spec.countdown_seconds, Some(10));
+    assert_eq!(spec.default_button.as_deref(), Some("stay"));
+    let leave = spec
+        .buttons
+        .iter()
+        .find(|button| button.id == "leave")
+        .unwrap();
+    assert_eq!(leave.label, "Leave");
+    assert!(!leave.enabled);
+    rig.advance(Duration::from_secs(9), 1);
+    assert!(rig.net.seen_to("/leave").is_empty());
+    assert!(rig.lock.is_locked());
+    rig.advance(Duration::from_secs(1), 1);
+    let spec = &rig.dialogs.front().unwrap().1;
+    assert_eq!(spec.countdown_seconds, None);
+    assert!(
+        spec.buttons
+            .iter()
+            .any(|button| button.id == "leave" && button.enabled)
+    );
+    rig.answer("leave");
+    assert_eq!(rig.net.seen_to("/leave").len(), 1);
+    assert!(!rig.lock.is_locked());
+}
+
+#[test]
 fn an_early_leave_button_cannot_skip_the_ten_second_wait() {
     let (mut rig, _, _) = running(PAGE);
     exit(&mut rig);

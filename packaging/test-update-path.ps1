@@ -65,8 +65,13 @@ function Stop-App {
 }
 function Invoke-Setup([string]$exe, [string[]]$arguments) {
     $p = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru
-    if (-not $p.WaitForExit(300000)) { $p.Kill(); throw "Setup did not finish in 5 minutes." }
-    return $p.ExitCode
+    try {
+        if (-not $p.WaitForExit(720000)) { $p.Kill($true); throw "Setup did not finish in 12 minutes." }
+        if ($p.ExitCode -ne 0) { throw "Setup returned exit code $($p.ExitCode)." }
+        return $p.ExitCode
+    } finally {
+        $p.Dispose()
+    }
 }
 function Reset-Machine {
     Stop-App

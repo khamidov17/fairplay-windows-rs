@@ -36,15 +36,20 @@ def summarize(log):
     grouped = {}
     for failure in failures:
         grouped.setdefault(failure[0], []).append(failure)
-    selected = [items[0] for items in grouped.values()][:32]
-    for items in grouped.values():
-        for failure in items[1:]:
-            if len(selected) >= max(12, min(len(grouped), 32)):
-                break
-            selected.append(failure)
-    detail_limit = min(12, max(0, 180 // max(len(selected), 1) - 2))
+    selected = []
+    depth = 0
+    while len(selected) < min(len(failures), 56):
+        for items in grouped.values():
+            if depth < len(items) and len(selected) < 56:
+                selected.append(items[depth])
+        depth += 1
     for target, title, details, _ in selected:
-        output.extend([target[:1000], title[:1000], *details[:detail_limit]])
+        useful = []
+        for detail in details:
+            if detail == "stack backtrace:":
+                break
+            useful.append(detail)
+        output.extend([target[:1000], title[:1000], " | ".join(useful)[:1000]])
     if len(failures) > len(selected):
         output.append(f"{len(failures) - len(selected)} additional failures are in the full log.")
     for target, error in dict.fromkeys(errors[-12:]):

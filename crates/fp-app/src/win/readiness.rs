@@ -13,16 +13,25 @@ pub struct WinReadinessCheck {
     system: WinSystem,
     transport: WinTransport,
     stopped: AtomicBool,
+    screen_probe: fn(&dyn SystemHost) -> Option<(bool, String)>,
 }
 
 impl WinReadinessCheck {
     pub fn new(config: Arc<AppConfig>) -> Result<Self, String> {
+        Self::with_screen_probe(config, |system| system.exam_screen_test())
+    }
+
+    pub fn with_screen_probe(
+        config: Arc<AppConfig>,
+        screen_probe: fn(&dyn SystemHost) -> Option<(bool, String)>,
+    ) -> Result<Self, String> {
         let transport = WinTransport::new(&config).map_err(|error| error.to_string())?;
         Ok(Self {
             config,
             system: WinSystem::new(),
             transport,
             stopped: AtomicBool::new(false),
+            screen_probe,
         })
     }
 
@@ -47,7 +56,7 @@ impl WinReadinessCheck {
             .as_deref(),
         );
         let screen = if separate {
-            self.system.exam_screen_test()
+            (self.screen_probe)(&self.system)
         } else {
             None
         };

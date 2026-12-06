@@ -10,10 +10,10 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, GetFileInformationByHandle,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
-    WRITE_DAC,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
+    GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    SetFileInformationByHandle, WRITE_DAC,
 };
 
 pub const MAX_STATE_BYTES: usize = 1024 * 1024;
@@ -34,7 +34,7 @@ fn invalid() -> io::Error {
 fn hold_directory(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .access_mode(FILE_READ_ATTRIBUTES)
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
@@ -343,6 +343,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn directory_guards_block_root_and_ancestor_rename_until_operation_finishes() {
+        let fixture = Fixture::new();
+        let ancestor = fixture.0.join("parent");
+        let root = ancestor.join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        let files = StateFiles::new(root.clone());
+        let held = files.directories().unwrap();
+        assert!(std::fs::rename(&root, ancestor.join("moved-state")).is_err());
+        assert!(std::fs::rename(&ancestor, fixture.0.join("moved-parent")).is_err());
+        files.write("locked.marker", b"owned").unwrap();
+        assert_eq!(files.read("locked.marker").unwrap().unwrap(), b"owned");
+        drop(held);
+        let moved = fixture.0.join("moved-parent");
+        std::fs::rename(&ancestor, &moved).unwrap();
+        assert_eq!(
+            std::fs::read(moved.join("state/locked.marker")).unwrap(),
+            b"owned"
+        );
     }
 
     #[test]

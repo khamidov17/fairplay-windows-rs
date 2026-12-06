@@ -466,13 +466,18 @@ impl State {
             if self.model.borrow().reason() == Some(EndReason::Error) && !healthy {
                 failure(
                     "native probe readiness/health failed",
-                    (
-                        self.ready.get(),
-                        self.hooks
-                            .borrow()
-                            .as_ref()
-                            .and_then(|hooks| hooks.keyboard.fault()),
-                    ),
+                    self.hooks.borrow().as_ref().map(|hooks| {
+                        format!(
+                            "ready={} elapsed_ms={} keyboard_healthy={} keyboard_fault={:?} mouse_healthy={} mouse_installed={} mouse_failed={}",
+                            self.ready.get(),
+                            now.as_millis(),
+                            hooks.keyboard.is_healthy(),
+                            hooks.keyboard.fault(),
+                            hooks.mouse.is_healthy(),
+                            hooks.mouse.is_installed(),
+                            hooks.mouse.has_failed(),
+                        )
+                    }),
                 );
             }
             self.cleanup();

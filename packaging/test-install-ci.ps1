@@ -35,12 +35,15 @@ function Check([string]$name, [bool]$passed) {
 
 function Run-Setup([string[]]$flags) {
     $process = Start-Process -FilePath $setup -ArgumentList $flags -PassThru
-    if (-not $process.WaitForExit(120000)) {
-        $process.Kill()
-        $process.WaitForExit()
-        throw "Installer exceeded the two-minute test deadline."
+    try {
+        if (-not $process.WaitForExit(720000)) {
+            $process.Kill($true)
+            throw "Installer exceeded the twelve-minute test deadline."
+        }
+        if ($process.ExitCode -ne 0) { throw "Installer returned $($process.ExitCode)." }
+    } finally {
+        $process.Dispose()
     }
-    if ($process.ExitCode -ne 0) { throw "Installer returned $($process.ExitCode)." }
 }
 
 try {

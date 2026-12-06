@@ -23,8 +23,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    WRITE_DAC,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, WRITE_DAC,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -50,14 +50,18 @@ impl InstallRootGuard {
 }
 
 pub(crate) fn validate_single_file(path: &Path) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
     let file = OpenOptions::new()
         .read(true)
         .access_mode(FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
+    validate_single_file_handle(&file)
+}
+
+pub(crate) fn validate_single_file_handle(file: &File) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
         return Err(io::Error::last_os_error());
@@ -77,7 +81,9 @@ pub(crate) fn validate_single_file(path: &Path) -> io::Result<()> {
 fn hold_plain(path: &Path, protect: bool) -> io::Result<File> {
     let handle = OpenOptions::new()
         .read(true)
-        .access_mode(FILE_READ_ATTRIBUTES | if protect { WRITE_DAC } else { 0 })
+        .access_mode(
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | if protect { WRITE_DAC } else { 0 },
+        )
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
@@ -244,6 +250,20 @@ mod tests {
     fn sddl_names_only_the_user_and_system_and_blocks_inheritance() {
         let s = sddl_for("S-1-5-21-1-2-3-1001");
         assert_eq!(s, "D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)");
+    }
+
+    #[test]
+    fn install_guard_blocks_root_rename_but_allows_normal_contents() {
+        let base = crate::testutil::TempDir::new("held-install-root");
+        let root = base.path().join("install");
+        let guard = InstallRootGuard::acquire(&root).unwrap();
+        fs::write(root.join("first"), b"payload").unwrap();
+        fs::rename(root.join("first"), root.join("second")).unwrap();
+        assert!(fs::rename(&root, base.path().join("moved")).is_err());
+        ProtectedDirs.create_private(&root).unwrap();
+        assert_eq!(fs::read(root.join("second")).unwrap(), b"payload");
+        drop(guard);
+        fs::rename(&root, base.path().join("moved")).unwrap();
     }
 
     #[test]

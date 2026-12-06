@@ -47,14 +47,26 @@ test result: FAILED. 0 passed; 1 failed
 
     def test_many_targets_and_crashes_fit_coordinator_tail(self):
         log = ""
-        for target in range(40):
+        for target in range(80):
             log += f"Running target-{target}\n---- failure stdout ----\n"
             log += "panic details\n" * 15
             log += "error: test failed\n"
         result = module.summarize(log)
         self.assertLessEqual(len(result.splitlines()), 210)
         self.assertIn("additional failures are in the full log", result)
-        self.assertIn("Running target-39\nerror: test failed", result)
+        self.assertIn("Running target-79\nerror: test failed", result)
+
+    def test_all_thirty_nine_failures_fit_without_omitting_assertion_details(self):
+        log = ""
+        for target in range(5):
+            log += f"Running target-{target}\n"
+            for case in range(8 if target < 4 else 7):
+                log += f"---- case-{target}-{case} stdout ----\nthread panicked at file.rs:{case}\nassertion failed\nleft: false\nright: true\nstack backtrace:\nframe\n"
+        result = module.summarize(log)
+        self.assertEqual(result.count("---- case-"), 39)
+        self.assertEqual(result.count("left: false | right: true"), 39)
+        self.assertNotIn("additional failures", result)
+        self.assertLessEqual(len(result.splitlines()), 210)
 
     def test_crash_without_libtest_summary_is_retained(self):
         result = module.summarize("error: test failed, to rerun pass `-p fp-shell --lib`\nprocess didn't exit successfully: shell.exe (exit code: 0xc0000005)")
@@ -87,10 +99,10 @@ test result: FAILED. 0 passed; 1 failed
 
     def test_diagnostics_are_bounded(self):
         case = "---- failure stdout ----\n" + ("x" * 2000 + "\n") * 100
-        result = module.summarize(case * 20)
+        result = module.summarize(case * 80)
         self.assertLessEqual(len(result.splitlines()), 210)
         self.assertLessEqual(max(map(len, result.splitlines())), 1000)
-        self.assertIn("8 additional failures", result)
+        self.assertIn("24 additional failures", result)
 
     def test_missing_diagnostics_do_not_claim_success(self):
         self.assertIn("consult the Cargo exit status", module.summarize("running 0 tests"))

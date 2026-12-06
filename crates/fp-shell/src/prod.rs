@@ -82,22 +82,19 @@ pub fn run() -> i32 {
         eprintln!("Browser smoke mode is available only in debug builds.");
         return 2;
     }
-    let _diagnostics = if !args.iter().any(|argument| argument.starts_with(SMOKE_FLAG)) {
-        crate::diagnostics::start()
-    } else {
-        None
-    };
     let config = if smoke.is_none() {
         match fp_app::config::AppConfig::load() {
             Ok(config) => Some(Arc::new(config)),
             Err(_) => {
-                crate::diagnostics::write(
-                    "error",
-                    "FairPlay cannot start without valid trusted configuration.",
-                );
+                eprintln!("FairPlay cannot start without valid trusted configuration.");
                 return 2;
             }
         }
+    } else {
+        None
+    };
+    let _diagnostics = if !args.iter().any(|argument| argument.starts_with(SMOKE_FLAG)) {
+        crate::diagnostics::start()
     } else {
         None
     };
@@ -258,6 +255,7 @@ fn execute_mode(
     brain: Box<dyn Brain>,
 ) -> Result<i32> {
     let isolated = mode != RunMode::Normal;
+    let self_test = mode == RunMode::SelfTest;
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let _apartment = Apartment;
     unsafe {
@@ -343,7 +341,7 @@ fn execute_mode(
                     shell.lifecycle_stage()
                 ),
             );
-            result = 1;
+            result = crate::browser_events::SelfTestFailure::Lifecycle.exit_code(self_test);
             break;
         }
         unsafe {
@@ -366,8 +364,8 @@ fn execute_mode(
     if let Some(server) = server.as_mut() {
         server.stop();
     }
-    if !shell.cleanup_fallback_profile(stopped) {
-        result = 1;
+    if !shell.cleanup_fallback_profile(stopped) && (!self_test || result == 0) {
+        result = crate::browser_events::SelfTestFailure::FallbackProfile.exit_code(self_test);
     }
     drop(shell);
     match profile.cleanup(stopped) {
@@ -378,7 +376,9 @@ fn execute_mode(
         }
         Err(_) => {
             eprintln!("The private browser profile could not be safely removed.");
-            result = 1;
+            if !self_test || result == 0 {
+                result = crate::browser_events::SelfTestFailure::Profile.exit_code(self_test);
+            }
         }
     }
     Ok(result)
