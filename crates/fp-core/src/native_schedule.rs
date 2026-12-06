@@ -98,12 +98,7 @@ impl RenewSchedule {
         self.failures
     }
 
-    pub fn next(
-        &mut self,
-        outcome: Outcome,
-        pace: Pace,
-        random: f64,
-    ) -> Result<Duration, Error> {
+    pub fn next(&mut self, outcome: Outcome, pace: Pace, random: f64) -> Result<Duration, Error> {
         let random = unit_random(random)?;
         match outcome {
             Outcome::Success => {
