@@ -862,3 +862,18 @@ fn wipe_ack_before_wipe_request_cannot_shortcut_the_cover_or_clear_recovery_mark
     assert!(leave.wipe_done().contains(&LeaveEffect::Finished));
     assert!(leave.store().load().is_none());
 }
+
+#[test]
+fn server_reach_rejects_clock_reversal_overflow_and_invalid_windows() {
+    let mut reach = ServerReach::new();
+    reach.note(1_000);
+    assert!(!reach.recently(999, REACH_SECONDS));
+    assert!(!reach.recently(i64::MIN, REACH_SECONDS));
+    assert!(reach.recently(31_000, REACH_SECONDS));
+    assert!(!reach.recently(31_001, REACH_SECONDS));
+    for seconds in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(!reach.recently(1_000, seconds));
+    }
+    reach.note(i64::MIN);
+    assert!(!reach.recently(i64::MAX, REACH_SECONDS));
+}

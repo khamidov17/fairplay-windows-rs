@@ -112,7 +112,7 @@ try {
     # 1. The real package.
     $realSetup = Join-Path $repo "$RealPackage/FairPlay-Windows-Setup.exe"
     if (Test-Path -LiteralPath $realSetup) {
-        $code = Invoke-Setup $realSetup @("--silent", "--no-launch")
+        $code = Invoke-Setup $realSetup @("--quiet", "--no-launch")
         Check "real package: setup exit code 0" ($code -eq 0) "exit $code"
         Check "real package: FairPlay.Shell.exe installed" (Test-Path -LiteralPath (Join-Path $root "current/FairPlay.Shell.exe"))
         Check "real package: FairPlay.Watchdog.exe installed" (Test-Path -LiteralPath (Join-Path $root "current/FairPlay.Watchdog.exe"))
@@ -154,7 +154,7 @@ try {
     function Feed([string]$v) { Join-Path $probeRoot "$v/velopack" }
 
     # 3. Update 0.9.1 -> 0.9.2.
-    $code = Invoke-Setup (Join-Path $probeRoot "0.9.1/FairPlay-Windows-Setup.exe") @("--silent", "--no-launch")
+    $code = Invoke-Setup (Join-Path $probeRoot "0.9.1/FairPlay-Windows-Setup.exe") @("--quiet", "--no-launch")
     Check "probe 0.9.1 installs" ($code -eq 0 -and (Installed-Version) -eq "0.9.1") "exit $code, version '$(Installed-Version)'"
     Start-FeedServer (Feed "0.9.2") 18092
     $code = Run-Probe @("--update-once")

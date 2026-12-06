@@ -1,11 +1,14 @@
+[CmdletBinding()]
+param([ValidateSet("release", "dist")][string]$BuildProfile = "release")
+
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 $metadataText = cargo metadata --locked --no-deps --format-version 1
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $metadata = $metadataText | ConvertFrom-Json
-$binary = Join-Path $metadata.target_directory "x86_64-pc-windows-msvc/release/fairplay-shell-development.exe"
-if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Windows release development shell is missing." }
+$binary = Join-Path $metadata.target_directory "x86_64-pc-windows-msvc/$BuildProfile/fairplay-shell-development.exe"
+if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Windows $BuildProfile development shell is missing." }
 $directory = Join-Path $repo "out/validation"
 New-Item -ItemType Directory -Force -Path $directory | Out-Null
 $stdout = Join-Path $directory "idle-shell.stdout.log"
@@ -21,7 +24,8 @@ function Read-MeasurementLog([string]$path) {
 }
 $samples = [System.Collections.Generic.List[object]]::new()
 $report = [ordered]@{
-    scope = "Release development shell with offline smoke document, after verified WebView2 readiness"
+    scope = "Development shell with offline smoke document, after verified WebView2 readiness"
+    build_profile = $BuildProfile
     production_application = $false
     csharp_comparison_measured = $false
     webview2_child_memory_included = $false

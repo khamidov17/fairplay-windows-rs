@@ -22,16 +22,19 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = temp_sibling(path);
+    write_atomic_at(path, bytes, &temp_sibling(path))
+}
+
+fn write_atomic_at(path: &Path, bytes: &[u8], tmp: &Path) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(tmp)?;
     let result = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path)
+        fs::rename(tmp, path)
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
     }
     result
 }
@@ -122,6 +125,35 @@ mod tests {
         write_atomic(&p, b"two").unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"two");
         assert_eq!(fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_write_preserves_preexisting_temporary_file() {
+        let t = TempDir::new("atomic-collision");
+        let path = t.path().join("destination");
+        let tmp = t.path().join("occupied.tmp");
+        fs::write(&path, b"original").unwrap();
+        fs::write(&tmp, b"other writer").unwrap();
+        assert_eq!(
+            write_atomic_at(&path, b"replacement", &tmp)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read(&tmp).unwrap(), b"other writer");
+    }
+
+    #[test]
+    fn atomic_write_removes_owned_temporary_file_after_rename_failure() {
+        let t = TempDir::new("atomic-rename-failure");
+        let path = t.path().join("destination");
+        let tmp = t.path().join("owned.tmp");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), b"original").unwrap();
+        assert!(write_atomic_at(&path, b"replacement", &tmp).is_err());
+        assert!(!tmp.exists());
+        assert_eq!(fs::read(path.join("keep")).unwrap(), b"original");
     }
 
     #[test]

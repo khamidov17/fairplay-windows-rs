@@ -17,13 +17,17 @@ def summarize(log):
             target = line
             active = None
         if line.startswith("---- ") and line.endswith(" ----"):
-            active = [target, line, []]
+            active = [target, line, [], False]
             failures.append(active)
             continue
         if line.startswith("test result:") or line == "failures:":
             active = None
-        if active is not None and line and len(active[2]) < 12:
-            active[2].append(line[:1000])
+        if active is not None and line:
+            if "panicked at" in line and not active[3]:
+                active[2].clear()
+                active[3] = True
+            if len(active[2]) < 12:
+                active[2].append(line[:1000])
         if line.startswith("error:") or "process didn't exit successfully" in line:
             errors.append((target[:1000], line[:1000]))
     output = ["Windows test failure digest (full evidence: windows-tests.log)"]
@@ -39,7 +43,7 @@ def summarize(log):
                 break
             selected.append(failure)
     detail_limit = min(12, max(0, 180 // max(len(selected), 1) - 2))
-    for target, title, details in selected:
+    for target, title, details, _ in selected:
         output.extend([target[:1000], title[:1000], *details[:detail_limit]])
     if len(failures) > len(selected):
         output.append(f"{len(failures) - len(selected)} additional failures are in the full log.")

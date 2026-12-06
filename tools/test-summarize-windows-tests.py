@@ -61,6 +61,26 @@ test result: FAILED. 0 passed; 1 failed
         self.assertIn("0xc0000005", result)
         self.assertIn("-p fp-shell", result)
 
+    def test_panic_after_verbose_captured_output_is_retained(self):
+        log = "Running tests/windows.rs (fp_shell.exe)\n---- browser stdout ----\n"
+        log += "browser initialization progress\n" * 100
+        log += "thread 'browser' panicked at pane.rs:42:9:\nassertion `left == right` failed\n  left: false\n right: true\n"
+        log += "stack backtrace:\n" + "stack frame\n" * 100
+        result = module.summarize(log)
+        for expected in ("pane.rs:42:9", "left: false", "right: true"):
+            self.assertIn(expected, result)
+        self.assertNotIn("browser initialization progress", result)
+        self.assertLessEqual(len(result.splitlines()), 210)
+
+    def test_first_panic_survives_secondary_cleanup_panic(self):
+        log = "---- browser stdout ----\nthread 'browser' panicked at pane.rs:42:9:\noriginal failure\n"
+        log += "stack frame\n" * 20
+        log += "thread 'browser' panicked at cleanup.rs:100:9:\nsecondary failure\n"
+        result = module.summarize(log)
+        self.assertIn("pane.rs:42:9", result)
+        self.assertIn("original failure", result)
+        self.assertNotIn("secondary failure", result)
+
     def test_ansi_is_removed(self):
         self.assertIn("error: failed", module.summarize("\x1b[31merror:\x1b[0m failed"))
         self.assertNotIn("\x1b", module.summarize("\x1b[31merror:\x1b[0m failed"))

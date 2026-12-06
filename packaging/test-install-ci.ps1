@@ -44,7 +44,7 @@ function Run-Setup([string[]]$flags) {
 }
 
 try {
-    Run-Setup @("--silent", "--no-launch", "--no-desktop-shortcut")
+    Run-Setup @("--quiet", "--no-launch", "--no-desktop-shortcut")
     foreach ($name in @("FairPlay.Shell.exe", "FairPlay.Watchdog.exe")) {
         $installed = Join-Path $root "current/$name"
         $packaged = Join-Path $packageRoot "app/$name"

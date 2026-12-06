@@ -137,17 +137,7 @@ impl App {
         self.generic.starting = true;
         self.generic.sequence = self.generic.sequence.wrapping_add(1);
         let generation = self.generic.sequence;
-        if config.as_ref().is_some_and(|config| {
-            !config.setup.may_lock(
-                self.generic
-                    .reach
-                    .recently(self.ext_now_ms() as i64, REACH_SECONDS),
-                self.srv
-                    .managed
-                    .as_ref()
-                    .is_some_and(|managed| managed.offline_key().is_some()),
-            )
-        }) {
+        if !self.generic_may_lock(config.as_ref()) {
             let request = ApiRequest::new(
                 Method::Get,
                 fp_core::update::request_path(APP_VERSION),
@@ -241,6 +231,20 @@ impl App {
         });
     }
 
+    fn generic_may_lock(&self, config: Option<&GenericExamConfig>) -> bool {
+        config.is_none_or(|config| {
+            config.setup.may_lock(
+                self.generic
+                    .reach
+                    .recently(self.ext_now_ms().min(i64::MAX as u64) as i64, REACH_SECONDS),
+                self.srv
+                    .managed
+                    .as_ref()
+                    .is_some_and(|managed| managed.offline_key().is_some()),
+            )
+        })
+    }
+
     fn generic_begin(
         &mut self,
         message: InMessage,
@@ -255,6 +259,11 @@ impl App {
             || self.p.lock.is_previewing()
         {
             self.external_failed("busy");
+            return;
+        }
+        if !self.generic_may_lock(config.as_ref()) {
+            self.p.lock.polite_reset();
+            self.external_failed("no_way_out");
             return;
         }
         let Some(attempt) = message.attempt_id.clone() else {

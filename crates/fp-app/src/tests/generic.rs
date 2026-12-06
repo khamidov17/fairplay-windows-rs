@@ -696,3 +696,47 @@ fn generic_release_before_view_ready_discards_initial_navigation_but_completes_w
     assert!(rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })));
     assert!(!rig.app.external_active());
 }
+
+#[test]
+fn supervised_generic_rechecks_server_reach_after_prelock_consent() {
+    for (seconds, refresh, site, exam_type, allowed) in [
+        (29, false, "registered", "supervised", true),
+        (30, false, "registered", "supervised", true),
+        (31, false, "registered", "supervised", false),
+        (31, true, "registered", "supervised", true),
+        (31, false, "unregistered", "practice", true),
+    ] {
+        let mut rig = Rig::new();
+        let server = page(&mut rig);
+        rig.net.when("api/app/update", |_| reply(200, json!({})));
+        rig.lock
+            .0
+            .lock()
+            .unwrap()
+            .apps
+            .push(fp_core::polite::AppInWay {
+                id: fp_core::process_consent::ProcessId {
+                    pid: 100,
+                    started_ticks: 1,
+                },
+                name: "Notepad".into(),
+            });
+        message(&mut rig, server, body(PAGE, site, exam_type));
+        assert!(!rig.lock.is_locked());
+        assert_eq!(rig.dialogs.front().unwrap().1.kind, DialogKind::PreLock);
+        rig.clock.advance(Duration::from_secs(seconds));
+        if refresh {
+            rig.app.note_server_reached();
+        }
+        rig.answer("keep");
+        assert_eq!(rig.lock.is_locked(), allowed, "delay {seconds}");
+        assert_eq!(rig.app.external_active(), allowed, "delay {seconds}");
+        if !allowed {
+            assert_eq!(rig.lock.count("lock"), 0);
+            assert!(rig.view_of(ViewKind::External).is_none());
+            assert!(rig.lock.count("polite_reset") > 0);
+            assert!(rig.saw(|command| matches!(command,
+                UiCommand::Notice { text, .. } if text.contains("no_way_out"))));
+        }
+    }
+}

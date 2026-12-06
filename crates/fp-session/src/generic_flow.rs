@@ -137,8 +137,12 @@ impl ServerReach {
         self.last_ms = Some(now_ms);
     }
     pub fn recently(&self, now_ms: i64, seconds: f64) -> bool {
-        self.last_ms
-            .is_some_and(|t| (now_ms - t) as f64 <= seconds * 1000.0)
+        seconds.is_finite()
+            && seconds >= 0.0
+            && self
+                .last_ms
+                .and_then(|t| now_ms.checked_sub(t))
+                .is_some_and(|elapsed| elapsed >= 0 && elapsed as f64 <= seconds * 1000.0)
     }
     pub fn reset(&mut self) {
         self.last_ms = None;

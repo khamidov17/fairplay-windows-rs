@@ -98,11 +98,15 @@ impl SetupEnv {
 pub fn run(args: &[String]) -> i32 {
     match SetupEnv::real() {
         Ok(mut env) => run_with(&mut env, args),
-        Err(_) => {
-            MessageBoxes.error("FairPlay could not find your user folders.");
-            2
-        }
+        Err(_) => environment_failure(args, &MessageBoxes),
     }
+}
+
+fn environment_failure(args: &[String], messages: &dyn Messages) -> i32 {
+    if !setup_args::parse(args).quiet {
+        messages.error("FairPlay could not find your user folders.");
+    }
+    2
 }
 
 fn log(layout: &Layout, line: &str) {
@@ -145,6 +149,7 @@ fn friendly(error: &UpdateError) -> String {
         UpdateError::Refused(_) => {
             "FairPlay is locked for an exam. Finish the exam first, then run this again.".to_owned()
         }
+        UpdateError::WebView2Missing => missing_text(),
         UpdateError::NotNewer => "A newer FairPlay is already installed.".to_owned(),
         UpdateError::Io(_) => format!("{error}.\n\nClose FairPlay and run this again."),
         other => format!("{other}"),
@@ -190,7 +195,9 @@ fn install_flow(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
             installed.version, installed.previous_kind
         ),
     );
-    ensure_webview2(env, &installed);
+    if !ensure_webview2(env, &installed) {
+        return Err(UpdateError::WebView2Missing);
+    }
     if env.launch && !parsed.no_launch {
         let exe = env.layout.main_exe();
         let _ = Command::new(&exe)
@@ -201,7 +208,7 @@ fn install_flow(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
     Ok(())
 }
 
-fn ensure_webview2(env: &SetupEnv, installed: &Installed) {
+fn ensure_webview2(env: &SetupEnv, installed: &Installed) -> bool {
     let bytes = installed.bootstrapper.as_deref();
     let plan = webview2::plan(
         env.hives.as_ref(),
@@ -210,7 +217,8 @@ fn ensure_webview2(env: &SetupEnv, installed: &Installed) {
     );
     match plan {
         webview2::Plan::Present { version } => {
-            log(&env.layout, &format!("WebView2 {version} present"))
+            log(&env.layout, &format!("WebView2 {version} present"));
+            true
         }
         webview2::Plan::Install { .. } if env.run_bootstrapper => {
             let folder = env
@@ -244,16 +252,15 @@ fn ensure_webview2(env: &SetupEnv, installed: &Installed) {
                 &env.layout,
                 &format!("WebView2 bootstrapper finished, runtime present: {ok}"),
             );
-            if !ok {
-                env.messages.error(&missing_text());
-            }
+            ok
         }
         webview2::Plan::Install { .. } => {
-            log(&env.layout, "WebView2 missing (bootstrapper skipped)")
+            log(&env.layout, "WebView2 missing (bootstrapper skipped)");
+            false
         }
         webview2::Plan::Missing | webview2::Plan::Refused => {
             log(&env.layout, "WebView2 missing and no usable bootstrapper");
-            env.messages.error(&missing_text());
+            false
         }
     }
 }
@@ -442,6 +449,16 @@ mod tests {
     }
 
     #[test]
+    fn environment_failure_respects_quiet_before_setup_environment_exists() {
+        let messages = Recorder::default();
+        assert_eq!(environment_failure(&["--quiet".into()], &messages), 2);
+        assert!(messages.0.borrow().is_empty());
+        assert_eq!(environment_failure(&[], &messages), 2);
+        assert_eq!(messages.0.borrow().len(), 1);
+        assert!(messages.0.borrow()[0].contains("user folders"));
+    }
+
+    #[test]
     fn install_then_uninstall_end_to_end_with_real_files_registry_and_shortcuts() {
         let base = scratch("e2e");
         let setup = build_setup(&base, "0.9.0", true);
@@ -524,16 +541,44 @@ mod tests {
     }
 
     #[test]
-    fn missing_webview2_without_a_bootstrapper_is_reported_but_the_install_stays() {
+    fn missing_webview2_returns_failure_but_retains_the_install_for_repair() {
         let base = scratch("wv2");
         let setup = build_setup(&base, "0.9.0", false);
         let messages = Recorder::default();
         let mut env = env_in(&base, setup, Box::new(NoWebView), messages.clone());
-        assert_eq!(run_with(&mut env, &[]), 0);
+        assert_eq!(run_with(&mut env, &[]), 1);
         assert!(env.layout.main_exe().is_file());
         assert!(messages.0.borrow()[0].contains("WebView2"));
         env.registry.delete_prefix().unwrap();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn quiet_missing_webview2_never_displays_a_modal_or_reports_success() {
+        for (tag, bundled, execute) in [
+            ("quiet-missing-webview", false, false),
+            ("quiet-skipped-webview", true, false),
+            ("quiet-failed-webview", true, true),
+        ] {
+            let base = scratch(tag);
+            let setup = build_setup(&base, "0.9.0", bundled);
+            let messages = Recorder::default();
+            let mut env = env_in(&base, setup, Box::new(NoWebView), messages.clone());
+            env.run_bootstrapper = execute;
+            assert_eq!(run_with(&mut env, &["--quiet".into()]), 1);
+            assert!(messages.0.borrow().is_empty());
+            assert!(env.layout.main_exe().is_file());
+            assert!(
+                fs::read_to_string(env.layout.data_dir().join("logs/setup.log"))
+                    .unwrap()
+                    .contains("Microsoft Edge WebView2 runtime is missing")
+            );
+            env.hives = Box::new(HasWebView);
+            assert_eq!(run_with(&mut env, &["--quiet".into()]), 0);
+            assert!(messages.0.borrow().is_empty());
+            env.registry.delete_prefix().unwrap();
+            fs::remove_dir_all(base).unwrap();
+        }
     }
 
     #[test]

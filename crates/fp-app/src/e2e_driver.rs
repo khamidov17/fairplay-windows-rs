@@ -206,6 +206,22 @@ pub fn run() -> io::Result<()> {
                         .connect_begin(field(&input, "challenge")?.to_owned(), page);
                     rig.pump();
                 }
+                "prelock-app" => {
+                    let present = input["present"]
+                        .as_bool()
+                        .ok_or_else(|| io::Error::other("missing simulated app flag"))?;
+                    rig.lock.0.lock().unwrap().apps = if present {
+                        vec![fp_core::polite::AppInWay {
+                            id: fp_core::process_consent::ProcessId {
+                                pid: 100,
+                                started_ticks: 1,
+                            },
+                            name: "Simulated fixture app".into(),
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                }
                 "dialog" => {
                     if rig.dialogs.is_empty() {
                         return Err(io::Error::other("no dialog"));

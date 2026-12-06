@@ -84,7 +84,7 @@ jobs:
       - name: Idle memory of the offline development host
         id: memory
         shell: pwsh
-        run: ./packaging/measure-memory.ps1 -Exe target/x86_64-pc-windows-msvc/dist/fairplay-shell-development.exe -Arguments "--measure-idle" -Name rust-offline-development
+        run: ./tools/measure-development.ps1 -BuildProfile dist
       - name: Install, update, rollback, uninstall
         shell: pwsh
         run: ./packaging/test-update-path.ps1

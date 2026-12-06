@@ -21,6 +21,7 @@ pub enum UpdateError {
     Journal(&'static str),
     Registry(String),
     Install(&'static str),
+    WebView2Missing,
 }
 
 impl fmt::Display for UpdateError {
@@ -41,6 +42,7 @@ impl fmt::Display for UpdateError {
             Self::Journal(why) => write!(f, "update journal: {why}"),
             Self::Registry(why) => write!(f, "registry: {why}"),
             Self::Install(why) => write!(f, "install: {why}"),
+            Self::WebView2Missing => f.write_str("Microsoft Edge WebView2 runtime is missing"),
         }
     }
 }

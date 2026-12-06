@@ -2,6 +2,26 @@
 
 STATUS: IN PROGRESS
 
+## Round 14 checkpoint
+
+Inherited round-13 work was preserved and externally checkpointed as `d7e1cca`. This team made no Git mutations, remote calls or source-sibling writes. The supplied CI report at startup and handoff remains failed release-candidate run `47683438784` at `bed0225`, predating the explicit x64 packaging repair. No fresh Windows success or explanation for the earlier six workspace failures is available. Strict tests, PE auditing and download limits remain enabled.
+
+Four runtime slots handled workspace/updater validation, CI/packaging, application lifecycle, and independent shell/cross-slice review. Fixed delayed generic consent admitting a lock after its server-reachability evidence expired; the same way-out policy now runs immediately before binding/locking. Backward/overflowing reach timestamps and invalid windows are refused. This is a documented tightening relative to C# pre-dialog checking. Atomic updater writes now preserve preexisting temporary files when exclusive creation fails, while cleaning their own temporary file after rename failure.
+
+Installer prerequisite failures now return failure before app launch, retain installed files for repair, and honor quiet mode even when setup environment initialization fails. Native unattended CI install calls use `--quiet`. The Windows failure digest retains the first panic/assertion after verbose output. Release-candidate memory collection now reuses strict readiness/sample/exit/cleanup gates and explicitly reports development-host scope; production RAM remains unmeasured.
+
+Validation: **1,430 native workspace tests pass, zero failed/ignored; final updater rerun passes 195 tests; host and Windows all-target Clippy pass with warnings denied, including the optional App driver; Windows all-target check, dev driver build and final formatting pass.** Python checks pass 68 cases. Copied-real-server suites pass **717 assertions**: coordinator/managed 493 and actual App 112 per HTTP/verified HTTPS transport. Actual App tests exercise delayed offline consent refusal and successful reconnect/retry. All 943 source paths match at initial/final verification. Final disk remains approximately 5.4 GiB free. Exact logs and limits: `docs/validation-round-14.md`.
+
+Component evidence (not whole-app acceptance):
+
+- [x] Generic deferred-consent freshness and safe reach arithmetic: portable boundary/regression tests plus actual-App HTTP/HTTPS fixture pass; independently reviewed.
+- [x] Updater temporary-file ownership: collision and rename-failure regressions pass; independently reviewed.
+- [x] Windows failure digest preserves original panic after verbose output: nine tests pass.
+- [ ] Installer missing-runtime/quiet/repair regressions execute on Windows; compiled here, actual Windows result pending.
+- [ ] Corrected x64 packages and strict memory collection execute on Windows; fresh CI/artifact evidence pending.
+
+Remaining gates: fresh workspace and package Windows CI, real keyboard/desktop/display/device/restoration behavior, crash/relaunch and legacy migration, institutional browser/SSO/clipboard/Exit UX, configured installer/feed/apply/rollback, corrected download measurements and comparable production RAM. STATUS remains IN PROGRESS.
+
 ## Round 13 checkpoint
 
 Inherited round-12 work was preserved and externally checkpointed by the coordinator as `bed0225`. This team made no Git mutations, remote calls or source-sibling writes. The initial supplied Windows report was `47682293146` at `b0177bb`: six failed targets, with only the already-corrected watchdog-report assertion visible. During this round the report changed to release-candidate run `47683438784` at `bed0225`: native packaging failed its x64 audit after Velopack explicitly defaulted to x86. Packaging now specifies `--runtime win-x64`, refuses a mismatched Rust target, and reports exact failing PE filenames/archive members. Strict audit and size checks remain enabled. Both the repaired candidate and separate Windows test workflow still need fresh execution; earlier shell/updater test traces remain unavailable.
@@ -311,11 +331,11 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md` and supplied full Windows logs. Latest handoff report is release-candidate run `47683438784`, checkpoint `bed02255873d49c9b5b652064eb801ce0d95308c`: packaged x64 audit failed after Velopack defaulted to x86. Validate explicit `--runtime win-x64` repair and strict named PE audit on Windows. Remeasure corrected Setup/ZIP/full-package downloads. The previous separate Windows workspace report had six failed targets; obtain its fresh outcome and full failure sections. Do not infer workspace success from release-candidate packaging.
-2. Read `docs/validation-round-13.md` and component records. Preserve uncommitted round-13 work; coordinator owns commits/pushes. Recheck disk before builds, serialize Cargo/crypto-heavy suites, and rehash the 943-path source snapshot for drift.
-3. Execute the new Windows regressions: parked-renderer reuse refusal, pending popup cancellation during data clearing, protected sweep-cursor persistence/refusal/rotation, plus inherited round-12 restoration/update/watchdog cases. Portable and cross-compiled tests do not establish Windows runtime success. CI now appends a bounded target-balanced failure digest and preserves the full log.
-4. Validate generic authorized-release cover for 60 seconds, data-wipe acknowledgement/timeout and exactly-once Home on actual Windows. Portable and real-signed-server App tests pass; actual browser erasure and institutional submission acceptance remain required. Validate reference/Box/NetID sign-in, clipboard separation, Exit hiding and Home reuse.
-5. Validate physical keyboard/desktop/display/device behavior, cross-process crash/relaunch/restoration, C# migration and restore-only; trusted configured installer and `/api/app/update` download/apply/health/rollback. Obtain comparable C#/Rust production host RAM and installed-size evidence. Existing failed candidate sizes meet the download budget but do not accept the corrected release.
-6. Use four runtime slots with separate ownership and independent cross-review. Keep STATUS: IN PROGRESS until all parity/runtime/review gates and fresh Windows CI pass.
+1. Read `ci/LAST-RUN.md` and full supplied Windows logs. Handoff report still references failed pre-repair package run `47683438784` at `bed0225`. First validate the explicit `win-x64` fix, then resolve actual workspace failures from the retained Cargo log/digest. Do not infer workspace success from packaging.
+2. Preserve the round-14 changes and read `docs/validation-round-14.md` and `docs/round-14-{app,ci,review}.md`. Coordinator owns commits/pushes. Verify disk and source hashes before more builds; serialize Cargo and heavy crypto suites.
+3. Execute new Windows installer tests for missing/skipped/failed WebView2, quiet initialization/errors and same-version repair. Run strict dist-profile readiness/memory collection and installer/update/rollback scripts with corrected quiet flags. No PowerShell execution or native installer result is claimed here.
+4. Validate delayed generic consent/no-way-out refusal and reconnect on actual Windows; then covered authorized release, wipe acknowledgement/timeout, parked browser/process exit, private-profile cursor rotation and pending-popup cancellation. Portable/server fixtures simulate browser and OS effects.
+5. Complete physical lockdown/restoration/device, cross-process crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Validate configured `/api/app/update` install/apply/health/rollback; remeasure corrected downloads and comparable production host RAM.
+6. Keep STATUS: IN PROGRESS until all parity/runtime/review gates and fresh Windows CI pass. Use four available slots with distinct ownership and independent review.
 
-Suggested checkpoint groups: generic covered authorized release and real-server evidence; shell parked-process/popup cleanup and fair protected profile sweeping; Windows failure digest and explicit x64 packaging repair; consolidated validation/footprint records.
+Suggested checkpoint groups: delayed generic consent and server regressions; updater temp ownership and installer prerequisite/quiet failure handling; CI diagnostic and measurement improvements; consolidated validation/review records.
