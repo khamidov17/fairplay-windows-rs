@@ -54,7 +54,10 @@ and on `x86_64-pc-windows-msvc`.
 Windows CI: the workflow "Windows native validation" runs `cargo test --workspace` on windows-latest, so fp-modes
 is covered without a workflow change.
 
-CI run: PENDING
+CI run 47621854551 (windows-latest, branch claude/modes): all 60 fp-modes tests pass on Windows (fmt, clippy -D warnings and
+check were green too). The run as a whole is red only because of tests outside this crate: 4 in
+`fp-windows` transport (`deadline_and_cancellation_...`, `live_tls_...`, `proxy_tunnel_...`, `wrong_pin_...`) and 1 in
+`fp-shell`; the main branch's last three runs are red as well. Not touched, owned by the other team.
 
 ## What only a real PC can confirm
 
