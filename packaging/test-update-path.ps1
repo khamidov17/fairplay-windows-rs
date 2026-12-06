@@ -36,6 +36,19 @@ function Check([string]$name, [bool]$ok, [string]$detail = "") {
     $results.Add([ordered]@{ check = $name; ok = $ok; detail = $detail })
     Write-Host ("{0}  {1}  {2}" -f $(if ($ok) { "PASS" } else { "FAIL" }), $name, $detail)
 }
+function Show-SetupDiagnostic([string]$path) {
+    try {
+        $lines = @(Get-Content -LiteralPath $path -Tail 40 -ErrorAction Stop)
+        Write-Host "Native setup log tail (at most 40 lines, 1000 characters per line):"
+        foreach ($line in $lines | Select-Object -Last 40) {
+            $text = [string]$line
+            if ($text.Length -gt 1000) { $text = $text.Substring(0, 1000) }
+            Write-Host $text
+        }
+    } catch {
+        Write-Host "Native setup log unavailable; original test failure is retained."
+    }
+}
 function Wait-Until([scriptblock]$condition, [int]$seconds = 120) {
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     while ($clock.Elapsed.TotalSeconds -lt $seconds) {
@@ -45,7 +58,8 @@ function Wait-Until([scriptblock]$condition, [int]$seconds = 120) {
     return [bool](& $condition)
 }
 function Stop-App {
-    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) } |
+    $prefix = $root.TrimEnd('\') + '\'
+    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } |
         ForEach-Object { try { $_.Kill() } catch {} }
     Start-Sleep -Milliseconds 500
 }
@@ -226,12 +240,13 @@ try {
     Check "uninstall: data folder kept" ((Tree-Hash $sentinelDir) -eq $dataBefore)
 } catch {
     Check "test script ran to the end" $false $_.Exception.Message
+    Show-SetupDiagnostic (Join-Path $data "logs/setup.log")
 } finally {
     Stop-FeedServer
     Stop-App
     Get-ChildItem -LiteralPath $data -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -in "probe.log", "update-state.json", "update-answer.json" } | Copy-Item -Destination $validation -ErrorAction SilentlyContinue
     $setupLog = Join-Path $data "logs/setup.log"
-    if (Test-Path -LiteralPath $setupLog) { Copy-Item -LiteralPath $setupLog -Destination (Join-Path $validation "update-path-setup.log") }
+    if (Test-Path -LiteralPath $setupLog) { Copy-Item -LiteralPath $setupLog -Destination (Join-Path $validation "update-path-setup.log") -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath (Join-Path $data "sentinel") -Recurse -Force -ErrorAction SilentlyContinue
 }
 $failed = @($results | Where-Object { -not $_.ok })

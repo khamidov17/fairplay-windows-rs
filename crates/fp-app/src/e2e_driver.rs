@@ -199,6 +199,24 @@ pub fn run() -> io::Result<()> {
                         json: input["message"].to_string(),
                     });
                 }
+                "site-open" => rig.send(Event::Toolbar(ToolbarAction::Address(
+                    field(&input, "url")?.to_owned(),
+                ))),
+                "home" => rig.send(Event::Toolbar(ToolbarAction::Home)),
+                "site-response" => {
+                    let view = input["view"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| io::Error::other("missing view"))?;
+                    let page = field(&input, "page")?.to_owned();
+                    let http = page.starts_with("http://");
+                    rig.send(Event::MainFrameResponse {
+                        view,
+                        challenge_header: Some(field(&input, "challenge")?.to_owned()),
+                        url: page,
+                        http,
+                    });
+                }
                 "connect" => {
                     let page = url::Url::parse(field(&input, "page")?)
                         .map_err(|_| io::Error::other("invalid page"))?;

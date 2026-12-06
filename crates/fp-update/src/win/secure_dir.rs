@@ -35,6 +35,12 @@ pub(crate) struct InstallRootGuard {
 }
 
 impl InstallRootGuard {
+    pub(crate) fn hold_parents(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            _handles: hold_parents(path)?,
+        })
+    }
+
     pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
         let mut handles = hold_parents(path)?;
         ProtectedDirs.create_private(path)?;

@@ -161,6 +161,23 @@ impl App {
     }
 
     pub(crate) fn site_event(&mut self, event: &Event) {
+        if self.site.screen != Screen::Site {
+            match event {
+                Event::ContentLoading { .. }
+                | Event::TitleChanged { .. }
+                | Event::SourceChanged { .. }
+                | Event::NavigationCompleted { .. }
+                | Event::MainFrameResponse { .. } => return,
+                Event::ProcessFailed { view, .. } | Event::ViewFailed { view, .. }
+                    if self.site.mine(*view) =>
+                {
+                    self.site_discard();
+                    let _ = self.site.coord.wipe();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match event {
             Event::Toolbar(action) => self.site_toolbar(action.clone()),
             Event::OpenLink { url } => self.open_fairplay_link(url),
@@ -549,7 +566,7 @@ impl App {
 
     pub(crate) fn site_query(&mut self, view: ViewId, query: &Query) -> Answer {
         // A site view that outlived a lock answers no to everything.
-        if !self.site.mine(view) || self.lock_held() {
+        if !self.site.mine(view) || self.site.screen != Screen::Site || self.lock_held() {
             return Answer::deny(query);
         }
         match query {

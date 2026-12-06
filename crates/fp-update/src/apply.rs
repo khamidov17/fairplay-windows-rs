@@ -458,10 +458,21 @@ pub fn first_start_failures(layout: &Layout, webview2_present: bool) -> Vec<&'st
     let probe = layout
         .data_dir()
         .join(format!(".health-{}", std::process::id()));
-    let writable = fs::create_dir_all(layout.data_dir())
-        .and_then(|()| fs::write(&probe, b"ok"))
-        .and_then(|()| fs::remove_file(&probe))
-        .is_ok();
+    let writable = (|| -> io::Result<()> {
+        use std::io::Write;
+        #[cfg(windows)]
+        let _parents = crate::win::secure_dir::InstallRootGuard::hold_parents(&probe)?;
+        fs::create_dir_all(layout.data_dir())?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)?;
+        let written = file.write_all(b"ok").and_then(|()| file.sync_all());
+        drop(file);
+        let removed = fs::remove_file(&probe);
+        written.and(removed)
+    })()
+    .is_ok();
     if !writable {
         failures.push("data folder not writable");
     }
@@ -2252,5 +2263,87 @@ mod tests {
             first_start_failures(&fx.layout, true),
             ["watchdog exe missing"]
         );
+    }
+
+    #[test]
+    fn first_start_probe_preserves_existing_files_and_hardlinks() {
+        for hardlink in [false, true] {
+            let fx = fixture();
+            fs::create_dir_all(fx.layout.data_dir()).unwrap();
+            let probe = fx
+                .layout
+                .data_dir()
+                .join(format!(".health-{}", std::process::id()));
+            let existing = fx.layout.data_dir().join("existing-data");
+            fs::write(&existing, b"preserve existing data").unwrap();
+            if hardlink {
+                fs::hard_link(&existing, &probe).unwrap();
+            } else {
+                fs::write(&probe, b"preserve existing data").unwrap();
+            }
+            assert_eq!(
+                first_start_failures(&fx.layout, true),
+                ["data folder not writable"]
+            );
+            assert_eq!(fs::read(&existing).unwrap(), b"preserve existing data");
+            assert_eq!(fs::read(&probe).unwrap(), b"preserve existing data");
+            fs::remove_file(&probe).unwrap();
+            assert!(first_start_failures(&fx.layout, true).is_empty());
+            assert!(!probe.exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_start_probe_refuses_a_redirected_data_directory() {
+        let fx = fixture();
+        let original = fx._t.path().join("original");
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("keep"), b"preserve existing data").unwrap();
+        fs::create_dir_all(fx.layout.data_dir().parent().unwrap()).unwrap();
+        crate::testutil::directory_link(&original, &fx.layout.data_dir());
+        assert_eq!(
+            first_start_failures(&fx.layout, true),
+            ["data folder not writable"]
+        );
+        assert_eq!(
+            fs::read(original.join("keep")).unwrap(),
+            b"preserve existing data"
+        );
+        assert_eq!(fs::read_dir(&original).unwrap().count(), 1);
+        crate::testutil::remove_directory_link(&fx.layout.data_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_start_probe_preserves_live_and_dangling_symlinks() {
+        for dangling in [false, true] {
+            let fx = fixture();
+            fs::create_dir_all(fx.layout.data_dir()).unwrap();
+            let probe = fx
+                .layout
+                .data_dir()
+                .join(format!(".health-{}", std::process::id()));
+            let existing = fx.layout.data_dir().join("existing-data");
+            if !dangling {
+                fs::write(&existing, b"preserve existing data").unwrap();
+            }
+            std::os::unix::fs::symlink(&existing, &probe).unwrap();
+            assert_eq!(
+                first_start_failures(&fx.layout, true),
+                ["data folder not writable"]
+            );
+            assert!(
+                fs::symlink_metadata(&probe)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            if dangling {
+                assert!(!existing.exists());
+            } else {
+                assert_eq!(fs::read(&existing).unwrap(), b"preserve existing data");
+            }
+        }
     }
 }

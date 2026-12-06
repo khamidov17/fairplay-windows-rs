@@ -231,7 +231,8 @@ impl AssetServer {
                 }) {
                 Ok(_) => self.active.set(self.active.get() + 1),
                 Err(_) => {
-                    self.pending.borrow_mut().remove(&id);
+                    let pending = self.pending.borrow_mut().remove(&id);
+                    drop(pending);
                 }
             }
         }
@@ -264,7 +265,8 @@ impl AssetServer {
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.jobs.borrow_mut().clear();
-        self.pending.borrow_mut().clear();
+        let pending = std::mem::take(&mut *self.pending.borrow_mut());
+        drop(pending);
         while self.received.try_recv().is_ok() {}
     }
 }
@@ -272,7 +274,8 @@ impl AssetServer {
 impl Drop for AssetServer {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
-        self.pending.get_mut().clear();
+        let pending = std::mem::take(self.pending.get_mut());
+        drop(pending);
     }
 }
 
@@ -501,10 +504,12 @@ mod queue_tests {
     #[implement(ICoreWebView2Deferral)]
     struct Deferral {
         completed: Rc<Cell<usize>>,
+        on_complete: Rc<dyn Fn()>,
     }
     impl ICoreWebView2Deferral_Impl for Deferral_Impl {
         fn Complete(&self) -> Result<()> {
             self.completed.set(self.completed.get() + 1);
+            (self.on_complete)();
             Ok(())
         }
     }
@@ -513,6 +518,7 @@ mod queue_tests {
         response: Rc<RefCell<Option<ICoreWebView2WebResourceResponse>>>,
         completed: Rc<Cell<usize>>,
         deferred: Rc<Cell<usize>>,
+        on_complete: Rc<dyn Fn()>,
     }
     impl ICoreWebView2WebResourceRequestedEventArgs_Impl for Args_Impl {
         fn Request(&self) -> Result<ICoreWebView2WebResourceRequest> {
@@ -532,6 +538,7 @@ mod queue_tests {
             self.deferred.set(self.deferred.get() + 1);
             Ok(Deferral {
                 completed: self.completed.clone(),
+                on_complete: self.on_complete.clone(),
             }
             .into())
         }
@@ -540,18 +547,34 @@ mod queue_tests {
             Ok(())
         }
     }
-    pub(super) fn check(server: &AssetServer) {
+    pub(super) fn check(server: &Rc<AssetServer>, close: Rc<dyn Fn()>) {
         server.poll();
         assert!(server.pending.borrow().is_empty());
         server.active.set(WORKERS);
         let completed = Rc::new(Cell::new(0));
         let deferred = Rc::new(Cell::new(0));
+        let reentry_ok = Rc::new(Cell::new(true));
+        let observed = reentry_ok.clone();
+        let owner = Rc::downgrade(server);
+        let reenter_close = close.clone();
+        let on_complete: Rc<dyn Fn()> = Rc::new(move || {
+            let server = owner.upgrade().unwrap();
+            let available = server.pending.try_borrow_mut().is_ok();
+            if available {
+                reenter_close();
+                server.close();
+                server.poll();
+            } else {
+                observed.set(false);
+            }
+        });
         for index in 0..MAX_PENDING + 1 {
             let response = Rc::new(RefCell::new(None));
             let args: ICoreWebView2WebResourceRequestedEventArgs = Args {
                 response: response.clone(),
                 completed: completed.clone(),
                 deferred: deferred.clone(),
+                on_complete: on_complete.clone(),
             }
             .into();
             server.request(args).unwrap();
@@ -569,7 +592,11 @@ mod queue_tests {
         assert_eq!(server.pending.borrow().len(), MAX_PENDING);
         assert_eq!(deferred.get(), MAX_PENDING);
         assert_eq!(completed.get(), 0);
-        server.close();
+        close();
+        assert!(
+            reentry_ok.get(),
+            "Deferral completion held the pending map borrow"
+        );
         assert_eq!(completed.get(), MAX_PENDING);
         assert!(server.pending.borrow().is_empty() && server.jobs.borrow().is_empty());
         server.close();
@@ -578,6 +605,6 @@ mod queue_tests {
 }
 
 #[cfg(test)]
-pub(crate) fn test_queue_bounds(server: &AssetServer) {
-    queue_tests::check(server);
+pub(crate) fn test_queue_bounds(server: &Rc<AssetServer>, close: Rc<dyn Fn()>) {
+    queue_tests::check(server, close);
 }

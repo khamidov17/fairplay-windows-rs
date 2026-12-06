@@ -2,6 +2,24 @@
 
 STATUS: IN PROGRESS
 
+## Round 15 checkpoint
+
+Inherited round-14 work was preserved and externally checkpointed as `ad1f489`. This team made no Git mutations, remote calls or source-sibling writes. Startup CI reported pre-x64-fix run `47683438784` at `bed0225`. The report advanced during this round to `47684701676` at `d7e1cca`: packaging reached install/update validation, then native Setup timed out after five minutes. The failed checkpoint used `--silent` (error dialogs remain enabled); the inherited round-14 `--quiet --no-launch` repair addresses that unattended modal path. The supplied log does not identify the underlying setup error. Fresh corrected installer and separate workspace Windows outcomes remain required.
+
+Four runtime slots covered integration/server validation, App lifecycle, updater recovery, CI/packaging and independent shell/recovery review. Implemented: App refuses already queued parked-site content/challenge/query work and quietly discards parked renderer/initialization failures; reopening retains normal warm reuse. Health probes and WebView2 bootstrapper setup refuse occupied temporary paths without overwriting/deleting existing content. Windows validates and holds parent directories before creating those paths. Asset request cancellation and pane teardown release mutable borrows before COM deferral completion, with recursive shutdown/exactly-once regression coverage. Updater acceptance cleanup requires the installation directory boundary; PowerShell regressions preserve that rule and quiet setup arguments, with bounded failure diagnostics.
+
+Validation: **1,434 native workspace tests pass, zero failed/ignored; host and Windows all-target Clippy pass with warnings denied, including the optional App driver; Windows all-target check, driver dev build and final formatting pass.** Python checks pass **68 cases**. Copied-real-server suites pass **731 assertions**: coordinator/managed 493 plus actual App 119 per HTTP/verified HTTPS transport. Browser, OS and storage effects are simulated. All **943** source paths match initial/final hashes. Free disk stayed above 2 GiB, approximately 6.0 GiB at handoff. Exact logs, intermediate review correction and limits: `docs/validation-round-15.md`.
+
+Component evidence (not whole-app acceptance):
+
+- [x] Parked App callback/query authority and quiet stale-failure disposal: portable regressions and actual-App HTTP/HTTPS scenarios pass; independently reviewed.
+- [x] Health-probe existing file/hardlink/symlink preservation: portable regressions pass; independently reviewed.
+- [ ] Windows health/bootstrapper junction/occupied-directory regressions: cross-compiled, native execution pending.
+- [ ] Reentrant asset/pane shutdown regression with real WebView2: cross-compiled, native execution pending.
+- [ ] PowerShell process-boundary/quiet invocation/diagnostic regressions and corrected setup/update/rollback execution: Windows evidence pending.
+
+Remaining gates: fresh workspace and package Windows CI, physical lockdown/device/restoration, crash/relaunch and legacy migration, institutional browser/SSO/clipboard/Exit UX, configured installer/feed/apply/rollback, corrected download measurements and comparable production RAM. STATUS remains IN PROGRESS.
+
 ## Round 14 checkpoint
 
 Inherited round-13 work was preserved and externally checkpointed as `d7e1cca`. This team made no Git mutations, remote calls or source-sibling writes. The supplied CI report at startup and handoff remains failed release-candidate run `47683438784` at `bed0225`, predating the explicit x64 packaging repair. No fresh Windows success or explanation for the earlier six workspace failures is available. Strict tests, PE auditing and download limits remain enabled.
@@ -252,7 +270,7 @@ Detailed source-mapped checklists are in `docs/parity-windows.md` (61 groups and
 - [ ] Guard/watchdog identity, crash handling, protected journals and restoration.
 - [ ] Update contract, minimum versions, package hashes, install/apply constraints and feed.
 - [ ] Windows installer, asset manifest, WebView2 prerequisite and upgrade migration.
-- [x] Headless local real-server HTTP and HTTPS full-flow tests:701 assertions across coordinator/managed and actual App; OS/browser/storage effects simulated. Windows end-to-end remains a separate open gate.
+- [x] Headless local real-server HTTP and HTTPS full-flow tests: 731 assertions across coordinator/managed and actual App in round 15; OS/browser/storage effects simulated. Windows end-to-end remains a separate open gate.
 - [ ] Windows end-to-end tests and independent review.
 - [ ] Measured download under 20 MB and host-process RAM comparison.
 
@@ -331,11 +349,11 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md` and full supplied Windows logs. Handoff report still references failed pre-repair package run `47683438784` at `bed0225`. First validate the explicit `win-x64` fix, then resolve actual workspace failures from the retained Cargo log/digest. Do not infer workspace success from packaging.
-2. Preserve the round-14 changes and read `docs/validation-round-14.md` and `docs/round-14-{app,ci,review}.md`. Coordinator owns commits/pushes. Verify disk and source hashes before more builds; serialize Cargo and heavy crypto suites.
-3. Execute new Windows installer tests for missing/skipped/failed WebView2, quiet initialization/errors and same-version repair. Run strict dist-profile readiness/memory collection and installer/update/rollback scripts with corrected quiet flags. No PowerShell execution or native installer result is claimed here.
-4. Validate delayed generic consent/no-way-out refusal and reconnect on actual Windows; then covered authorized release, wipe acknowledgement/timeout, parked browser/process exit, private-profile cursor rotation and pending-popup cancellation. Portable/server fixtures simulate browser and OS effects.
+1. Read `ci/LAST-RUN.md` and supplied full Windows logs. Handoff report is failed package run `47684701676` at `d7e1cca`: first native Setup exceeded five minutes. Verify current `--quiet --no-launch` invocation, inspect retained `update-path-setup.log`/bounded log tail for the actual error, and fix it before new work. Require a separate current workspace test result; packaging is not workspace acceptance.
+2. Preserve round-15 changes and read `docs/validation-round-15.md` and `docs/round-15-{app,ci,review}.md`. Coordinator owns commits/pushes. Check disk and source hashes, serialize Cargo/heavy crypto suites, and use four runtime slots with distinct ownership and independent review.
+3. Execute the new Windows occupied/junction health/bootstrapper regressions and recursive asset/pane shutdown regression. Run the PowerShell script regression, native install/update/apply/rollback and strict dist-profile readiness/memory collection. Cross-compilation here is not Windows runtime proof.
+4. Validate parked queued-challenge refusal, renderer/initialization disposal, delayed generic consent/reconnect, covered release/wipe and private-profile cleanup on actual Windows. Portable/server fixtures simulate browser and OS effects.
 5. Complete physical lockdown/restoration/device, cross-process crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Validate configured `/api/app/update` install/apply/health/rollback; remeasure corrected downloads and comparable production host RAM.
-6. Keep STATUS: IN PROGRESS until all parity/runtime/review gates and fresh Windows CI pass. Use four available slots with distinct ownership and independent review.
+6. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and fresh Windows CI pass.
 
-Suggested checkpoint groups: delayed generic consent and server regressions; updater temp ownership and installer prerequisite/quiet failure handling; CI diagnostic and measurement improvements; consolidated validation/review records.
+Suggested checkpoint groups: parked App authority and real-server regression; updater temporary ownership and parent validation; shell reentrant asset teardown; CI cleanup/quiet diagnostics and consolidated validation records.

@@ -620,3 +620,90 @@ fn plain_http_private_exam_sites_keep_their_transport_for_addresses_and_links() 
     rig.ready_views();
     assert!(navigated_to(&rig).contains(&"http://10.200.31.64/".to_owned()));
 }
+
+#[test]
+fn parked_site_refuses_queued_page_effects_until_reopened() {
+    let mut rig = started();
+    typed(&mut rig, "school.test/quiz");
+    let view = site_view(&rig);
+    rig.send(Event::Toolbar(ToolbarAction::Home));
+    rig.take();
+    visit(&mut rig, view, "https://school.test/quiz", "Late quiz");
+    rig.send(Event::MainFrameResponse {
+        view,
+        challenge_header: Some(CHALLENGE_SCHOOL.into()),
+        url: "https://school.test/quiz".into(),
+        http: false,
+    });
+    assert!(rig.app.site.begun.is_empty());
+    assert!(!rig.saw(|c| matches!(
+        c,
+        UiCommand::ShowStart { .. } | UiCommand::ShowDialog { .. }
+    )));
+    assert!(matches!(
+        rig.app.query(view, &nav_query("https://school.test/quiz")),
+        Answer::Nav(NavDecision::Block { .. })
+    ));
+    assert_eq!(
+        rig.app.query(
+            view,
+            &Query::NewWindow {
+                url: "https://school.test/quiz".into(),
+                user_initiated: true,
+                source: "https://school.test/".into(),
+            }
+        ),
+        Answer::NewWindow(NewWindowDecision::Refuse)
+    );
+    assert!(rig.app.take_output().commands.is_empty());
+    assert!(rig.app.site.begun.is_empty());
+    typed(&mut rig, "school.test/quiz");
+    assert!(!rig.saw(|c| matches!(c, UiCommand::OpenView { .. })));
+    assert_eq!(
+        rig.app.query(view, &nav_query("https://school.test/quiz")),
+        Answer::Nav(NavDecision::Allow)
+    );
+    rig.send(Event::Toolbar(ToolbarAction::Home));
+    assert!(top_cards(&rig).is_empty());
+}
+
+#[test]
+fn queued_browser_failure_discards_a_parked_site_without_leaving_home() {
+    for initialization in [false, true] {
+        let mut rig = started();
+        typed(&mut rig, "school.test/quiz");
+        let view = site_view(&rig);
+        rig.send(Event::Toolbar(ToolbarAction::Home));
+        rig.take();
+        rig.send(if initialization {
+            Event::ViewFailed {
+                view,
+                reason: "late initialization failure".into(),
+            }
+        } else {
+            Event::ProcessFailed {
+                view,
+                kind: ProcessFailure::Crashed,
+            }
+        });
+        assert!(
+            rig.saw(
+                |c| matches!(c, UiCommand::CloseView { view: old, wipe: true } if *old == view)
+            )
+        );
+        assert!(!rig.saw(|c| matches!(
+            c,
+            UiCommand::Notice { .. } | UiCommand::ShowView { .. } | UiCommand::ShowStart { .. }
+        )));
+        rig.take();
+        typed(&mut rig, "school.test/quiz");
+        assert!(rig.saw(|c| matches!(
+            c,
+            UiCommand::OpenView {
+                kind: ViewKind::Site,
+                ..
+            }
+        )));
+        assert_ne!(site_view(&rig), view);
+    }
+}

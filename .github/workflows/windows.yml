@@ -42,6 +42,9 @@ jobs:
               exit 1
             }
           }
+      - name: Test updater script process cleanup boundaries
+        shell: pwsh
+        run: ./packaging/test-update-script.ps1
       - name: Test strict decimal download budget boundaries
         shell: pwsh
         run: ./packaging/test-size-budget.ps1

@@ -362,7 +362,6 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
             .count(),
         1
     );
-    crate::asset_server::test_queue_bounds(&assets);
     assert_eq!(
         evaluate(
             &parent_pane,
@@ -415,6 +414,7 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
         source(&parent_pane) == format!("{origin}/parent")
     });
     crate::pane::callback_tests::parked_renderer_exit_refuses_reuse(&child_pane);
+    crate::pane::callback_tests::assert_asset_close_is_reentrant(&child_pane, &assets);
     shell.remove_view(&child, false);
     assert!(
         evaluate(&parent_pane, "document.cookie")

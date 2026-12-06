@@ -240,6 +240,23 @@ class AppFixture(managed.ManagedFixture):
             status, updated, _ = self.request(f"/api/connect/exams/{exam['id']}", {"protected": True}, self.teacher, method="PATCH")
             self.check("teacher enables App fixture exam", status == 200 and updated["protected"])
 
+    def parked_site_flow(self):
+        self.app()
+        page = self.origin + "/app/off"
+        opened = self.driver.call("site-open", url=page)
+        view = next(item["id"] for item in opened["views"] if item["kind"] == "Site")
+        parked = self.driver.call("home")
+        self.check("actual App parks the site at Home", not parked["locked"] and any(command["kind"] == "start" for command in parked["commands"]) and any(item["id"] == view for item in parked["views"]))
+        count = len(self.driver.requests)
+        late = self.driver.call("site-response", view=view, page=page, challenge=self.challenge("/app/off"))
+        self.check("queued parked challenge cannot start consent or contact server", not late["locked"] and not late["dialogs"] and len(self.driver.requests) == count and not any(command["kind"] in ("navigate", "close") for command in late["commands"]))
+        reopened = self.driver.call("site-open", url=page)
+        self.check("actual App reuses the parked site before expiry", any(item["id"] == view for item in reopened["views"]) and any(command["kind"] == "navigate" and command["view"] == view for command in reopened["commands"]))
+        consent = self.driver.call("site-response", view=view, page=page, challenge=self.challenge("/app/off"))
+        self.check("reopened site accepts a fresh challenge and asks consent", not consent["locked"] and any(dialog["kind"] == "PreLock" for dialog in consent["dialogs"]))
+        disabled = self.driver.call("dialog", button="keep")
+        self.check("reopened site challenge still honors real server protection switch", not disabled["locked"] and self.driver.response("/api/device/attempts")["status"] == 409)
+
     def begin_connect(self, exam):
         consent = self.driver.call("connect", page=self.origin + exam, challenge=self.challenge(exam))
         self.check("actual App asks consent before Connect attempt or lock", not consent["locked"] and any(dialog["kind"] == "PreLock" for dialog in consent["dialogs"]))
@@ -385,6 +402,7 @@ class AppFixture(managed.ManagedFixture):
         self.managed_flow()
         self.generic_flow()
         self.connect_setup()
+        self.parked_site_flow()
         self.connect_flow()
         self.site_declared_flow()
         return self.results

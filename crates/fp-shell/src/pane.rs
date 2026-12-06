@@ -1473,7 +1473,8 @@ impl Pane {
         self.blank_pending.set(false);
         self.pending_navigation.borrow_mut().take();
         let ready = self.scripts_ready.borrow_mut().take();
-        if let Some(assets) = self.assets.borrow_mut().take() {
+        let assets = self.assets.borrow_mut().take();
+        if let Some(assets) = assets {
             assets.close();
         }
         let controller = self.controller.borrow_mut().take();
@@ -1579,6 +1580,39 @@ pub(crate) mod callback_tests {
         assert!(pane.scripts_ready.borrow().is_none());
         assert!(pane.navigate("https://closed-pane.invalid/late").is_err());
         assert!(pane.pending_navigation.borrow().is_none());
+    }
+
+    pub(crate) fn assert_asset_close_is_reentrant(
+        pane: &Rc<Pane>,
+        assets: &Rc<crate::asset_server::AssetServer>,
+    ) {
+        let previous = pane.assets.replace(Some(assets.clone()));
+        if let Some(previous) = previous {
+            previous.close();
+        }
+        let reentry_ok = Rc::new(Cell::new(true));
+        let observed = reentry_ok.clone();
+        let weak = Rc::downgrade(pane);
+        crate::asset_server::test_queue_bounds(
+            assets,
+            Rc::new(move || {
+                let pane = weak.upgrade().unwrap();
+                let available = pane.assets.try_borrow_mut().is_ok();
+                if available {
+                    if pane.close().is_err() {
+                        observed.set(false);
+                    }
+                } else {
+                    observed.set(false);
+                }
+            }),
+        );
+        assert!(
+            reentry_ok.get(),
+            "Asset completion could not reenter pane close"
+        );
+        assert!(pane.assets.borrow().is_none());
+        assert!(pane.core().is_none());
     }
 
     #[implement(ICoreWebView2NavigationStartingEventArgs)]

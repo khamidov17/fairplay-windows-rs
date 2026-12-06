@@ -225,29 +225,40 @@ fn ensure_webview2(env: &SetupEnv, installed: &Installed) -> bool {
                 .temp
                 .join(format!("FairPlay-WebView2-{}", std::process::id()));
             let ok = (|| -> std::io::Result<bool> {
-                fs::create_dir_all(&folder)?;
-                let exe = folder.join(BOOTSTRAPPER_FILE);
-                fs::write(&exe, bytes.unwrap_or_default())?;
-                let mut child = Command::new(&exe)
-                    .args(BOOTSTRAPPER_ARGS)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn()?;
-                let started = Instant::now();
-                loop {
-                    if child.try_wait()?.is_some() {
-                        break;
+                let _parents = super::secure_dir::InstallRootGuard::hold_parents(&folder)?;
+                fs::create_dir(&folder)?;
+                let result = (|| {
+                    let _folder = super::secure_dir::InstallRootGuard::acquire(&folder)?;
+                    let exe = folder.join(BOOTSTRAPPER_FILE);
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&exe)?;
+                    file.write_all(bytes.unwrap_or_default())?;
+                    file.sync_all()?;
+                    drop(file);
+                    let mut child = Command::new(&exe)
+                        .args(BOOTSTRAPPER_ARGS)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()?;
+                    let started = Instant::now();
+                    loop {
+                        if child.try_wait()?.is_some() {
+                            break;
+                        }
+                        if started.elapsed() > BOOTSTRAPPER_WAIT {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
                     }
-                    if started.elapsed() > BOOTSTRAPPER_WAIT {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-                Ok(webview2::runtime_version(env.hives.as_ref()).is_some())
+                    Ok(webview2::runtime_version(env.hives.as_ref()).is_some())
+                })();
+                let _ = fs::remove_dir_all(&folder);
+                result
             })()
             .unwrap_or(false);
-            let _ = fs::remove_dir_all(&folder);
             log(
                 &env.layout,
                 &format!("WebView2 bootstrapper finished, runtime present: {ok}"),
@@ -579,6 +590,83 @@ mod tests {
             env.registry.delete_prefix().unwrap();
             fs::remove_dir_all(base).unwrap();
         }
+    }
+
+    #[test]
+    fn bootstrapper_preserves_preexisting_temporary_directory_and_linked_files() {
+        let base = scratch("occupied-bootstrapper");
+        let setup = build_setup(&base, "0.9.0", true);
+        let messages = Recorder::default();
+        let mut env = env_in(&base, setup, Box::new(NoWebView), messages.clone());
+        env.run_bootstrapper = true;
+        let folder = env
+            .temp
+            .join(format!("FairPlay-WebView2-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let original = base.join("original");
+        fs::write(&original, b"preserve existing data").unwrap();
+        fs::hard_link(&original, folder.join(BOOTSTRAPPER_FILE)).unwrap();
+        fs::write(folder.join("unrelated"), b"keep").unwrap();
+        assert_eq!(run_with(&mut env, &["--quiet".into()]), 1);
+        assert!(messages.0.borrow().is_empty());
+        assert_eq!(fs::read(&original).unwrap(), b"preserve existing data");
+        assert_eq!(
+            fs::read(folder.join(BOOTSTRAPPER_FILE)).unwrap(),
+            b"preserve existing data"
+        );
+        assert_eq!(fs::read(folder.join("unrelated")).unwrap(), b"keep");
+        env.registry.delete_prefix().unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn bootstrapper_preserves_preexisting_temporary_junction() {
+        let base = scratch("junction-bootstrapper");
+        let setup = build_setup(&base, "0.9.0", true);
+        let messages = Recorder::default();
+        let mut env = env_in(&base, setup, Box::new(NoWebView), messages.clone());
+        env.run_bootstrapper = true;
+        fs::create_dir_all(&env.temp).unwrap();
+        let folder = env
+            .temp
+            .join(format!("FairPlay-WebView2-{}", std::process::id()));
+        let original = base.join("original");
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join(BOOTSTRAPPER_FILE), b"preserve existing data").unwrap();
+        crate::testutil::directory_link(&original, &folder);
+        assert_eq!(run_with(&mut env, &["--quiet".into()]), 1);
+        assert!(messages.0.borrow().is_empty());
+        assert_eq!(
+            fs::read(original.join(BOOTSTRAPPER_FILE)).unwrap(),
+            b"preserve existing data"
+        );
+        assert!(folder.exists());
+        crate::testutil::remove_directory_link(&folder);
+        env.registry.delete_prefix().unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn bootstrapper_refuses_redirected_temp_parent_before_creating_files() {
+        let base = scratch("junction-bootstrapper-parent");
+        let setup = build_setup(&base, "0.9.0", true);
+        let messages = Recorder::default();
+        let mut env = env_in(&base, setup, Box::new(NoWebView), messages.clone());
+        env.run_bootstrapper = true;
+        let original = base.join("original");
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("keep"), b"preserve existing data").unwrap();
+        crate::testutil::directory_link(&original, &env.temp);
+        assert_eq!(run_with(&mut env, &["--quiet".into()]), 1);
+        assert!(messages.0.borrow().is_empty());
+        assert_eq!(
+            fs::read(original.join("keep")).unwrap(),
+            b"preserve existing data"
+        );
+        assert_eq!(fs::read_dir(&original).unwrap().count(), 1);
+        crate::testutil::remove_directory_link(&env.temp);
+        env.registry.delete_prefix().unwrap();
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
