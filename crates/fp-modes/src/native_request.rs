@@ -16,18 +16,7 @@ pub const BARE_REFUSAL_TEXT: &str = "DKU OJ did not accept this start request. C
 pub const UNVERIFIED_TEXT: &str = "DKU OJ's answer could not be verified, so nothing changed. Your PC remains locked. Try again, or ask your instructor.";
 /// Shown when the OJ could not be asked at all or answered with a server error; the request is retried.
 pub const BUSY_TEXT: &str = "DKU OJ is busy or cannot be reached right now. FairPlay will try again. Your PC remains locked.";
-/// `StartMessages.Tls` of the C# app: a certificate or pin refusal says the VPN is not the problem.
-pub const TLS_TEXT: &str = "A secure connection to DKU OJ could not be verified (certificate or security gateway). The VPN is not the problem. Your PC is still unlocked; ask your instructor or IT for help.";
-
-/// The kinds of network failure the C# `FailureClassifier` tells apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetworkFailureKind {
-    Network,
-    Timeout,
-    Tls,
-    Proxy,
-    Other,
-}
+pub use fp_core::network::{NetworkFailureKind, TLS_TEXT};
 
 /// Only claim and recover carry the lock id the OJ binds to the student's exam.
 pub fn sends_lock(path: &str) -> bool {

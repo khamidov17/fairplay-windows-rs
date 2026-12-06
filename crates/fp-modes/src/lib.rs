@@ -26,9 +26,9 @@ pub mod native_request;
 pub mod navigation;
 pub mod open_book;
 pub mod site_deny;
-pub mod site_rule;
+pub use fp_core::site_rule;
 pub mod university;
-mod util;
+pub(crate) use fp_core::uri as util;
 pub mod vpn;
 pub mod webview;
 

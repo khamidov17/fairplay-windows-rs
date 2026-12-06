@@ -121,27 +121,6 @@ pub fn site_matches(host: &str, entry: &str) -> bool {
     allowed::entry_matches(host, entry)
 }
 
-/// International names in an entry are converted to their ASCII (punycode) form, like .NET `IdnMapping`.
-fn idna_entry(site: &str) -> Option<String> {
-    let t = site.trim();
-    let (prefix, host) = match t.strip_prefix(WILDCARD_PREFIX) {
-        Some(rest) => (WILDCARD_PREFIX, rest),
-        None => ("", t),
-    };
-    if host.is_ascii() {
-        return Some(t.to_owned());
-    }
-    if host != host.trim()
-        || host
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || "/\\@:?#[]%*".contains(c))
-    {
-        return None;
-    }
-    let url = Url::parse(&format!("https://{host}/")).ok()?;
-    Some(format!("{prefix}{}", url.host_str()?))
-}
-
 /// An allowed-site entry in canonical form, or `None` when it is not one: a multi-label DNS host name
 /// (lowercase ASCII, no scheme, port, path, IP literal or single label), or "*." + such a host name that is
 /// not a shared suffix ("*.github.io", "*.co.uk" are refused).
@@ -149,7 +128,7 @@ pub fn normalize_site(site: &str) -> Option<String> {
     if site.trim().is_empty() {
         return None;
     }
-    allowed::normalized_entry(&idna_entry(site)?)
+    allowed::normalized_entry(site.trim())
 }
 
 /// Whether a sub-frame may load `u` as a teacher-allowed website: https on the default port, a DNS host name

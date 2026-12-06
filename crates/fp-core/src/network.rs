@@ -153,3 +153,16 @@ impl ServerReach {
         self.latest = None;
     }
 }
+
+/// `StartMessages.Tls` of the C# app: a certificate or pin refusal says the VPN is not the problem.
+pub const TLS_TEXT: &str = "A secure connection to DKU OJ could not be verified (certificate or security gateway). The VPN is not the problem. Your PC is still unlocked; ask your instructor or IT for help.";
+
+/// The kinds of network failure the C# `FailureClassifier` tells apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkFailureKind {
+    Network,
+    Timeout,
+    Tls,
+    Proxy,
+    Other,
+}

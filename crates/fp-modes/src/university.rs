@@ -16,35 +16,17 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use url::Url;
 
-#[path = "shared_suffix_data.rs"]
-mod suffix_data;
-
-pub use suffix_data::SHARED_SUFFIX_LIST;
+pub use fp_core::connect::shared_suffix_data::SHARED_SUFFIX_LIST;
 
 pub const MAX_ENTRIES: usize = 32;
 /// The Mac accepts up to 64 resource entries (the OJ signs at most 31); pages stay at 32.
 pub const MAX_RESOURCES: usize = 64;
 pub const MAX_ASSETS: usize = 16;
 
-const COUNTRY_SECOND_LEVELS: &[&str] = &[
-    "com", "net", "org", "edu", "gov", "mil", "ac", "co", "go", "or", "ne", "gob", "nic", "sch",
-    "gv",
-];
-
 /// The server's rule: on the list, a single label, a country-code second level (com.au), or a Blogger
-/// domain (blogspot.co.uk).
+/// domain (blogspot.co.uk). One implementation, in `fp_core::connect::allowed`.
 pub fn is_shared_suffix(suffix: &str) -> bool {
-    if SHARED_SUFFIX_LIST.binary_search(&suffix).is_ok() {
-        return true;
-    }
-    let labels: Vec<&str> = suffix.split('.').collect();
-    if labels.len() < 2 {
-        return true;
-    }
-    if labels.len() == 2 && labels[1].len() == 2 && COUNTRY_SECOND_LEVELS.contains(&labels[0]) {
-        return true;
-    }
-    labels[0] == "blogspot"
+    fp_core::connect::allowed::is_server_shared_suffix(suffix)
 }
 
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
