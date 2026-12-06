@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/fp-core", "crates/fp-windows", "crates/fp-harness", "crates/fp-shell"]
+members = ["crates/fp-core", "crates/fp-windows", "crates/fp-harness", "crates/fp-shell", "crates/fp-modes"]
 resolver = "2"
 
 [workspace.package]

@@ -304,6 +304,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fp-modes"
+version = "0.1.0"
+dependencies = [
+ "fp-core",
+ "rand_core",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "fp-shell"
 version = "0.1.0"
 dependencies = [
