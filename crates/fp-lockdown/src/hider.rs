@@ -249,6 +249,7 @@ impl WindowHider {
 
     /// Show everything we hid (this instance).
     pub fn restore_all(&mut self) {
+        let expected = serde_json::to_vec(&self.hidden.values().collect::<Vec<_>>()).ok();
         self.hidden.retain(|&hwnd, recorded| {
             if !self.desktop.is_window(hwnd) || !same_window(&*self.desktop, hwnd, recorded) {
                 return false;
@@ -257,10 +258,13 @@ impl WindowHider {
             !self.desktop.is_visible(hwnd)
         });
         self.hidden_apps.clear();
-        if self.hidden.is_empty() {
-            let _ = std::fs::remove_file(self.dir.join(FILE_NAME));
-        } else {
-            let _ = self.persist();
+        if let Some(expected) = expected {
+            let path = self.dir.join(FILE_NAME);
+            if self.hidden.is_empty() {
+                let _ = crate::journal::remove_matching(&path, &expected);
+            } else if crate::journal::read(&path, 256 * 1024).ok().as_ref() == Some(&expected) {
+                let _ = self.persist();
+            }
         }
         (self.log)("shell", "hidden window restoration attempted");
     }
@@ -336,10 +340,10 @@ pub fn restore_from_file(dir: &Path, desktop: &dyn DesktopHost) -> usize {
             }
         }
     } else {
-        // An unreadable record cannot be restored; drop it rather than retry for ever.
+        return 0;
     }
     if !incomplete {
-        let _ = std::fs::remove_file(path);
+        let _ = crate::journal::remove_matching(&path, &bytes);
     }
     shown
 }
@@ -567,6 +571,22 @@ mod tests {
     }
 
     #[test]
+    fn restore_all_preserves_a_replaced_journal() {
+        for refuse_show in [false, true] {
+            let mut r = rig();
+            r.desktop.add_window(50, 100, "Notepad", true);
+            r.hider.sweep();
+            r.desktop.with(|state| state.refuse_show = refuse_show);
+            std::fs::write(r.dir.join(FILE_NAME), b"changed evidence").unwrap();
+            r.hider.restore_all();
+            assert_eq!(
+                std::fs::read(r.dir.join(FILE_NAME)).unwrap(),
+                b"changed evidence"
+            );
+        }
+    }
+
+    #[test]
     fn restore_all_shows_everything_and_deletes_the_record() {
         let mut r = rig();
         r.desktop.add_window(50, 100, "Notepad", true);
@@ -611,6 +631,6 @@ mod tests {
         assert!(r.desktop.visible(50));
         std::fs::write(r.dir.join(FILE_NAME), "not json").unwrap();
         assert_eq!(restore_from_file(&r.dir, &*r.desktop), 0);
-        assert!(!r.dir.join(FILE_NAME).exists());
+        assert_eq!(std::fs::read(r.dir.join(FILE_NAME)).unwrap(), b"not json");
     }
 }

@@ -722,6 +722,9 @@ impl App {
     }
 
     pub(crate) fn connect_event(&mut self, event: &Event) {
+        if self.connect.covering && !matches!(event, Event::NetworkChanged { .. }) {
+            return;
+        }
         if self.connect_tabs_event(event) {
             return;
         }

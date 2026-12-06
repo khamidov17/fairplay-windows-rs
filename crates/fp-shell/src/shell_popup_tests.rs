@@ -1062,12 +1062,22 @@ fn exercise_connect_reference_profiles(shell: &Rc<Shell>, rules: &Rules, origin:
         "shared"
     );
     shell.open_view(make(702, ProfileKind::SharedPrivate { owner: 700 }));
+    crate::pane::callback_tests::assert_pending_close_is_cancelled_once(&main);
     shell.remove_view(&owner, true);
     pump_until("Connect owner closes pending reference", || {
         shell.pending_controllers.get() == 0
     });
     assert!(shell.view_by_brain(702).is_none());
     assert!(main.core().is_none());
+    let closed_ready = Rc::new(Cell::new(None));
+    let observed = closed_ready.clone();
+    main.when_scripts_ready(Box::new(move |result| {
+        observed.set(Some(result.is_err()));
+    }));
+    assert_eq!(closed_ready.get(), Some(true));
+    assert!(main.navigate(&format!("{origin}/closed-owner")).is_err());
+    assert!(main.unpark().is_err());
+    assert!(main.close().is_ok());
     pump_until("Connect owner profile wipe", || main.data_cleared());
     shell.open_view(make(703, ProfileKind::SharedPrivate { owner: 700 }));
     assert!(shell.view_by_brain(703).is_none());

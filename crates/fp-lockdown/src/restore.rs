@@ -53,24 +53,17 @@ pub struct Restorer {
 
 impl Restorer {
     pub fn restore_all(&self) -> RestoreOutcome {
-        let shell_was_changed = self.dir.join(shell_guard::FLAG_FILE).exists()
-            || self.dir.join(hider::FILE_NAME).exists();
+        let shell_was_changed = pending(&self.dir.join(shell_guard::FLAG_FILE))
+            || pending(&self.dir.join(hider::FILE_NAME));
         let registry_was_pending = guarded(false, || self.registry.has_pending());
 
         let taskbars_clean = guarded(false, || {
             shell_guard::restore_taskbars(&self.dir, &*self.desktop, &*self.log);
-            !self
-                .dir
-                .join(shell_guard::FLAG_FILE)
-                .try_exists()
-                .unwrap_or(true)
+            !pending(&self.dir.join(shell_guard::FLAG_FILE))
         });
         let (windows_shown, windows_clean) = guarded((0, false), || {
             let shown = hider::restore_from_file(&self.dir, &*self.desktop);
-            (
-                shown,
-                !self.dir.join(hider::FILE_NAME).try_exists().unwrap_or(true),
-            )
+            (shown, !pending(&self.dir.join(hider::FILE_NAME)))
         });
         let accessibility_clean = guarded(false, || self.settings.restore_accessibility_hotkeys());
         let machine_clean = guarded(false, || self.settings.restore_machine_policy());
@@ -103,16 +96,18 @@ pub fn restore_shell_and_machine(
 ) -> bool {
     let taskbars = guarded(false, || {
         shell_guard::restore_taskbars(dir, desktop, log);
-        !dir.join(shell_guard::FLAG_FILE)
-            .try_exists()
-            .unwrap_or(true)
+        !pending(&dir.join(shell_guard::FLAG_FILE))
     });
     let windows = guarded(false, || {
         hider::restore_from_file(dir, desktop);
-        !dir.join(hider::FILE_NAME).try_exists().unwrap_or(true)
+        !pending(&dir.join(hider::FILE_NAME))
     });
     let machine = guarded(false, || machine.restore());
     taskbars && windows && machine
+}
+
+fn pending(path: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn guarded<T>(fallback: T, f: impl FnOnce() -> T) -> T {
@@ -179,6 +174,59 @@ mod tests {
             log: crate::events::null_log(),
         };
         (r, order, desktop)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_shell_journal_links_keep_recovery_pending() {
+        for name in [hider::FILE_NAME, shell_guard::FLAG_FILE] {
+            let (r, _, _) = restorer(false, true, true);
+            let path = r.dir.join(name);
+            std::os::unix::fs::symlink(r.dir.join("missing"), &path).unwrap();
+            let out = r.restore_all();
+            assert!(out.shell_was_changed);
+            assert!(!out.shell_clean);
+            assert!(!out.clean());
+            assert!(std::fs::symlink_metadata(path).unwrap().is_symlink());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dangling_shell_junctions_keep_recovery_pending() {
+        for name in [hider::FILE_NAME, shell_guard::FLAG_FILE] {
+            let (r, _, _) = restorer(false, true, true);
+            let path = r.dir.join(name);
+            let target = r.dir.join("target");
+            std::fs::create_dir(&target).unwrap();
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&path)
+                .arg(&target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::remove_dir(target).unwrap();
+            let out = r.restore_all();
+            assert!(out.shell_was_changed);
+            assert!(!out.shell_clean);
+            assert!(!out.clean());
+            assert!(std::fs::symlink_metadata(&path).is_ok());
+            std::fs::remove_dir(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn corrupt_hidden_window_evidence_keeps_recovery_pending() {
+        let (r, _, _) = restorer(false, true, true);
+        let path = r.dir.join(hider::FILE_NAME);
+        std::fs::write(&path, b"corrupt evidence").unwrap();
+        let out = r.restore_all();
+        assert!(!out.shell_clean);
+        assert!(!out.clean());
+        assert_eq!(std::fs::read(path).unwrap(), b"corrupt evidence");
     }
 
     #[test]

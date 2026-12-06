@@ -234,15 +234,15 @@ impl ShellGuardCore {
 /// Show the taskbar again if we hid it. Safe to call any number of times, from any process.
 pub fn restore_taskbars(dir: &Path, desktop: &dyn DesktopHost, log: &dyn Fn(&str, &str)) {
     let flag = dir.join(FLAG_FILE);
-    if !flag.exists() {
+    let Ok(bytes) = crate::journal::read(&flag, 4096) else {
         return;
-    }
+    };
     let mut complete = true;
     for hwnd in desktop.taskbar_windows() {
         desktop.show(hwnd);
         complete &= desktop.is_visible(hwnd);
     }
-    if complete && std::fs::remove_file(&flag).is_ok() {
+    if complete && crate::journal::remove_matching(&flag, &bytes).is_ok() {
         log("shell", "taskbar restored");
     }
 }
@@ -455,6 +455,22 @@ mod tests {
         assert!(
             r.desktop
                 .with(|state| state.taskbars.iter().all(|entry| entry.1))
+        );
+    }
+
+    #[test]
+    fn oversized_taskbar_evidence_is_preserved_without_restoration() {
+        let r = rig(true, false);
+        let path = r.dir.join(FLAG_FILE);
+        let bytes = vec![b'x'; 4097];
+        std::fs::write(&path, &bytes).unwrap();
+        r.desktop
+            .with(|state| state.taskbars.iter_mut().for_each(|entry| entry.1 = false));
+        restore_taskbars(&r.dir, &*r.desktop, &|_, _| {});
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert!(
+            r.desktop
+                .with(|state| state.taskbars.iter().all(|entry| !entry.1))
         );
     }
 

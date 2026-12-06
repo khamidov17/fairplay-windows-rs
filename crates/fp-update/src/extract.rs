@@ -255,9 +255,29 @@ fn sha256_file(path: &Path) -> io::Result<String> {
 }
 
 fn list_files(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    if !crate::apply::directory_present(dir).map_err(io::Error::other)? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing staged directory",
+        ));
+    }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let kind = entry.file_type()?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        let kind = metadata.file_type();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reparse point inside the staged tree",
+                ));
+            }
+        }
         if kind.is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -543,6 +563,34 @@ mod tests {
         verify_tree(&dir, &m).unwrap();
         fs::remove_file(dir.join("FairPlay.Watchdog.exe")).unwrap();
         assert!(verify_tree(&dir, &m).is_err());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn verify_tree_refuses_linked_root_and_nested_directory_with_matching_bytes() {
+        for nested in [false, true] {
+            let t = TempDir::new("linked-tree");
+            let dir = t.path().join("app");
+            let package = fixtures::nupkg(
+                "1.2.3",
+                &[
+                    ("lib/app/FairPlay.Shell.exe", b"shell"),
+                    ("lib/app/assets/content", b"asset"),
+                ],
+            );
+            let manifest = run(package, "1.2.3", &dir).unwrap();
+            let path = if nested {
+                dir.join("assets")
+            } else {
+                dir.clone()
+            };
+            let outside = t.path().join("outside");
+            fs::rename(&path, &outside).unwrap();
+            crate::testutil::directory_link(&outside, &path);
+            assert!(verify_tree(&dir, &manifest).is_err());
+            assert_eq!(fs::read(dir.join("assets/content")).unwrap(), b"asset");
+            crate::testutil::remove_directory_link(&path);
+        }
     }
 
     #[test]

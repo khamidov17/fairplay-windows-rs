@@ -896,3 +896,173 @@ fn signed_reference_order_changes_reorder_buttons_without_reopening_views() {
         .unwrap();
     assert_eq!(labels, ["Exam", "second.example.org", "first.example.org"]);
 }
+
+#[test]
+fn reference_signin_never_treats_non_web_or_invalid_source_as_blank() {
+    let (mut rig, main, _) = running(PAGE);
+    let reference = reference_view(&rig, main);
+    rig.send(Event::ViewReady { view: reference });
+    let target = "https://accounts.google.com/login";
+    for source in [
+        "data:text/html,hello",
+        "about:srcdoc",
+        "file:///local.html",
+        "not a url",
+        "https://user@assets.school.test/",
+        "https://outside.test/",
+    ] {
+        rig.take();
+        let navigation = Query::Navigation(NavInfo {
+            view: reference,
+            nav_id: 200,
+            url: target.into(),
+            source: source.into(),
+            user_initiated: true,
+            redirected: false,
+            method: "GET".into(),
+            kind: fp_core::connect::scope::NavigationKind::Link,
+            open_tabs: 2,
+        });
+        assert!(
+            matches!(
+                rig.app.query(reference, &navigation),
+                Answer::Nav(NavDecision::Block { .. })
+            ),
+            "{source}"
+        );
+        assert_eq!(
+            rig.app.query(
+                reference,
+                &Query::NewWindow {
+                    url: target.into(),
+                    source: source.into(),
+                    user_initiated: true,
+                }
+            ),
+            Answer::NewWindow(NewWindowDecision::Refuse)
+        );
+        for query in [
+            Query::FrameNavigation {
+                url: target.into(),
+                source: source.into(),
+            },
+            Query::Resource {
+                method: Some("GET".into()),
+                url: target.into(),
+                source: source.into(),
+                kind: ResourceKind::Frame,
+            },
+        ] {
+            assert_eq!(
+                rig.app.query(reference, &query),
+                Answer::Allow(false),
+                "{source}"
+            );
+        }
+        assert!(
+            !rig.take()
+                .iter()
+                .any(|command| matches!(command, UiCommand::Navigate { .. }))
+        );
+    }
+    for source in ["", "about:blank", "https://assets.school.test/"] {
+        assert_eq!(
+            rig.app.query(
+                reference,
+                &Query::FrameNavigation {
+                    url: target.into(),
+                    source: source.into(),
+                }
+            ),
+            Answer::Allow(true)
+        );
+    }
+}
+
+#[test]
+fn reference_navigation_and_reload_start_loading_before_content_arrives() {
+    let (mut rig, main, _) = running(PAGE);
+    let reference = reference_view(&rig, main);
+    rig.send(Event::ViewReady { view: reference });
+    rig.send(Event::Toolbar(ToolbarAction::Button(format!(
+        "connect_tab_{reference}"
+    ))));
+    let complete = Event::NavigationCompleted {
+        view: reference,
+        nav_id: 300,
+        ok: true,
+        url: "https://assets.school.test/".into(),
+        http_status: Some(200),
+    };
+    rig.send(complete.clone());
+    rig.take();
+    assert_eq!(
+        rig.app.query(
+            reference,
+            &Query::Navigation(NavInfo {
+                view: reference,
+                nav_id: 301,
+                url: "https://assets.school.test/next".into(),
+                source: "https://assets.school.test/".into(),
+                user_initiated: true,
+                redirected: false,
+                method: "GET".into(),
+                kind: fp_core::connect::scope::NavigationKind::Link,
+                open_tabs: 2,
+            })
+        ),
+        Answer::Nav(NavDecision::Allow)
+    );
+    assert!(rig.app.take_output().commands.iter().any(
+        |command| matches!(command, UiCommand::SetToolbar(toolbar) if toolbar.loading.is_some())
+    ));
+    rig.send(complete);
+    rig.take();
+    rig.send(Event::Toolbar(ToolbarAction::Reload));
+    let output = rig.take();
+    let loading = output.iter().position(|command| matches!(command, UiCommand::SetToolbar(toolbar) if toolbar.loading.is_some())).unwrap();
+    let reload = output
+        .iter()
+        .position(|command| matches!(command, UiCommand::Reload { view } if *view == reference))
+        .unwrap();
+    assert!(loading < reload);
+}
+
+#[test]
+fn retained_exam_events_cannot_restore_connect_controls_after_signed_release() {
+    let (mut rig, main, state) = running(PAGE);
+    *state.lock().unwrap() = ExamState::Submitted;
+    rig.advance(Duration::from_secs(6), 1);
+    assert!(!rig.lock.is_locked());
+    assert!(rig.app.views.contains_key(&main));
+    rig.take();
+    for event in [
+        Event::ContentLoading { view: main },
+        Event::SourceChanged {
+            view: main,
+            url: PAGE.into(),
+        },
+        Event::NavigationCompleted {
+            view: main,
+            nav_id: 400,
+            ok: false,
+            url: PAGE.into(),
+            http_status: None,
+        },
+        Event::ProcessFailed {
+            view: main,
+            kind: ProcessFailure::Crashed,
+        },
+        Event::Toolbar(ToolbarAction::Reload),
+    ] {
+        rig.send(event);
+    }
+    assert!(!rig.take().iter().any(|command| matches!(command,
+        UiCommand::SetToolbar(toolbar) if toolbar.mode == ToolbarMode::ConnectExam
+    )));
+    rig.advance(Duration::from_secs(61), 1);
+    assert!(!rig.app.views.contains_key(&main));
+    assert!(rig.saw(
+        |command| matches!(command, UiCommand::CloseView { view, wipe: true } if *view == main)
+    ));
+}

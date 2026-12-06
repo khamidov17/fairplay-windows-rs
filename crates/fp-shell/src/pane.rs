@@ -451,7 +451,10 @@ impl Pane {
                     };
                     args.SetCancel(true)?;
                     args.SetHandled(true)?;
-                    let Some(pane) = weak.upgrade() else {
+                    let Some(pane) = weak
+                        .upgrade()
+                        .filter(|pane| !pane.parked.get() && pane.webview().is_some())
+                    else {
                         return Ok(());
                     };
                     let operation = args.DownloadOperation()?;
@@ -990,7 +993,9 @@ impl Pane {
     }
 
     pub(crate) fn when_scripts_ready(&self, ready: ReadyCallback) {
-        if self.script_pending.get() == 0 {
+        if self.webview().is_none() {
+            ready(Err(Error::from(E_POINTER)));
+        } else if self.script_pending.get() == 0 {
             ready(Ok(()));
         } else {
             *self.scripts_ready.borrow_mut() = Some(ready);
@@ -1100,11 +1105,11 @@ impl Pane {
     }
 
     pub fn navigate(&self, url: &str) -> Result<()> {
+        let webview = self.webview().ok_or_else(|| Error::from(E_POINTER))?;
         if self.script_pending.get() != 0 {
             *self.pending_navigation.borrow_mut() = Some(url.into());
             return Ok(());
         }
-        let webview = self.webview().ok_or_else(|| Error::from(E_POINTER))?;
         unsafe { webview.Navigate(&HSTRING::from(url)) }
     }
 
@@ -1439,15 +1444,23 @@ impl Pane {
 
     /// Closing the controller ends the private profile with it: cookies, storage and cache of this pane go.
     pub fn close(&self) -> Result<()> {
+        self.parked.set(true);
+        self.blank_pending.set(false);
+        self.pending_navigation.borrow_mut().take();
+        let ready = self.scripts_ready.borrow_mut().take();
         if let Some(assets) = self.assets.borrow_mut().take() {
             assets.close();
         }
         let controller = self.controller.borrow_mut().take();
         let _ = self.webview.borrow_mut().take();
-        match controller {
+        let result = match controller {
             Some(controller) => unsafe { controller.Close() },
             None => Ok(()),
+        };
+        if let Some(ready) = ready {
+            ready(Err(Error::from(E_POINTER)));
         }
+        result
     }
 }
 
@@ -1458,10 +1471,37 @@ fn source_of(webview: &ICoreWebView2) -> Option<String> {
 }
 
 #[cfg(test)]
-mod callback_tests {
+pub(crate) mod callback_tests {
     use super::*;
     use windows::Win32::System::Com::IStream;
     use windows::core::{PCWSTR, Ref, implement};
+
+    pub(crate) fn assert_pending_close_is_cancelled_once(pane: &Rc<Pane>) {
+        assert!(pane.core().is_some());
+        assert_eq!(pane.script_pending.get(), 0);
+        pane.script_pending.set(1);
+        pane.navigate("https://closed-pane.invalid/").unwrap();
+        assert!(pane.pending_navigation.borrow().is_some());
+        let calls = Rc::new(Cell::new(0));
+        let observed = calls.clone();
+        let weak = Rc::downgrade(pane);
+        pane.when_scripts_ready(Box::new(move |result| {
+            assert!(result.is_err());
+            observed.set(observed.get() + 1);
+            let pane = weak.upgrade().unwrap();
+            assert!(pane.core().is_none());
+            assert!(pane.pending_navigation.borrow().is_none());
+            assert!(pane.close().is_ok());
+        }));
+        assert_eq!(calls.get(), 0);
+        assert!(pane.close().is_ok());
+        assert_eq!(calls.get(), 1);
+        assert!(pane.close().is_ok());
+        assert_eq!(calls.get(), 1);
+        assert!(pane.scripts_ready.borrow().is_none());
+        assert!(pane.navigate("https://closed-pane.invalid/late").is_err());
+        assert!(pane.pending_navigation.borrow().is_none());
+    }
 
     #[implement(ICoreWebView2NavigationStartingEventArgs)]
     struct BrokenNavigation {

@@ -247,6 +247,11 @@ pub fn load_manifest(layout: &Layout, version: &str) -> Result<Manifest> {
     if !crate::paths::valid_version_component(version) {
         return Err(UpdateError::BadPackage("invalid version directory"));
     }
+    if !update_directory_present(layout, &layout.staged(version))? {
+        return Err(UpdateError::BadPackage(
+            "staged version directory is missing",
+        ));
+    }
     let bytes = read_limited(
         &layout.staged(version).join("manifest.json"),
         4 * 1024 * 1024,
@@ -507,6 +512,27 @@ pub(crate) fn directory_present(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+fn update_directory_present(layout: &Layout, path: &Path) -> Result<bool> {
+    let root = layout.root();
+    let relative = path
+        .strip_prefix(&root)
+        .map_err(|_| UpdateError::Journal("directory is outside the install root"))?;
+    let mut current = root;
+    if !directory_present(&current)? {
+        return Ok(false);
+    }
+    for component in relative.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err(UpdateError::Journal("invalid update directory component"));
+        }
+        current.push(component);
+        if !directory_present(&current)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub fn recover_interrupted(layout: &Layout, now: u64) -> Result<()> {
     let Some(mut journal) = Journal::load(layout)? else {
         return Ok(());
@@ -515,10 +541,10 @@ pub fn recover_interrupted(layout: &Layout, now: u64) -> Result<()> {
         return Ok(());
     }
     let (current, previous) = (layout.current(), layout.previous());
-    let current_present = directory_present(&current)?;
-    let previous_present = directory_present(&previous)?;
+    let current_present = update_directory_present(layout, &current)?;
+    let previous_present = update_directory_present(layout, &previous)?;
     if journal.state == State::RollingBack {
-        let failed_present = directory_present(&layout.root().join("failed"))?;
+        let failed_present = update_directory_present(layout, &layout.root().join("failed"))?;
         match (current_present, previous_present, failed_present) {
             (true, true, false) | (false, true, false | true) => {
                 swap_back(layout, &crate::download::ThreadSleeper)?;
@@ -537,7 +563,7 @@ pub fn recover_interrupted(layout: &Layout, now: u64) -> Result<()> {
         return Ok(());
     }
     let staged_app = staged_app_dir(layout, &journal.to);
-    let staged_present = directory_present(&staged_app)?;
+    let staged_present = update_directory_present(layout, &staged_app)?;
     let next = match (current_present, previous_present, staged_present) {
         (false, true, _) => {
             rename_retry(&previous, &current, &crate::download::ThreadSleeper)?;
@@ -596,6 +622,12 @@ pub fn swap(layout: &Layout, to: &str, sleeper: &dyn Sleeper) -> Result<()> {
     }
     let (current, previous) = (layout.current(), layout.previous());
     let staged_app = staged_app_dir(layout, to);
+    if !update_directory_present(layout, &current)?
+        || !update_directory_present(layout, &staged_app)?
+    {
+        return Err(UpdateError::Journal("update source directory is missing"));
+    }
+    update_directory_present(layout, &previous)?;
     remove_dir_all_if_exists(&previous)?;
     rename_retry(&current, &previous, sleeper)?;
     if let Err(error) = rename_retry(&staged_app, &current, sleeper) {
@@ -609,11 +641,13 @@ pub fn swap(layout: &Layout, to: &str, sleeper: &dyn Sleeper) -> Result<()> {
 pub fn swap_back(layout: &Layout, sleeper: &dyn Sleeper) -> Result<()> {
     let current = layout.current();
     let previous = layout.previous();
-    if !previous.exists() {
+    if !update_directory_present(layout, &previous)? {
         return Err(UpdateError::Journal("nothing to roll back to"));
     }
-    if current.exists() {
-        let failed = layout.root().join("failed");
+    let current_present = update_directory_present(layout, &current)?;
+    let failed = layout.root().join("failed");
+    update_directory_present(layout, &failed)?;
+    if current_present {
         remove_dir_all_if_exists(&failed)?;
         rename_retry(&current, &failed, sleeper)?;
         if let Err(error) = rename_retry(&previous, &current, sleeper) {
@@ -2035,6 +2069,59 @@ mod tests {
             startup_check(&fx.layout, "1.0.0", 5000),
             StartupAction::Proceed
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn swap_refuses_linked_directories_before_removing_backup() {
+        for slot in ["current", "previous", "staged", "staging", "version"] {
+            let fx = fixture();
+            fs::create_dir_all(fx.layout.previous()).unwrap();
+            fs::write(fx.layout.previous().join("keep"), b"backup").unwrap();
+            let path = match slot {
+                "current" => fx.layout.current(),
+                "previous" => fx.layout.previous(),
+                "staging" => fx.layout.staging(),
+                "version" => fx.layout.staged("1.1.0"),
+                _ => staged_app_dir(&fx.layout, "1.1.0"),
+            };
+            let outside = fx.layout.root().join("outside");
+            fs::rename(&path, &outside).unwrap();
+            crate::testutil::directory_link(&outside, &path);
+            assert!(swap(&fx.layout, "1.1.0", &NoSleep).is_err(), "{slot}");
+            if matches!(slot, "staging" | "version") {
+                assert!(load_manifest(&fx.layout, "1.1.0").is_err());
+            }
+            assert_eq!(read(fx.layout.main_exe()), "old shell");
+            assert_eq!(read(fx.layout.previous().join("keep")), "backup");
+            assert!(staged_app_dir(&fx.layout, "1.1.0").exists());
+            crate::testutil::remove_directory_link(&path);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn rollback_refuses_linked_slots_before_renaming_or_removing_evidence() {
+        for slot in ["current", "previous", "failed"] {
+            let fx = fixture();
+            swap(&fx.layout, "1.1.0", &NoSleep).unwrap();
+            let failed = fx.layout.root().join("failed");
+            fs::create_dir_all(&failed).unwrap();
+            fs::write(failed.join("keep"), b"failed evidence").unwrap();
+            let path = match slot {
+                "current" => fx.layout.current(),
+                "previous" => fx.layout.previous(),
+                _ => failed.clone(),
+            };
+            let outside = fx.layout.root().join("outside");
+            fs::rename(&path, &outside).unwrap();
+            crate::testutil::directory_link(&outside, &path);
+            assert!(swap_back(&fx.layout, &NoSleep).is_err(), "{slot}");
+            assert_eq!(read(fx.layout.main_exe()), "new shell 1.1.0");
+            assert_eq!(read(fx.layout.previous().join(MAIN_EXE)), "old shell");
+            assert_eq!(read(failed.join("keep")), "failed evidence");
+            crate::testutil::remove_directory_link(&path);
+        }
     }
 
     #[test]

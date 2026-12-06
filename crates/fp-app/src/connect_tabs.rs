@@ -12,6 +12,14 @@ pub(super) struct Tabs {
     active: Option<ViewId>,
     loading: BTreeSet<ViewId>,
 }
+
+fn reference_source(raw: &str) -> Result<Option<Url>, ()> {
+    if raw.is_empty() {
+        Ok(None)
+    } else {
+        fp_core::uri::parse_url(raw).map(Some).ok_or(())
+    }
+}
 impl App {
     pub(super) fn connect_sync_tabs(&mut self) {
         if !self.connect_owns_lock() {
@@ -88,6 +96,8 @@ impl App {
                     .get(&view)
                     .is_some_and(|v| v.source != url.as_str())
             {
+                self.connect_mark_loading(view);
+                self.connect_toolbar(self.connect.status_text.clone());
                 self.view_command(
                     view,
                     UiCommand::Navigate {
@@ -339,6 +349,10 @@ impl App {
                         }
                         _ => return false,
                     };
+                    if matches!(action, ToolbarAction::Reload) {
+                        self.connect_mark_loading(view);
+                        self.connect_toolbar(self.connect.status_text.clone());
+                    }
                     self.view_command(view, command);
                     return true;
                 }
@@ -354,52 +368,67 @@ impl App {
             return Some(Answer::deny(query));
         }
         let tab = self.connect.tabs.views.get(&view).cloned();
-        let (target, current, redirected, link, popup) = match query {
-            Query::Navigation(info) => (
-                web_url(&info.url),
-                web_url(&info.source),
-                info.redirected,
-                info.user_initiated
-                    && !info.redirected
-                    && info.kind == NavigationKind::Link
-                    && info.method.eq_ignore_ascii_case("GET"),
-                false,
-            ),
-            Query::NewWindow {
-                url,
-                user_initiated,
-                source,
-            } => (web_url(url), web_url(source), false, *user_initiated, true),
-            Query::FrameNavigation { url, source } => {
-                return tab.map(|spec| {
-                    Answer::Allow(Url::parse(url).is_ok_and(|target| {
-                        spec.allows_frame(&target, Url::parse(source).ok().as_ref())
-                    }))
-                });
+        let reference_current = if tab.is_some() {
+            let source = match query {
+                Query::Navigation(info) => Some(info.source.as_str()),
+                Query::NewWindow { source, .. }
+                | Query::FrameNavigation { source, .. }
+                | Query::Resource { source, .. } => Some(source.as_str()),
+                _ => None,
+            };
+            match source.map(reference_source).transpose() {
+                Ok(source) => source.flatten(),
+                Err(()) => return Some(Answer::deny(query)),
             }
-            Query::Resource {
-                url, kind, source, ..
-            } => {
-                return tab.map(|spec| {
-                    Answer::Allow(Url::parse(url).is_ok_and(|target| {
-                        if *kind == ResourceKind::Subresource {
-                            matches!(target.scheme(), "https" | "blob" | "data")
-                                && target.username().is_empty()
-                                && target.password().is_none()
-                        } else {
-                            spec.allows_frame(&target, Url::parse(source).ok().as_ref())
-                        }
-                    }))
-                });
-            }
-            _ => return tab.map(|_| Answer::deny(query)),
+        } else {
+            None
         };
+        let (target, redirected, link, popup) =
+            match query {
+                Query::Navigation(info) => (
+                    web_url(&info.url),
+                    info.redirected,
+                    info.user_initiated
+                        && !info.redirected
+                        && info.kind == NavigationKind::Link
+                        && info.method.eq_ignore_ascii_case("GET"),
+                    false,
+                ),
+                Query::NewWindow {
+                    url,
+                    user_initiated,
+                    ..
+                } => (web_url(url), false, *user_initiated, true),
+                Query::FrameNavigation { url, .. } => {
+                    return tab.map(|spec| {
+                        Answer::Allow(Url::parse(url).is_ok_and(|target| {
+                            spec.allows_frame(&target, reference_current.as_ref())
+                        }))
+                    });
+                }
+                Query::Resource { url, kind, .. } => {
+                    return tab.map(|spec| {
+                        Answer::Allow(Url::parse(url).is_ok_and(|target| {
+                            if *kind == ResourceKind::Subresource {
+                                matches!(target.scheme(), "https" | "blob" | "data")
+                                    && target.username().is_empty()
+                                    && target.password().is_none()
+                            } else {
+                                spec.allows_frame(&target, reference_current.as_ref())
+                            }
+                        }))
+                    });
+                }
+                _ => return tab.map(|_| Answer::deny(query)),
+            };
         let Some(target) = target else {
             return Some(Answer::deny(query));
         };
         if let Some(spec) = &tab
-            && spec.allows_page(&target, current.as_ref(), redirected)
+            && spec.allows_page(&target, reference_current.as_ref(), redirected)
         {
+            self.connect_mark_loading(view);
+            self.connect_toolbar(self.connect.status_text.clone());
             if popup {
                 self.view_command(
                     view,
