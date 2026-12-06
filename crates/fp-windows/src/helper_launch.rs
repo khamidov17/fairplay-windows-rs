@@ -48,6 +48,14 @@ impl HelperPin {
     pub const fn sha256(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
+
+    /// The watchdog pin the release workflow embedded in this build. A build without one cannot
+    /// launch any helper.
+    pub fn from_release(
+        config: &fp_core::config::ReleaseConfig,
+    ) -> Result<Self, fp_core::config::ConfigError> {
+        config.trusted_watchdog_sha256().map(|digest| Self(*digest))
+    }
 }
 
 pub struct VerifiedHelper {

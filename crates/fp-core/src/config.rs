@@ -218,7 +218,21 @@ pub struct NativeTrustConfig<'a> {
     pub watchdog_sha256: &'a [u8; 32],
 }
 
+/// The release configuration compiled into this binary, or `None` when the build was made without
+/// `FAIRPLAY_RELEASE_CONFIG_FILE`. It cannot be replaced at run time: no file, environment variable
+/// or argument is consulted.
+pub fn embedded_release_json() -> Option<&'static str> {
+    const RAW: &str = include_str!(concat!(env!("OUT_DIR"), "/release-config.json"));
+    (!RAW.is_empty()).then_some(RAW)
+}
+
 impl ReleaseConfig {
+    /// The compiled-in configuration. A build without one is not configured (`Missing`) and must
+    /// refuse to run; there is no development fallback.
+    pub fn embedded() -> Result<Self, ConfigError> {
+        Self::from_embedded_json(embedded_release_json())
+    }
+
     pub fn from_embedded_json(raw: Option<&str>) -> Result<Self, ConfigError> {
         let raw = raw.filter(|s| !s.is_empty()).ok_or(ConfigError::Missing)?;
         if raw.len() > MAX_CONFIG_BYTES {
@@ -295,6 +309,13 @@ impl ReleaseConfig {
                 .as_ref()
                 .ok_or(ConfigError::NativeTrust)?,
         })
+    }
+
+    /// The pinned SHA-256 of the one helper the app may launch (the published watchdog).
+    pub fn trusted_watchdog_sha256(&self) -> Result<&[u8; 32], ConfigError> {
+        self.watchdog_sha256
+            .as_ref()
+            .ok_or(ConfigError::NativeTrust)
     }
 
     pub fn legacy_watchdog_dll_sha256(&self) -> Option<&[u8; 32]> {

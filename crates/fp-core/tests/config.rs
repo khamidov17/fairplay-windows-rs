@@ -558,3 +558,31 @@ fn certificate_evidence_rejects_wrong_leaf_empty_and_oversized_chains() {
         );
     }
 }
+
+#[test]
+fn embedded_release_configuration_is_either_absent_or_valid() {
+    match fp_core::config::embedded_release_json() {
+        None => assert_eq!(
+            ReleaseConfig::embedded().unwrap_err(),
+            fp_core::config::ConfigError::Missing
+        ),
+        Some(raw) => {
+            let config = ReleaseConfig::embedded().expect("the embedded release config must parse");
+            assert!(config.server().url().scheme() == "https");
+            assert!(raw.len() <= fp_core::config::MAX_CONFIG_BYTES);
+        }
+    }
+}
+
+#[test]
+fn trusted_watchdog_pin_comes_only_from_the_release_configuration() {
+    let mut value = build();
+    let without = load(value.clone()).unwrap();
+    assert!(without.trusted_watchdog_sha256().is_err());
+    value["WatchdogSha256"] = "ab".repeat(32).into();
+    let with = load(value.clone()).unwrap();
+    assert_eq!(with.trusted_watchdog_sha256().unwrap(), &[0xab; 32]);
+    value["WatchdogSha256"] = "zz".repeat(32).into();
+    let malformed = load(value.clone()).unwrap();
+    assert!(malformed.trusted_watchdog_sha256().is_err());
+}

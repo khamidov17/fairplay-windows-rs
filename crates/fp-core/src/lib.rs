@@ -26,6 +26,7 @@ pub mod polite;
 pub mod process_consent;
 pub mod process_policy;
 pub mod proxy;
+pub mod proxy_auth;
 pub mod recovery;
 pub mod screen;
 pub mod site_rule;

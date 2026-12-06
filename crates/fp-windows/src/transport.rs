@@ -1,7 +1,9 @@
 use crate::proxy::{ProxyRoute, resolve_proxy};
+use crate::proxy_credentials::WindowsDefaultCredentials;
 use crate::tls::ServerCertificateVerifier;
 use fp_core::config::{DevelopmentConfig, ReleaseConfig, ServerAddress};
-use fp_core::http::{ApiRequest, ApiResponse, Method, read_connect_response, read_response};
+use fp_core::http::{ApiRequest, ApiResponse, Method, read_response};
+use fp_core::proxy_auth::{TunnelError, open_tunnel};
 use fp_core::transport_policy::{MAX_CERTIFICATE_BYTES, MAX_CHAIN_CERTIFICATES, REQUEST_TIMEOUT};
 use schannel::schannel_cred::{Direction, Protocol, SchannelCred};
 use schannel::tls_stream::{Builder, CertValidationResult, HandshakeError};
@@ -285,22 +287,25 @@ fn execute(
                     } else {
                         format!("{host}:{port}")
                     };
-                    let tunnel =
-                        format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
-                    stream.write_all(tunnel.as_bytes()).map_err(|error| {
-                        task_operation.classify_io(error, TransportError::Proxy)
+                    let proxy_host = match &route {
+                        ProxyRoute::HttpConnect { host, .. } => host.as_str(),
+                        ProxyRoute::Direct => return Err(TransportError::Proxy),
+                    };
+                    open_tunnel(
+                        &mut stream,
+                        &authority,
+                        proxy_host,
+                        &mut WindowsDefaultCredentials,
+                    )
+                    .map_err(|error| match error {
+                        TunnelError::Io(error) => {
+                            task_operation.classify_io(error, TransportError::Proxy)
+                        }
+                        TunnelError::AuthenticationRequired => {
+                            TransportError::ProxyAuthenticationRequired
+                        }
+                        TunnelError::Refused => TransportError::Proxy,
                     })?;
-                    stream.flush().map_err(|error| {
-                        task_operation.classify_io(error, TransportError::Proxy)
-                    })?;
-                    let mut reader = BufReader::with_capacity(1, &mut stream);
-                    match read_connect_response(&mut reader)
-                        .map_err(|error| task_operation.classify_io(error, TransportError::Proxy))?
-                    {
-                        200..300 => {}
-                        407 => return Err(TransportError::ProxyAuthenticationRequired),
-                        _ => return Err(TransportError::Proxy),
-                    }
                 }
                 if let Some(verifier) = verifier {
                     let verified = Arc::new(AtomicBool::new(false));
@@ -884,6 +889,58 @@ mod tests {
                 .unwrap()
                 .contains("private-")
         );
+    }
+
+    #[test]
+    fn ntlm_challenge_is_answered_with_default_credentials_only_and_a_bad_continuation_stops() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept(listener);
+            let first = read_request(&mut stream).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"x\"\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n",
+                )
+                .unwrap();
+            let second = read_request(&mut stream).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: NTLM AAAA\r\nContent-Length: 0\r\n\r\n",
+                )
+                .unwrap();
+            (first, second)
+        });
+        let verifier = ServerCertificateVerifier::for_transport_test(
+            "127.0.0.1",
+            CertificatePins::parse(&[pin()]).unwrap(),
+            ROOT,
+        );
+        let result = execute(
+            &server_address(port, true),
+            Some(Arc::new(verifier)),
+            Arc::new(AtomicBool::new(false)),
+            request(),
+            &Cancellation::default(),
+            Duration::from_secs(5),
+            Some(ProxyRoute::HttpConnect {
+                host: "127.0.0.1".into(),
+                port,
+            }),
+        );
+        assert!(matches!(
+            result,
+            Err(TransportError::ProxyAuthenticationRequired)
+        ));
+        let (first, second) = server.join().unwrap();
+        let first = String::from_utf8(first).unwrap();
+        let second = String::from_utf8(second).unwrap();
+        assert!(!first.contains("Proxy-Authorization"));
+        assert!(
+            second.contains("Proxy-Authorization: NTLM TlRMTVNTUAAB"),
+            "{second}"
+        );
+        assert!(!second.contains("Basic") && !second.contains("private-"));
     }
 
     #[test]

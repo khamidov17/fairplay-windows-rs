@@ -14,6 +14,7 @@ pub mod pending_store;
 pub mod process_effects;
 pub mod process_observation;
 pub mod proxy;
+pub mod proxy_credentials;
 pub mod recovery;
 pub mod runtime;
 pub mod screen;

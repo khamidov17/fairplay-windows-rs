@@ -261,6 +261,71 @@ pub fn read_connect_response(reader: &mut impl BufRead) -> io::Result<u16> {
     }
 }
 
+/// One answer to a `CONNECT`: the status, every `Proxy-Authenticate` challenge and whether the
+/// connection is still usable for another request (its body was small and fully consumed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectReply {
+    pub status: u16,
+    pub challenges: Vec<String>,
+    pub reusable: bool,
+}
+
+const MAX_CHALLENGE_BODY: usize = 8192;
+
+/// Like [`read_connect_response`], but keeps the proxy's challenges and drains a small `407` body so
+/// a connection-bound scheme (NTLM, Negotiate) can continue on the same connection.
+pub fn read_connect_reply(reader: &mut impl BufRead) -> io::Result<ConnectReply> {
+    let mut total = 0;
+    loop {
+        let raw = read_header_block(reader, &mut total)?;
+        let (status, headers) = parse_headers(&raw)?;
+        if status == 101 {
+            return Err(invalid());
+        }
+        if (100..200).contains(&status) {
+            continue;
+        }
+        let challenges = headers
+            .iter()
+            .filter(|(name, _)| name == "proxy-authenticate")
+            .map(|(_, value)| value.clone())
+            .collect();
+        let mut reusable = status == 407;
+        if reusable {
+            let mut length = None;
+            for (name, value) in &headers {
+                match name.as_str() {
+                    "transfer-encoding" => reusable = false,
+                    "connection" | "proxy-connection"
+                        if value.to_ascii_lowercase().contains("close") =>
+                    {
+                        reusable = false;
+                    }
+                    "content-length" => {
+                        if length.is_some() {
+                            return Err(invalid());
+                        }
+                        length = Some(value.parse::<usize>().map_err(|_| invalid())?);
+                    }
+                    _ => {}
+                }
+            }
+            match length {
+                Some(length) if reusable && length <= MAX_CHALLENGE_BODY => {
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body)?;
+                }
+                _ => reusable = false,
+            }
+        }
+        return Ok(ConnectReply {
+            status,
+            challenges,
+            reusable,
+        });
+    }
+}
+
 fn set_once(slot: &mut Option<String>, value: &str) -> io::Result<()> {
     if slot.is_some() {
         return Err(invalid());
