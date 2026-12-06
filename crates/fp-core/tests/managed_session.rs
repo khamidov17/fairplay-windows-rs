@@ -441,3 +441,41 @@ fn prelock_hand_in_cannot_authorize_a_later_lock_but_key_fetch_survives() {
     let immediate = s.begin_beat(2, 101, true, "pending=1,blk=1").unwrap();
     assert_eq!(body(&immediate)["locked"], true);
 }
+
+#[test]
+fn immediate_beat_bypasses_only_schedule_and_preserves_inflight_and_signature_rules() {
+    let mut s = locked();
+    let first = s.begin_beat(0, 100, true, "first").unwrap();
+    assert!(matches!(
+        s.begin_beat_now(1, 99, true, "overlap"),
+        Err(SessionError::Busy)
+    ));
+    s.complete_beat(first.id, 1, Some(200), &json!({})).unwrap();
+    assert!(matches!(
+        s.begin_beat(2, 99, true, "scheduled"),
+        Err(SessionError::NotDue)
+    ));
+    let fresh = s.begin_beat_now(2, 99, true, "fresh").unwrap();
+    assert_eq!(
+        body(&fresh),
+        json!({
+            "session": SESSION, "device_id": DEVICE, "ts": 101, "locked": true,
+            "checks": "fresh", "signature": signing::sign(KEY, &signing::beat_message(ATTEMPT, SESSION, DEVICE, 101, true, "fresh"))
+        })
+    );
+    assert!(matches!(
+        s.begin_beat_now(3, 99, true, "overlap"),
+        Err(SessionError::Busy)
+    ));
+    s.complete_beat(fresh.id, 3, Some(200), &json!({})).unwrap();
+    assert!(matches!(
+        s.begin_beat(5_001, 100, true, "scheduled"),
+        Err(SessionError::NotDue)
+    ));
+    assert!(s.begin_beat(5_002, 100, true, "scheduled").is_ok());
+    s.clear_exam();
+    assert!(matches!(
+        s.begin_beat_now(5_003, 101, true, "unbound"),
+        Err(SessionError::NoSession)
+    ));
+}

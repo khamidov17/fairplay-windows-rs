@@ -388,3 +388,24 @@ fn popup_admission_requires_an_observed_allowed_opener_frame() {
     assert!(!rig.saw(|command| matches!(command, UiCommand::OpenView { .. })));
     assert!(rig.lock.is_locked());
 }
+
+#[test]
+fn crashed_canvas_reopens_quiz_start_but_transient_process_failures_do_not() {
+    let (mut rig, view) = begin("/submitted$");
+    commit(&mut rig, view, TAKE);
+    rig.take();
+    for kind in [ProcessFailure::Hung, ProcessFailure::GpuLost] {
+        rig.send(Event::ProcessFailed { view, kind });
+    }
+    assert!(!rig.saw(|command| matches!(
+        command,
+        UiCommand::Navigate { .. } | UiCommand::Reload { .. }
+    )));
+    rig.send(Event::ProcessFailed {
+        view,
+        kind: ProcessFailure::Crashed,
+    });
+    assert!(rig.saw(|command| matches!(command, UiCommand::Navigate { view: target, url } if *target == view && url == START)));
+    assert!(rig.app.canvas.exam.as_ref().unwrap().locked_in());
+    assert!(rig.lock.is_locked());
+}

@@ -39,8 +39,23 @@ impl Fixture {
         )
     }
 
-    fn untouched(&self) {
-        assert_eq!(std::fs::read_dir(&self.0).unwrap().count(), 0);
+    fn no_recovery_records(&self, reporter_attached: bool) {
+        let mut entries = std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        let expected = if reporter_attached {
+            vec![std::ffi::OsString::from("event-outbox.gate")]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(entries, expected);
+        if reporter_attached {
+            let gate = std::fs::symlink_metadata(self.0.join("event-outbox.gate")).unwrap();
+            assert!(gate.is_file());
+            assert_eq!(gate.len(), 0);
+        }
     }
 }
 
@@ -106,7 +121,7 @@ fn owner() -> Owner {
 }
 
 #[test]
-fn actual_helper_acknowledges_both_process_lifetimes_and_release_exits_without_files() {
+fn actual_helper_acknowledges_both_process_lifetimes_and_release_exits_without_recovery_records() {
     let fixture = Fixture::new();
     let owner = owner();
     let mut child = fixture.spawn(owner);
@@ -120,7 +135,7 @@ fn actual_helper_acknowledges_both_process_lifetimes_and_release_exits_without_f
         .unwrap();
     child.0.stdin.take();
     assert_eq!(child.exit(), 0);
-    fixture.untouched();
+    fixture.no_recovery_records(true);
 }
 
 #[test]
@@ -139,7 +154,7 @@ fn channel_closure_without_release_does_not_restore_or_exit_while_parent_lives()
     child.0.stdin.take();
     std::thread::sleep(Duration::from_millis(400));
     assert!(child.0.try_wait().unwrap().is_none());
-    fixture.untouched();
+    fixture.no_recovery_records(true);
 }
 
 #[test]
@@ -160,5 +175,5 @@ fn substituted_parent_creation_time_is_rejected_before_readiness_or_recovery() {
         .read_to_end(&mut bytes)
         .unwrap();
     assert!(bytes.is_empty());
-    fixture.untouched();
+    fixture.no_recovery_records(false);
 }

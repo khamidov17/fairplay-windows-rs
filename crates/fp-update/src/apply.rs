@@ -512,7 +512,7 @@ pub(crate) fn directory_present(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn update_directory_present(layout: &Layout, path: &Path) -> Result<bool> {
+pub(crate) fn update_directory_present(layout: &Layout, path: &Path) -> Result<bool> {
     let root = layout.root();
     let relative = path
         .strip_prefix(&root)

@@ -285,7 +285,7 @@ pub fn pane_event(shell: &Rc<Shell>, pane: &Rc<Pane>, event: PaneEvent) {
                 },
             }
         }
-        PaneEvent::Failed => {
+        PaneEvent::Failed | PaneEvent::ProcessExited => {
             dialog.close_later();
             if dialog.is_exit() {
                 shell.ask(|b| b.exit_code_cancelled());

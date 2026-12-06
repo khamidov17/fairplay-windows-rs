@@ -57,12 +57,39 @@ pub fn download_and_stage(
             "package name does not match the version",
         ));
     }
-    dirs.create_private(&layout.staging())?;
     let downloads = downloads_dir(layout);
+    crate::apply::update_directory_present(layout, &downloads)?;
+    dirs.create_private(&layout.staging())?;
     fs::create_dir_all(&downloads)?;
+    crate::apply::update_directory_present(layout, &downloads)?;
+    let staging_entries = fs::read_dir(layout.staging())?.collect::<io::Result<Vec<_>>>()?;
+    let download_entries = fs::read_dir(&downloads)?.collect::<io::Result<Vec<_>>>()?;
+    for entry in staging_entries.iter().chain(&download_entries) {
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_symlink() {
+            return Err(UpdateError::BadPackage("linked staging entry"));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+            {
+                return Err(UpdateError::BadPackage("reparse staging entry"));
+            }
+        }
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(UpdateError::BadPackage("invalid staging entry"));
+        }
+    }
+    for entry in &download_entries {
+        if !crate::fsutil::single_file_present(&entry.path())? {
+            return Err(UpdateError::BadPackage("download entry disappeared"));
+        }
+    }
     // Other versions' leftovers go; this version's partial download stays so it can resume.
-    for entry in fs::read_dir(layout.staging())? {
-        let entry = entry?;
+    for entry in staging_entries {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name != "downloads" {
             if entry.file_type()?.is_dir() {
@@ -72,8 +99,7 @@ pub fn download_and_stage(
             }
         }
     }
-    for entry in fs::read_dir(&downloads)? {
-        let entry = entry?;
+    for entry in download_entries {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with(&found.file_name) {
             let _ = fs::remove_file(entry.path());
@@ -268,5 +294,90 @@ mod tests {
         run(&l, &found(&pkg, "1.1.0"), &source, &|| true).unwrap();
         assert!(!l.staged("0.9.9").exists());
         assert!(source.requests.borrow().len() >= 2);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn linked_staging_slots_are_refused_before_cleanup_or_download() {
+        for slot in ["root", "staging", "downloads", "version"] {
+            let t = TempDir::new("linked-staging");
+            let l = test_layout(t.path());
+            fs::create_dir_all(downloads_dir(&l)).unwrap();
+            fs::create_dir_all(l.staged("0.9.9")).unwrap();
+            fs::write(l.staged("0.9.9").join("keep"), b"old evidence").unwrap();
+            fs::write(downloads_dir(&l).join("keep"), b"download evidence").unwrap();
+            let path = match slot {
+                "root" => l.root(),
+                "staging" => l.staging(),
+                "downloads" => downloads_dir(&l),
+                _ => l.staged("0.9.9"),
+            };
+            let outside = t.path().join("outside");
+            fs::rename(&path, &outside).unwrap();
+            crate::testutil::directory_link(&outside, &path);
+            let pkg = standard("1.1.0");
+            let source = MockSource::new(pkg.clone());
+            assert!(
+                run(&l, &found(&pkg, "1.1.0"), &source, &|| true).is_err(),
+                "{slot}"
+            );
+            assert!(source.requests.borrow().is_empty());
+            assert_eq!(
+                fs::read(l.staged("0.9.9").join("keep")).unwrap(),
+                b"old evidence"
+            );
+            assert_eq!(
+                fs::read(downloads_dir(&l).join("keep")).unwrap(),
+                b"download evidence"
+            );
+            crate::testutil::remove_directory_link(&path);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_partial_download_is_refused_without_truncating_target() {
+        let t = TempDir::new("linked-part");
+        let l = test_layout(t.path());
+        fs::create_dir_all(downloads_dir(&l)).unwrap();
+        let outside = t.path().join("outside");
+        fs::write(&outside, b"keep").unwrap();
+        let pkg = standard("1.1.0");
+        let f = found(&pkg, "1.1.0");
+        let partial = downloads_dir(&l).join(format!("{}.part", f.file_name));
+        std::os::unix::fs::symlink(&outside, &partial).unwrap();
+        let source = MockSource::new(pkg);
+        assert!(run(&l, &f, &source, &|| true).is_err());
+        assert!(source.requests.borrow().is_empty());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert!(
+            fs::symlink_metadata(partial)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+    #[test]
+    fn hardlinked_partial_download_is_refused_before_cleanup() {
+        let t = TempDir::new("hardlinked-part");
+        let l = test_layout(t.path());
+        fs::create_dir_all(downloads_dir(&l)).unwrap();
+        fs::create_dir_all(l.staged("0.9.9")).unwrap();
+        fs::write(l.staged("0.9.9").join("keep"), b"old evidence").unwrap();
+        let outside = t.path().join("outside");
+        fs::write(&outside, b"keep").unwrap();
+        let pkg = standard("1.1.0");
+        let f = found(&pkg, "1.1.0");
+        let partial = downloads_dir(&l).join(format!("{}.part", f.file_name));
+        fs::hard_link(&outside, &partial).unwrap();
+        let source = MockSource::new(pkg);
+        assert!(run(&l, &f, &source, &|| true).is_err());
+        assert!(source.requests.borrow().is_empty());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert_eq!(fs::read(&partial).unwrap(), b"keep");
+        assert_eq!(
+            fs::read(l.staged("0.9.9").join("keep")).unwrap(),
+            b"old evidence"
+        );
     }
 }

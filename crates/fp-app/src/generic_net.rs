@@ -319,8 +319,9 @@ impl App {
     /// beat. The address is loaded exactly as given and is never logged or stored. Two tries, each with a
     /// new `ts` (a signed request is accepted once).
     pub(crate) fn external_open_with_ticket(&mut self, plain: Url) {
+        self.generic.ticket_generation = self.generic.ticket_generation.wrapping_add(1);
         self.generic.ticket_wait = Some((plain, self.now() + Duration::from_secs(10)));
-        self.server_beat();
+        self.server_beat_now();
         if self.srv.beat_pending.is_none() {
             self.external_ticket_beat_ready();
         }
@@ -379,7 +380,11 @@ impl App {
         let Some(request) = self.ext_request(Method::Post, endpoint, Some(body)) else {
             return;
         };
+        let ticket_generation = self.generic.ticket_generation;
         self.ext_http(request, move |app, status, body| {
+            if app.generic.ticket_generation != ticket_generation {
+                return;
+            }
             let Some(exam) = app
                 .generic
                 .exam

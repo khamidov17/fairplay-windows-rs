@@ -2725,7 +2725,7 @@ impl Shell {
                 }
             }
             PaneEvent::Message { source, json } => self.pane_message(&view, source, json),
-            PaneEvent::Failed
+            PaneEvent::ProcessExited
                 if self.brain.borrow().application().is_some() && view.kind != ViewKind::Start =>
             {
                 self.application_event(fp_app::api::Event::ProcessFailed {
@@ -2733,7 +2733,15 @@ impl Shell {
                     kind: fp_app::api::ProcessFailure::Crashed,
                 });
             }
-            PaneEvent::Failed => match view.kind {
+            PaneEvent::Failed
+                if self.brain.borrow().application().is_some() && view.kind != ViewKind::Start =>
+            {
+                self.application_event(fp_app::api::Event::ViewFailed {
+                    view: view.brain_id,
+                    reason: "browser initialization or navigation failed".into(),
+                });
+            }
+            PaneEvent::Failed | PaneEvent::ProcessExited => match view.kind {
                 ViewKind::Start => self.fail(Error::from(E_FAIL)),
                 ViewKind::Site => self.set_message(&view, ui::SITE_FAILED, true),
                 _ => {

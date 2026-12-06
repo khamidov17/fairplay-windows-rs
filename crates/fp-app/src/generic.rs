@@ -57,6 +57,7 @@ pub(crate) struct GenericState {
     pub reach: ServerReach,
     pub events: BTreeMap<String, Duration>,
     pub last_ticket_ts: i64,
+    pub ticket_generation: u64,
     pub ticket_wait: Option<(Url, Duration)>,
     starting: bool,
     sequence: u64,
@@ -71,6 +72,7 @@ impl GenericState {
             reach: ServerReach::new(),
             events: BTreeMap::new(),
             last_ticket_ts: 0,
+            ticket_generation: 0,
             ticket_wait: None,
             starting: false,
             sequence: 0,
@@ -819,6 +821,41 @@ impl App {
         }
     }
 
+    fn external_reopen_after_crash(&mut self) {
+        let Some(exam) = self.generic.exam.as_ref() else {
+            return;
+        };
+        if exam.finishing
+            || exam.released
+            || self
+                .generic
+                .run
+                .as_ref()
+                .is_some_and(|run| run.flow.leaving())
+            || self.lock_owner() != Some(LockOwner::Managed)
+            || !self.p.lock.is_locked()
+        {
+            return;
+        }
+        let view = exam.view;
+        let start = exam.start.clone();
+        let ticket = self.generic.run.as_ref().is_some_and(|run| {
+            run.flow.setup().site() == SiteState::Connected && !run.flow.self_started()
+        });
+        self.external_guard(crate::server::kinds::WEBVIEW_PROCESS_FAILED, "Crashed");
+        if ticket {
+            self.external_open_with_ticket(start);
+        } else {
+            self.view_command(
+                view,
+                UiCommand::Navigate {
+                    view,
+                    url: start.into(),
+                },
+            );
+        }
+    }
+
     pub(crate) fn generic_event(&mut self, event: &Event) {
         match event {
             Event::SiteDataCleared { view, ok }
@@ -886,7 +923,18 @@ impl App {
                 }
                 self.generic_finish_page(url);
             }
-            Event::ViewFailed { view, .. } | Event::ProcessFailed { view, .. }
+            Event::ProcessFailed {
+                view,
+                kind: ProcessFailure::Crashed,
+            } if self
+                .generic
+                .exam
+                .as_ref()
+                .is_some_and(|exam| exam.view == *view) =>
+            {
+                self.external_reopen_after_crash();
+            }
+            Event::ViewFailed { view, .. }
                 if self
                     .generic
                     .exam

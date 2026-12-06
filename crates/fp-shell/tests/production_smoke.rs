@@ -3,12 +3,15 @@
 //! Starts the real `fairplay.exe` headless: the start page loads, the site browser opens a local page, Home parks
 //! the browser, the parked browser is reused, and the app closes cleanly with its private profile removed.
 
+mod support;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use support::{diagnostic, output_diagnostic};
 
 const PAGE: &str = "<!doctype html><html><head><title>FairPlay smoke page</title></head><body><p>local page</p></body></html>";
 
@@ -76,17 +79,18 @@ fn the_production_exe_opens_the_start_page_and_a_local_site_and_closes_cleanly()
     if let Some(mut s) = child.stderr.take() {
         let _ = s.read_to_string(&mut err);
     }
-    let _ = child.wait();
+    let final_status = child.wait().unwrap();
+    let child_diagnostic = diagnostic(final_status, out.as_bytes(), err.as_bytes());
     stop.store(true, Ordering::SeqCst);
     let _ = server.join();
     let Some(status) = status else {
-        panic!("the production exe exceeded 60 seconds.\nstdout: {out}\nstderr: {err}");
+        panic!("the production exe exceeded 60 seconds.\n{child_diagnostic}");
     };
     if status.code() == Some(3) && std::env::var_os("FAIRPLAY_REQUIRE_WEBVIEW2").is_none() {
         eprintln!("WebView2 runtime is not installed; skipping.");
         return;
     }
-    assert_eq!(status.code(), Some(0), "stdout: {out}\nstderr: {err}");
+    assert_eq!(status.code(), Some(0), "{child_diagnostic}");
     for marker in [
         "FAIRPLAY_SMOKE start page loaded",
         "FAIRPLAY_SMOKE site browser opened the local page",
@@ -96,7 +100,7 @@ fn the_production_exe_opens_the_start_page_and_a_local_site_and_closes_cleanly()
     ] {
         assert!(
             out.contains(marker),
-            "missing {marker:?}\nstdout: {out}\nstderr: {err}"
+            "missing {marker:?}\n{child_diagnostic}"
         );
     }
 }
@@ -109,8 +113,17 @@ fn an_unconfigured_normal_executable_refuses_before_opening_any_browser_or_devic
     let output = Command::new(env!("CARGO_BIN_EXE_fairplay"))
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("valid trusted configuration"));
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        output_diagnostic(&output)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("valid trusted configuration"),
+        "{}",
+        output_diagnostic(&output)
+    );
 }
 
 #[test]
@@ -120,10 +133,17 @@ fn screen_selftest_refuses_the_default_desktop_before_reading_production_configu
             .args(args)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{}",
+            output_diagnostic(&output)
+        );
         assert!(
             String::from_utf8_lossy(&output.stderr)
-                .contains("isolated desktop and live test signal")
+                .contains("isolated desktop and live test signal"),
+            "{}",
+            output_diagnostic(&output)
         );
     }
 }
@@ -171,12 +191,14 @@ fn exact_version_argument_reports_embedded_version_without_configuration() {
         .arg("--version")
         .output()
         .unwrap();
-    assert!(output.status.success());
+    assert!(output.status.success(), "{}", output_diagnostic(&output));
     assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim(),
-        fp_app::config::APP_VERSION
+        std::str::from_utf8(&output.stdout).unwrap().trim(),
+        fp_app::config::APP_VERSION,
+        "{}",
+        output_diagnostic(&output)
     );
-    assert!(output.stderr.is_empty());
+    assert!(output.stderr.is_empty(), "{}", output_diagnostic(&output));
 }
 
 #[test]
@@ -207,16 +229,14 @@ fn the_production_exe_embeds_the_source_brand_and_windows_manifest_contract() {
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            let _ = child.wait();
-            panic!("Windows executable resource validation timed out");
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "Windows executable resource validation timed out\n{}",
+                output_diagnostic(&output)
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", output_diagnostic(&output));
 }

@@ -21,7 +21,11 @@ impl App {
             {
                 Event::GuardEvent { kind, detail }
             }
-            Event::NativeGuardEvent { .. } => return,
+            Event::NativeGuardEvent { .. }
+            | Event::ProcessFailed {
+                kind: ProcessFailure::Hung | ProcessFailure::GpuLost,
+                ..
+            } => return,
             event => event,
         };
         self.startup_observe(&event);

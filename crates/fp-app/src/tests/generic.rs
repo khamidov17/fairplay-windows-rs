@@ -433,3 +433,96 @@ fn generic_leave_waits_for_profile_clear_ack_then_removes_the_private_view() {
         assert!(rig.lock.is_locked());
     }
 }
+
+#[test]
+fn connected_renderer_crash_reopens_with_a_fresh_ticket_after_a_locked_beat() {
+    let (mut rig, view) = begin(PAGE, "connected", "supervised");
+    let prior_ts = rig.net.seen_to("/connect-ticket").last().unwrap().json()["ts"]
+        .as_i64()
+        .unwrap();
+    let lock = rig.lock.clone();
+    rig.net.when("/connect-ticket", move |_| {
+        assert!(lock.is_locked());
+        reply(200, json!({"url": format!("{PAGE}?fp_ticket=fresh")}))
+    });
+    rig.net.clear_log();
+    rig.take();
+    for kind in [ProcessFailure::Hung, ProcessFailure::GpuLost] {
+        rig.send(Event::ProcessFailed { view, kind });
+    }
+    assert!(rig.net.seen_to("/connect-ticket").is_empty());
+    assert!(!rig.saw(|command| matches!(
+        command,
+        UiCommand::Navigate { .. } | UiCommand::Reload { .. }
+    )));
+    rig.send(Event::ProcessFailed {
+        view,
+        kind: ProcessFailure::Crashed,
+    });
+    let tickets = rig.net.seen_to("/connect-ticket");
+    assert_eq!(tickets.len(), 1);
+    assert!(tickets[0].json()["ts"].as_i64().unwrap() > prior_ts);
+    assert!(!rig.net.seen_to("/app-beat").is_empty());
+    assert!(rig.saw(|command| matches!(command, UiCommand::Navigate { view: target, url } if *target == view && url.ends_with("fp_ticket=fresh"))));
+    assert!(!rig.saw(|command| matches!(command, UiCommand::Reload { .. })));
+    assert!(rig.lock.is_locked());
+}
+
+#[test]
+fn a_superseded_ticket_cannot_navigate_after_a_new_renderer_recovery() {
+    let (mut rig, view) = begin(PAGE, "connected", "supervised");
+    rig.net.when("/connect-ticket", |request| {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        reply(
+            200,
+            json!({"url": format!("{PAGE}?fp_ticket={}", body["ts"])}),
+        )
+    });
+    rig.app
+        .external_open_with_ticket(url::Url::parse(PAGE).unwrap());
+    for job in rig.app.take_jobs() {
+        rig.app.job_done(job.run());
+    }
+    let old_jobs = rig.app.take_jobs();
+    assert!(!old_jobs.is_empty());
+    rig.send(Event::ProcessFailed {
+        view,
+        kind: ProcessFailure::Crashed,
+    });
+    let fresh_ts = rig.net.seen_to("/connect-ticket").last().unwrap().json()["ts"]
+        .as_i64()
+        .unwrap();
+    assert!(rig.saw(|command| matches!(command, UiCommand::Navigate { url, .. } if url.ends_with(&format!("fp_ticket={fresh_ts}")))));
+    rig.take();
+    for job in old_jobs {
+        rig.app.job_done(job.run());
+    }
+    rig.pump();
+    assert!(!rig.saw(|command| matches!(command, UiCommand::Navigate { .. })));
+    assert!(rig.lock.is_locked());
+}
+
+#[test]
+fn plain_renderer_crash_reopens_start_but_a_leaving_exam_never_reopens() {
+    let (mut rig, view) = begin(PAGE, "unregistered", "home");
+    rig.take();
+    rig.send(Event::ProcessFailed {
+        view,
+        kind: ProcessFailure::Crashed,
+    });
+    assert!(rig.saw(|command| matches!(command, UiCommand::Navigate { view: target, url } if *target == view && url == PAGE)));
+    assert!(rig.net.seen_to("/connect-ticket").is_empty());
+    rig.send(Event::CloseRequested);
+    rig.answer("1");
+    assert!(rig.app.generic.run.as_ref().unwrap().flow.leaving());
+    rig.take();
+    rig.send(Event::ProcessFailed {
+        view,
+        kind: ProcessFailure::Crashed,
+    });
+    assert!(!rig.saw(|command| matches!(
+        command,
+        UiCommand::Navigate { .. } | UiCommand::Reload { .. }
+    )));
+    assert!(rig.lock.is_locked());
+}

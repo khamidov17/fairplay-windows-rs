@@ -43,6 +43,31 @@ impl InstallRootGuard {
     }
 }
 
+pub(crate) fn validate_single_file(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if information.nNumberOfLinks != 1
+        || information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !file.metadata()?.is_file()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file is linked or not regular",
+        ));
+    }
+    Ok(())
+}
+
 fn hold_plain(path: &Path, protect: bool) -> io::Result<File> {
     let handle = OpenOptions::new()
         .read(true)

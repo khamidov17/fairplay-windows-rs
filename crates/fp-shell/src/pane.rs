@@ -82,6 +82,7 @@ pub enum PaneEvent {
         json: String,
     },
     Failed,
+    ProcessExited,
     Policy(PolicyEvent),
     Download {
         allowed: bool,
@@ -879,9 +880,14 @@ impl Pane {
             )?;
             let weak = Rc::downgrade(self);
             webview.add_ProcessFailed(
-                &ProcessFailedEventHandler::create(Box::new(move |_, _| {
-                    if let Some(pane) = weak.upgrade() {
-                        pane.emit(PaneEvent::Failed);
+                &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                    let (Some(pane), Some(args)) = (weak.upgrade(), args) else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+                    args.ProcessFailedKind(&mut kind)?;
+                    if recoverable_process_exit(kind) {
+                        pane.emit(PaneEvent::ProcessExited);
                     }
                     Ok(())
                 })),
@@ -1419,8 +1425,15 @@ impl Pane {
     /// Home: the page stops, a blank page shows, the sound is off and the pane is hidden; it stays warm for reuse.
     pub fn park(&self) -> Result<()> {
         let (controller, webview) = self.pair()?;
+        let generation = self
+            .navigation_generation
+            .get()
+            .checked_add(1)
+            .ok_or_else(|| Error::from(E_FAIL))?;
+        self.navigation_generation.set(generation);
         self.parked.set(true);
         self.blank_pending.set(true);
+        self.pending_navigation.borrow_mut().take();
         *self.main_uri.borrow_mut() = None;
         crate::parking::native::park(&controller, &webview)
     }
@@ -1464,6 +1477,14 @@ impl Pane {
     }
 }
 
+fn recoverable_process_exit(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> bool {
+    matches!(
+        kind,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+            | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+    )
+}
+
 fn source_of(webview: &ICoreWebView2) -> Option<String> {
     let mut source = PWSTR::null();
     unsafe { webview.Source(&mut source).ok()? };
@@ -1475,6 +1496,39 @@ pub(crate) mod callback_tests {
     use super::*;
     use windows::Win32::System::Com::IStream;
     use windows::core::{PCWSTR, Ref, implement};
+
+    #[test]
+    fn only_browser_and_main_renderer_exit_trigger_recovery() {
+        for kind in [
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        ] {
+            assert!(recoverable_process_exit(kind));
+        }
+        for kind in [
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND(-1),
+        ] {
+            assert!(!recoverable_process_exit(kind));
+        }
+    }
+
+    pub(crate) fn park_clearing_deferred_navigation(pane: &Rc<Pane>) {
+        assert_eq!(pane.script_pending.get(), 0);
+        pane.script_pending.set(1);
+        pane.navigate("https://parked-pane.invalid/").unwrap();
+        assert!(pane.pending_navigation.borrow().is_some());
+        pane.park().unwrap();
+        assert!(pane.pending_navigation.borrow().is_none());
+        pane.script_pending.set(0);
+    }
 
     pub(crate) fn assert_pending_close_is_cancelled_once(pane: &Rc<Pane>) {
         assert!(pane.core().is_some());

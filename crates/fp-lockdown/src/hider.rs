@@ -124,6 +124,7 @@ pub struct WindowHider {
     log: LogSink,
     dir: PathBuf,
     hidden: BTreeMap<Hwnd, Recorded>,
+    persisted: Option<Vec<u8>>,
     reported_pids: HashSet<u32>,
     failed_reported: HashSet<Hwnd>,
     kept_reported: HashSet<u32>,
@@ -151,6 +152,7 @@ impl WindowHider {
             log,
             dir,
             hidden: BTreeMap::new(),
+            persisted: None,
             reported_pids: HashSet::new(),
             failed_reported: HashSet::new(),
             kept_reported: HashSet::new(),
@@ -209,15 +211,19 @@ impl WindowHider {
                     continue;
                 }
             }
-            if let std::collections::btree_map::Entry::Vacant(slot) = self.hidden.entry(window.hwnd)
-            {
-                slot.insert(Recorded {
-                    hwnd: window.hwnd as i64,
-                    pid,
-                    class: class.to_owned(),
-                });
+            let recorded = Recorded {
+                hwnd: window.hwnd as i64,
+                pid,
+                class: class.to_owned(),
+            };
+            if self.hidden.get(&window.hwnd) != Some(&recorded) {
+                let previous = self.hidden.insert(window.hwnd, recorded);
                 if !self.persist() {
-                    self.hidden.remove(&window.hwnd);
+                    if let Some(previous) = previous {
+                        self.hidden.insert(window.hwnd, previous);
+                    } else {
+                        self.hidden.remove(&window.hwnd);
+                    }
                     if self.failed_reported.insert(window.hwnd) {
                         (self.event)(
                             events::CLIENT_WINDOW_HIDE_FAILED,
@@ -226,6 +232,15 @@ impl WindowHider {
                     }
                     continue;
                 }
+            }
+            if !self.journal_owned() {
+                if self.failed_reported.insert(window.hwnd) {
+                    (self.event)(
+                        events::CLIENT_WINDOW_HIDE_FAILED,
+                        "window journal unavailable",
+                    );
+                }
+                continue;
             }
             if self.desktop.is_app_window(window.hwnd) {
                 self.hidden_apps.insert(pid);
@@ -249,7 +264,7 @@ impl WindowHider {
 
     /// Show everything we hid (this instance).
     pub fn restore_all(&mut self) {
-        let expected = serde_json::to_vec(&self.hidden.values().collect::<Vec<_>>()).ok();
+        let expected = self.persisted.clone();
         self.hidden.retain(|&hwnd, recorded| {
             if !self.desktop.is_window(hwnd) || !same_window(&*self.desktop, hwnd, recorded) {
                 return false;
@@ -261,7 +276,9 @@ impl WindowHider {
         if let Some(expected) = expected {
             let path = self.dir.join(FILE_NAME);
             if self.hidden.is_empty() {
-                let _ = crate::journal::remove_matching(&path, &expected);
+                if crate::journal::remove_matching(&path, &expected).is_ok() {
+                    self.persisted = None;
+                }
             } else if crate::journal::read(&path, 256 * 1024).ok().as_ref() == Some(&expected) {
                 let _ = self.persist();
             }
@@ -269,11 +286,33 @@ impl WindowHider {
         (self.log)("shell", "hidden window restoration attempted");
     }
 
-    fn persist(&self) -> bool {
+    fn journal_owned(&self) -> bool {
+        let path = self.dir.join(FILE_NAME);
+        match &self.persisted {
+            Some(expected) => {
+                crate::journal::read(&path, 256 * 1024).ok().as_ref() == Some(expected)
+            }
+            None => matches!(
+                std::fs::symlink_metadata(&path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ),
+        }
+    }
+
+    fn persist(&mut self) -> bool {
+        let path = self.dir.join(FILE_NAME);
+        if !self.journal_owned() {
+            return false;
+        }
         let entries: Vec<&Recorded> = self.hidden.values().collect();
-        serde_json::to_vec(&entries)
-            .ok()
-            .is_some_and(|json| crate::journal::write(&self.dir.join(FILE_NAME), &json).is_ok())
+        let Ok(json) = serde_json::to_vec(&entries) else {
+            return false;
+        };
+        if crate::journal::write(&path, &json).is_err() {
+            return false;
+        }
+        self.persisted = Some(json);
+        true
     }
 }
 
@@ -415,6 +454,100 @@ mod tests {
         let records: Vec<Recorded> =
             serde_json::from_slice(&std::fs::read(r.dir.join(FILE_NAME)).unwrap()).unwrap();
         assert_eq!(records.len(), 1);
+    }
+
+    #[test]
+    fn reused_window_handle_is_rejournaled_before_hiding_and_restored() {
+        for crash in [false, true] {
+            let mut r = rig();
+            r.desktop.add_window(50, 100, "Notepad", true);
+            r.hider.sweep();
+            r.desktop.with(|state| {
+                state.windows[0].entry.pid = 555;
+                state.windows[0].entry.class = "Replacement".into();
+                state.windows[0].entry.visible = true;
+            });
+            r.hider.sweep();
+            assert!(!r.desktop.visible(50));
+            let records: Vec<Recorded> =
+                serde_json::from_slice(&std::fs::read(r.dir.join(FILE_NAME)).unwrap()).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].pid, 555);
+            assert_eq!(records[0].class, "Replacement");
+            if crash {
+                assert_eq!(restore_from_file(&r.dir, &*r.desktop), 1);
+            } else {
+                r.hider.restore_all();
+            }
+            assert!(r.desktop.visible(50));
+            assert!(!r.dir.join(FILE_NAME).exists());
+        }
+    }
+
+    #[test]
+    fn reused_window_stays_visible_when_rejournaling_fails() {
+        let mut r = rig();
+        r.desktop.add_window(50, 100, "Notepad", true);
+        r.hider.sweep();
+        r.desktop.with(|state| {
+            state.windows[0].entry.pid = 555;
+            state.windows[0].entry.visible = true;
+        });
+        std::fs::remove_file(r.dir.join(FILE_NAME)).unwrap();
+        std::fs::create_dir(r.dir.join(FILE_NAME)).unwrap();
+        r.hider.sweep();
+        assert!(r.desktop.visible(50));
+        assert!(!r.apps.contains(555));
+        assert_eq!(r.hider.hidden[&50].pid, 100);
+        std::fs::remove_dir(r.dir.join(FILE_NAME)).unwrap();
+        std::fs::write(r.dir.join(FILE_NAME), r.hider.persisted.as_ref().unwrap()).unwrap();
+        r.hider.sweep();
+        assert!(!r.desktop.visible(50));
+        r.hider.restore_all();
+        assert!(r.desktop.visible(50));
+    }
+
+    #[test]
+    fn reappearing_window_is_not_hidden_after_journal_authority_is_lost() {
+        for deleted in [false, true] {
+            let mut r = rig();
+            r.desktop.add_window(50, 100, "Notepad", true);
+            r.hider.sweep();
+            r.desktop
+                .with(|state| state.windows[0].entry.visible = true);
+            let path = r.dir.join(FILE_NAME);
+            if deleted {
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"changed evidence").unwrap();
+            }
+            r.hider.sweep();
+            assert!(r.desktop.visible(50));
+            if deleted {
+                assert!(!path.exists());
+            } else {
+                assert_eq!(std::fs::read(path).unwrap(), b"changed evidence");
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_preserves_unowned_or_changed_recovery_evidence() {
+        for prior_sweep in [false, true] {
+            let mut r = rig();
+            if prior_sweep {
+                r.desktop.add_window(49, 100, "Notepad", true);
+                r.hider.sweep();
+            }
+            let path = r.dir.join(FILE_NAME);
+            std::fs::write(&path, b"other recovery evidence").unwrap();
+            r.desktop.add_window(50, 100, "Notepad", true);
+            r.hider.sweep();
+            assert!(r.desktop.visible(50));
+            assert_eq!(std::fs::read(&path).unwrap(), b"other recovery evidence");
+            r.hider.restore_all();
+            assert_eq!(std::fs::read(&path).unwrap(), b"other recovery evidence");
+        }
     }
 
     #[test]

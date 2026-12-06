@@ -334,6 +334,16 @@ impl ManagedSession {
         if now < self.beat_due {
             return Err(SessionError::NotDue);
         }
+        self.begin_beat_now(now, server_ms, real_locked, checks)
+    }
+
+    pub fn begin_beat_now(
+        &mut self,
+        now: u64,
+        server_ms: i64,
+        real_locked: bool,
+        checks: &str,
+    ) -> Result<ManagedRequest, SessionError> {
         let checks: String = checks
             .chars()
             .scan(0usize, |len, c| {

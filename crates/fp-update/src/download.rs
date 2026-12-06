@@ -104,6 +104,8 @@ pub fn download_verified(
     let part = part_path(dest);
     let mut attempt = 0;
     loop {
+        crate::fsutil::single_file_present(dest)?;
+        crate::fsutil::single_file_present(&part)?;
         attempt += 1;
         match once(source, url, &part, expected_size, expected_sha256, options) {
             Ok(Step::Done) => {
@@ -754,5 +756,34 @@ mod tests {
         ));
         let s = MockSource::new(b).with(&[Fault::Status(404)]);
         assert!(fetch_small(&s, &url(), 1000, &NoSleep, &|| true).is_err());
+    }
+    #[test]
+    fn hardlinked_download_slots_are_refused_without_network_or_mutation() {
+        for partial in [false, true] {
+            let t = TempDir::new("hardlinked-download");
+            let dest = t.path().join("package");
+            let outside = t.path().join("outside");
+            fs::write(&outside, b"keep").unwrap();
+            let linked = if partial {
+                part_path(&dest)
+            } else {
+                dest.clone()
+            };
+            fs::hard_link(&outside, &linked).unwrap();
+            let source = MockSource::new(b"replacement".to_vec());
+            let mut progress = |_: u64, _: u64| {};
+            let mut options = Options {
+                sleeper: &NoSleep,
+                keep_going: &|| true,
+                progress: &mut progress,
+            };
+            assert!(
+                download_verified(&source, &url(), &dest, 11, &"0".repeat(64), &mut options)
+                    .is_err()
+            );
+            assert!(source.requests.borrow().is_empty());
+            assert_eq!(fs::read(&outside).unwrap(), b"keep");
+            assert_eq!(fs::read(&linked).unwrap(), b"keep");
+        }
     }
 }

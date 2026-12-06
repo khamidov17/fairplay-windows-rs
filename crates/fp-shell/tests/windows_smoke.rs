@@ -1,7 +1,10 @@
 #![cfg(windows)]
 
+mod support;
+
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use support::output_diagnostic;
 
 static PREVIEW: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -47,8 +50,8 @@ fn run(argument: &str, override_environment: bool) -> Output {
             let _ = child.0.as_mut().unwrap().kill();
             let output = child.0.take().unwrap().wait_with_output().unwrap();
             panic!(
-                "Development shell exceeded 45 seconds: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "Development shell {argument:?} exceeded 45 seconds: {}",
+                output_diagnostic(&output)
             );
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -62,31 +65,29 @@ fn require_success_or_missing_runtime(output: &Output) -> bool {
         );
         return false;
     }
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", output_diagnostic(output));
     true
 }
 
 #[test]
 fn native_window_quit_command_exits_without_webview_runtime() {
     let output = run("--window-smoke", false);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", output_diagnostic(&output));
 }
 
 #[test]
 fn private_webview_loads_offline_document_and_receives_ready_message() {
     let output = run("--smoke", false);
     if require_success_or_missing_runtime(&output) {
-        assert!(String::from_utf8_lossy(&output.stdout).contains("WebView2 smoke passed:"));
         assert!(
-            String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed.")
+            String::from_utf8_lossy(&output.stdout).contains("WebView2 smoke passed:"),
+            "{}",
+            output_diagnostic(&output)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed."),
+            "{}",
+            output_diagnostic(&output)
         );
     }
 }
@@ -97,10 +98,14 @@ fn closing_during_async_environment_creation_is_safe() {
     if require_success_or_missing_runtime(&output) {
         assert!(
             String::from_utf8_lossy(&output.stdout)
-                .contains("Pending controller closed without navigation.")
+                .contains("Pending controller closed without navigation."),
+            "{}",
+            output_diagnostic(&output)
         );
         assert!(
-            String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed.")
+            String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed."),
+            "{}",
+            output_diagnostic(&output)
         );
     }
 }
@@ -111,10 +116,14 @@ fn closing_during_async_controller_creation_is_safe() {
     if require_success_or_missing_runtime(&output) {
         assert!(
             String::from_utf8_lossy(&output.stdout)
-                .contains("Pending controller closed without navigation.")
+                .contains("Pending controller closed without navigation."),
+            "{}",
+            output_diagnostic(&output)
         );
         assert!(
-            String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed.")
+            String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed."),
+            "{}",
+            output_diagnostic(&output)
         );
     }
 }
@@ -125,10 +134,14 @@ fn private_webview_parks_blanks_mutes_and_reuses_the_same_controller() {
     if require_success_or_missing_runtime(&output) {
         assert!(
             String::from_utf8_lossy(&output.stdout)
-                .contains("Private WebView2 parked and reused with a fresh ready message.")
+                .contains("Private WebView2 parked and reused with a fresh ready message."),
+            "{}",
+            output_diagnostic(&output)
         );
         assert!(
-            String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed.")
+            String::from_utf8_lossy(&output.stdout).contains("Private profile cleanup passed."),
+            "{}",
+            output_diagnostic(&output)
         );
     }
 }
@@ -136,16 +149,38 @@ fn private_webview_parks_blanks_mutes_and_reuses_the_same_controller() {
 #[test]
 fn browser_environment_overrides_are_refused_before_window_creation() {
     let output = run("--window-smoke", true);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("WEBVIEW2_*"));
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("9222"));
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        output_diagnostic(&output)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("WEBVIEW2_*"),
+        "{}",
+        output_diagnostic(&output)
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("9222"),
+        "{}",
+        output_diagnostic(&output)
+    );
 }
 
 #[test]
 fn command_line_urls_and_unknown_options_are_refused() {
     let output = run("http://127.0.0.1:9/exam", false);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).starts_with("Usage:"));
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        output_diagnostic(&output)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).starts_with("Usage:"),
+        "{}",
+        output_diagnostic(&output)
+    );
 }
 
 #[test]
@@ -155,15 +190,25 @@ fn development_device_preview_proves_native_guards_runs_ten_seconds_and_cleans_u
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let started = Instant::now();
     let output = run("--preview-smoke", false);
+    assert!(output.status.success(), "{}", output_diagnostic(&output));
     assert!(
-        output.status.success(),
+        started.elapsed() >= Duration::from_secs(10),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_diagnostic(&output)
     );
-    assert!(started.elapsed() >= Duration::from_secs(10));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.matches("FAIRPLAY_PREVIEW_READY").count(), 1);
-    assert_eq!(stdout.matches("FAIRPLAY_PREVIEW_CLEANUP_OK").count(), 1);
+    assert_eq!(
+        stdout.matches("FAIRPLAY_PREVIEW_READY").count(),
+        1,
+        "{}",
+        output_diagnostic(&output)
+    );
+    assert_eq!(
+        stdout.matches("FAIRPLAY_PREVIEW_CLEANUP_OK").count(),
+        1,
+        "{}",
+        output_diagnostic(&output)
+    );
 }
 
 #[test]
@@ -178,9 +223,22 @@ fn invalid_preview_durations_are_refused_before_any_native_effect() {
         "--device-preview=",
     ] {
         let output = run(argument, false);
-        assert_eq!(output.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&output.stderr).starts_with("Usage:"));
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("FAIRPLAY_PREVIEW_READY"));
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{}",
+            output_diagnostic(&output)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).starts_with("Usage:"),
+            "{}",
+            output_diagnostic(&output)
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("FAIRPLAY_PREVIEW_READY"),
+            "{}",
+            output_diagnostic(&output)
+        );
     }
 }
 
@@ -190,18 +248,25 @@ fn leaving_during_native_preview_startup_confirms_cleanup_without_readiness() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let output = run("--preview-early-leave", false);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", output_diagnostic(&output));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(!stdout.contains("FAIRPLAY_PREVIEW_READY"));
+    assert!(
+        !stdout.contains("FAIRPLAY_PREVIEW_READY"),
+        "{}",
+        output_diagnostic(&output)
+    );
     assert_eq!(
         stdout
             .matches("FAIRPLAY_PREVIEW_CANCELED_BEFORE_READY")
             .count(),
-        1
+        1,
+        "{}",
+        output_diagnostic(&output)
     );
-    assert_eq!(stdout.matches("FAIRPLAY_PREVIEW_CLEANUP_OK").count(), 1);
+    assert_eq!(
+        stdout.matches("FAIRPLAY_PREVIEW_CLEANUP_OK").count(),
+        1,
+        "{}",
+        output_diagnostic(&output)
+    );
 }

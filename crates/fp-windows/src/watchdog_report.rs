@@ -255,7 +255,7 @@ mod tests {
         let files = StateFiles::new(fixture.0.clone());
         files.write(MARKER_FILE, &marker(owner)).unwrap();
         let mut reporter = ManagedCrashReporter::attach(owner, fixture.0.clone()).unwrap();
-        assert!(reporter.observe(true).unwrap());
+        assert!(reporter.observe_at(true, 1_799_999_999_000).unwrap());
         files
             .write(
                 MARKER_FILE,
@@ -265,9 +265,9 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert!(reporter.observe(true).unwrap());
+        assert!(reporter.observe_at(true, 1_799_999_999_000).unwrap());
         files.remove(MARKER_FILE).unwrap();
-        assert!(reporter.observe(true).unwrap());
+        assert!(reporter.observe_at(true, 1_799_999_999_000).unwrap());
         let lease = ApplicationLease::acquire(&fixture.0).unwrap();
         assert!(reporter.persist(&lease, true, 1_800_000_000_000).is_err());
         child.stop();
@@ -280,10 +280,16 @@ mod tests {
             .unwrap()
             .load()
             .unwrap();
-        assert_eq!(snapshot.pending(), 1);
+        assert_eq!(snapshot.pending(), 2);
         let json: serde_json::Value = serde_json::from_slice(&snapshot.encode().unwrap()).unwrap();
-        assert_eq!(json["entries"][0]["event"]["token"], "private-report-token");
-        assert_eq!(json["entries"][0]["event"]["kind"], "watchdog_app_killed");
+        let entries = json["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["event"]["kind"], "win_watchdog_missing");
+        assert_eq!(entries[1]["event"]["kind"], "watchdog_app_killed");
+        for entry in entries {
+            assert_eq!(entry["event"]["token"], "private-report-token");
+            assert_eq!(entry["event"]["attempt_id"], "attempt-one");
+        }
         let cipher = std::fs::read(fixture.0.join(FILE_NAME)).unwrap();
         assert!(
             !cipher

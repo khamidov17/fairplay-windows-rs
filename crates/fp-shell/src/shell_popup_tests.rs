@@ -357,6 +357,24 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     );
     assert_eq!(evidence["stored"], "stored");
     assert_eq!(evidence["parent"], "Popup fixture");
+    next.set(44);
+    assert_eq!(evaluate(&parent_pane, "window.open('/parked'); true"), true);
+    pump_until("deferred request before parking", || {
+        shell.pending_popups.borrow().contains_key(&44)
+    });
+    let mut parked_request = shell.pending_popups.borrow_mut().remove(&44).unwrap();
+    shell.popup_parents.borrow_mut().remove(&44);
+    let before_park = parent_pane.generation();
+    crate::pane::callback_tests::park_clearing_deferred_navigation(&parent_pane);
+    assert_ne!(parent_pane.generation(), before_park);
+    assert!(parked_request.bind(&child_pane).is_err());
+    parent_pane.unpark().unwrap();
+    assert!(parked_request.bind(&child_pane).is_err());
+    drop(parked_request);
+    parent_pane.navigate(&format!("{origin}/parent")).unwrap();
+    pump_until("parent after popup parking", || {
+        source(&parent_pane) == format!("{origin}/parent")
+    });
     shell.remove_view(&child, false);
     assert!(
         evaluate(&parent_pane, "document.cookie")
@@ -707,9 +725,13 @@ fn exercise_draft_capture_and_recovery(pane: &Rc<Pane>, origin: &str) {
         fp_core::draft::COLLECT,
         Box::new(move |_, result| *returned.borrow_mut() = Some(result)),
     );
+    let before_park = pane.generation();
     pane.park().unwrap();
+    assert_ne!(pane.generation(), before_park);
+    pane.unpark().unwrap();
     pump_until("parked draft completion", || stale.borrow().is_some());
     assert!(stale.borrow_mut().take().unwrap().is_err());
+    pane.park().unwrap();
     assert!(read_draft_script(pane, fp_core::draft::COLLECT).1.is_err());
     pane.unpark().unwrap();
     pane.navigate(&format!("{origin}/parent")).unwrap();

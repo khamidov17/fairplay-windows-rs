@@ -110,14 +110,28 @@ impl App {
 
     /// One signed beat when one is due (every 5 s while locked).
     pub(crate) fn server_beat(&mut self) {
+        self.server_request_beat(false);
+    }
+
+    pub(crate) fn server_beat_now(&mut self) {
+        self.server_request_beat(true);
+    }
+
+    fn server_request_beat(&mut self, immediate: bool) {
         let now = self.srv_ms();
         let server_ms = self.p.clock.server_ms();
         let real_locked = self.p.lock.is_locked();
         let checks = self.p.lock.check_summary();
         let begun = self.srv.managed.as_mut().and_then(|managed| {
-            managed
-                .begin_beat(now, server_ms, real_locked, &checks)
-                .ok()
+            if immediate {
+                managed
+                    .begin_beat_now(now, server_ms, real_locked, &checks)
+                    .ok()
+            } else {
+                managed
+                    .begin_beat(now, server_ms, real_locked, &checks)
+                    .ok()
+            }
         });
         let Some(request) = begun else {
             return;

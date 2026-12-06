@@ -116,7 +116,9 @@ pub fn extract<R: Read + Seek>(
     if zip.len() > MAX_ENTRIES {
         return Err(UpdateError::BadPackage("too many entries"));
     }
+    crate::apply::directory_present(dest)?;
     fs::create_dir_all(dest)?;
+    crate::apply::directory_present(dest)?;
     if fs::read_dir(dest)?.next().is_some() {
         return Err(UpdateError::BadPackage("destination is not empty"));
     }
@@ -563,6 +565,19 @@ mod tests {
         verify_tree(&dir, &m).unwrap();
         fs::remove_file(dir.join("FairPlay.Watchdog.exe")).unwrap();
         assert!(verify_tree(&dir, &m).is_err());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn extraction_refuses_linked_empty_destination_without_writing() {
+        let t = TempDir::new("linked-extract");
+        let outside = t.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let dest = t.path().join("app");
+        crate::testutil::directory_link(&outside, &dest);
+        assert!(run(fixtures::standard("1.2.3"), "1.2.3", &dest).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        crate::testutil::remove_directory_link(&dest);
     }
 
     #[cfg(any(unix, windows))]
