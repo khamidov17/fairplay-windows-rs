@@ -304,6 +304,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fp-lockdown"
+version = "0.1.0"
+dependencies = [
+ "fp-core",
+ "fp-windows",
+ "serde",
+ "serde_json",
+ "windows-sys",
+]
+
+[[package]]
 name = "fp-shell"
 version = "0.1.0"
 dependencies = [
