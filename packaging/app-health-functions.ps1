@@ -1,0 +1,46 @@
+function Assert-AppHealthFixtureAuthority([string]$root, [string]$data) {
+    foreach ($path in @($root, $data)) {
+        if (Test-Path -LiteralPath $path) { throw "Refusing existing fixture state: $path" }
+    }
+    foreach ($path in @(
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FairPlay.Exam",
+        "HKCU:\Software\Classes\fairplay",
+        "HKCU:\Software\FairPlay\NativeLock",
+        "HKCU:\Software\FairPlay-Dev\NativeLock",
+        (Join-Path ([Environment]::GetFolderPath("Programs")) "FairPlay.lnk"),
+        (Join-Path ([Environment]::GetFolderPath("Desktop")) "FairPlay.lnk")
+    )) {
+        if (Test-Path -LiteralPath $path) { throw "Refusing existing fixture registration: $path" }
+    }
+}
+
+function New-AppHealthJournal([string]$root, [string]$version, [long]$now) {
+    if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$' -or $version -eq "0.0.0" -or $now -le 0) {
+        throw "Invalid fixture version or timestamp."
+    }
+    foreach ($name in @("health.ok", "update-journal.json", "previous", "staging")) {
+        if (Test-Path -LiteralPath (Join-Path $root $name)) { throw "Refusing existing update authority: $name" }
+    }
+    $journal = [ordered]@{ state = "swapped"; from = "0.0.0"; to = $version; starts = 0; updated = $now }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($journal | ConvertTo-Json -Compress))
+    $stream = [IO.File]::Open((Join-Path $root "update-journal.json"), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    } finally {
+        $stream.Dispose()
+    }
+    return $journal
+}
+
+function Test-AppHealthEvidence($journal, [string]$health, [string]$version, [long]$seededAt) {
+    if ($journal -isnot [Collections.IDictionary]) { return $false }
+    foreach ($key in @("state", "from", "to", "starts", "updated")) {
+        if (-not $journal.Contains($key)) { return $false }
+    }
+    if (($journal.starts -isnot [int] -and $journal.starts -isnot [long]) -or
+        ($journal.updated -isnot [int] -and $journal.updated -isnot [long])) { return $false }
+    return $journal.state -ceq "confirmed" -and $journal.from -ceq "0.0.0" -and
+        $journal.to -ceq $version -and $journal.starts -ge 1 -and $journal.starts -le 2 -and
+        $journal.updated -ge $seededAt -and $health -ceq $version
+}

@@ -326,8 +326,9 @@ fn execute_mode(
             crate::diagnostics::write(
                 "webview",
                 &format!(
-                    "WebView2 shutdown exceeded the bounded wait for {}.",
-                    shell.lifecycle_stage()
+                    "WebView2 shutdown exceeded {}: {}",
+                    shell.lifecycle_stage(),
+                    shell.lifecycle_diagnostic()
                 ),
             );
             result = crate::browser_events::SelfTestFailure::Lifecycle.exit_code(self_test);

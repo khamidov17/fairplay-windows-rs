@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct BrowserLifecycle {
     environment_pending: bool,
     controller_pending: bool,
@@ -96,6 +96,39 @@ impl ShutdownBudget {
             now.saturating_sub(exit_started) >= Duration::from_secs(5)
         }
     }
+}
+
+#[cfg(windows)]
+pub fn process_snapshot(
+    environment: Option<&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
+) -> String {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use windows::core::Interface;
+    let Some(environment) = environment else {
+        return "environment=none".into();
+    };
+    let snapshot = (|| -> windows::core::Result<String> {
+        let environment = environment.cast::<ICoreWebView2Environment8>()?;
+        let processes = unsafe { environment.GetProcessInfos()? };
+        let mut count = 0;
+        unsafe { processes.Count(&mut count)? };
+        let mut entries = Vec::new();
+        for index in 0..count.min(4) {
+            let process = unsafe { processes.GetValueAtIndex(index)? };
+            let mut pid = 0;
+            let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+            unsafe {
+                process.ProcessId(&mut pid)?;
+                process.Kind(&mut kind)?;
+            }
+            entries.push(format!("{pid}:{}", kind.0));
+        }
+        Ok(format!(
+            "processes={count} pid:kind=[{}]",
+            entries.join(",")
+        ))
+    })();
+    snapshot.unwrap_or_else(|error| format!("process_query={:?}", error.code()))
 }
 
 #[cfg(test)]

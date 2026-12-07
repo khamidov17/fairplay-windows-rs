@@ -42,6 +42,12 @@ struct Shared {
     marker: usize,
     last_probe: AtomicU64,
     probe_seen: AtomicBool,
+    #[cfg(test)]
+    observed_probe_marker: AtomicU64,
+    #[cfg(test)]
+    observed_probe_data: AtomicU32,
+    #[cfg(test)]
+    observed_injected_move: AtomicBool,
 }
 
 struct State {
@@ -66,12 +72,12 @@ impl MouseHook {
     }
 
     fn start_inner(desktop: Option<usize>) -> Result<Self, MouseError> {
-        let mut bytes = [0; std::mem::size_of::<usize>()];
+        let mut bytes = [0; std::mem::size_of::<u32>()];
         OsRng
             .try_fill_bytes(&mut bytes)
             .map_err(|_| MouseError::Random)?;
         let shared = Arc::new(Shared {
-            marker: usize::from_ne_bytes(bytes) | 1,
+            marker: probe_marker(bytes),
             ..Shared::default()
         });
         let worker = shared.clone();
@@ -315,6 +321,21 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         STATE.with(|state| {
             let mut state = state.try_borrow_mut().map_err(|_| ())?;
             let state = state.as_mut().ok_or(())?;
+            #[cfg(test)]
+            if wparam as u32 == WM_MOUSEMOVE && native.flags & LLMHF_INJECTED != 0 {
+                state
+                    .shared
+                    .observed_probe_marker
+                    .store(native.dwExtraInfo as u64, Ordering::Release);
+                state
+                    .shared
+                    .observed_probe_data
+                    .store(native.mouseData, Ordering::Release);
+                state
+                    .shared
+                    .observed_injected_move
+                    .store(true, Ordering::Release);
+            }
             if wparam as u32 == WM_MOUSEMOVE
                 && native.flags & LLMHF_INJECTED != 0
                 && state.shared.marker != 0
@@ -386,6 +407,10 @@ fn decode(message: u32, native: &MSLLHOOKSTRUCT) -> Sample {
 
 fn last_error() -> MouseError {
     MouseError::Windows(unsafe { GetLastError() })
+}
+
+fn probe_marker(bytes: [u8; 4]) -> usize {
+    (u32::from_ne_bytes(bytes) | 1) as usize
 }
 
 fn probe_input(marker: usize) -> INPUT {
@@ -513,6 +538,19 @@ mod tests {
     }
 
     #[test]
+    fn mouse_probe_marker_fits_u32_carrier_width() {
+        assert_eq!(probe_marker([0; 4]), 1);
+        assert_eq!(probe_marker([u8::MAX; 4]), u32::MAX as usize);
+        for value in [0u32, 1, 0x8000_0000, 0xffff_fffe, u32::MAX] {
+            let marker = probe_marker(value.to_ne_bytes());
+            assert_ne!(marker, 0);
+            assert_eq!(u32::try_from(marker).unwrap() as usize, marker);
+            let input = probe_input(marker);
+            assert_eq!(unsafe { input.Anonymous.mi.dwExtraInfo }, marker);
+        }
+    }
+
+    #[test]
     fn native_probe_reaches_hook_without_moving_cursor_or_counting_input() {
         let mut hook = MouseHook::start().unwrap();
         let mut before = windows_sys::Win32::Foundation::POINT::default();
@@ -529,7 +567,15 @@ mod tests {
         let cursor_read = unsafe { GetCursorPos(&mut after) };
         let counts = hook.counts();
         let stopped = hook.stop();
-        assert!(result.unwrap(), "native mouse probe was not acknowledged");
+        assert!(
+            result.unwrap(),
+            "native mouse probe was not acknowledged: marker={} observed={} observed_marker={} observed_data={} failed={}",
+            hook.shared.marker,
+            hook.shared.observed_injected_move.load(Ordering::Acquire),
+            hook.shared.observed_probe_marker.load(Ordering::Acquire),
+            hook.shared.observed_probe_data.load(Ordering::Acquire),
+            hook.has_failed()
+        );
         assert_ne!(cursor_read, 0);
         assert_eq!((before.x, before.y), (after.x, after.y));
         assert_eq!(counts, Counts::default());

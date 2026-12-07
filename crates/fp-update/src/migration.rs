@@ -75,7 +75,7 @@ fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, String>, depth: u32)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if relative.eq_ignore_ascii_case("exam-update.lock") {
+            if relative.eq_ignore_ascii_case("exam-update.gate") {
                 continue;
             }
             let mut file = fs::File::open(&path)?;
@@ -361,15 +361,17 @@ mod tests {
         let t = TempDir::new("migration-operation-gate");
         let layout = test_layout(t.path());
         fs::create_dir_all(layout.data_dir().join("nested")).unwrap();
-        fs::write(layout.data_dir().join("exam-update.lock"), b"gate").unwrap();
+        fs::write(layout.data_dir().join("EXAM-UPDATE.GATE"), b"gate").unwrap();
         fs::write(layout.data_dir().join("exam-active.marker"), b"marker").unwrap();
-        fs::write(layout.data_dir().join("nested/exam-update.lock"), b"data").unwrap();
+        fs::write(layout.data_dir().join("exam-update.lock"), b"legacy data").unwrap();
+        fs::write(layout.data_dir().join("nested/exam-update.gate"), b"data").unwrap();
         let recorded = inventory(&layout).unwrap();
-        assert_eq!(recorded.0.len(), 2);
+        assert_eq!(recorded.0.len(), 3);
         assert!(recorded.0.contains_key("exam-active.marker"));
-        assert!(recorded.0.contains_key("nested/exam-update.lock"));
+        assert!(recorded.0.contains_key("exam-update.lock"));
+        assert!(recorded.0.contains_key("nested/exam-update.gate"));
         assert_eq!(
-            read_limited(&layout.data_dir().join("exam-update.lock"), 16).unwrap(),
+            read_limited(&layout.data_dir().join("EXAM-UPDATE.GATE"), 16).unwrap(),
             b"gate"
         );
     }
@@ -386,7 +388,8 @@ mod tests {
         assert_eq!(recorded.0.len(), 1);
         assert!(recorded.0.contains_key("offline-answers"));
         assert!(fp_windows::lock_marker::OperationGuard::acquire(&layout.data_dir()).is_err());
-        assert!(layout.data_dir().join("exam-update.lock").is_file());
+        assert!(layout.data_dir().join("exam-update.gate").is_file());
+        assert!(!layout.data_dir().join("exam-update.lock").exists());
         drop(gate);
         assert!(fp_windows::lock_marker::OperationGuard::acquire(&layout.data_dir()).is_ok());
         assert_eq!(inventory(&layout).unwrap(), recorded);

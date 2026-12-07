@@ -888,9 +888,13 @@ fn execute(mode: Mode) -> Result<i32> {
     let mut shutdown_budget = ShutdownBudget::new(host.created_at.elapsed());
     while !host.lifecycle.borrow().settled() {
         if shutdown_budget.expired(&host.lifecycle.borrow(), host.created_at.elapsed()) {
+            let environment = host.environment.borrow().clone();
+            let processes = crate::lifecycle::process_snapshot(environment.as_ref());
             eprintln!(
-                "WebView2 shutdown exceeded the bounded wait for {}.",
-                host.lifecycle.borrow().pending_stage()
+                "WebView2 shutdown exceeded {}: {} state={:?}",
+                host.lifecycle.borrow().pending_stage(),
+                processes,
+                host.lifecycle.borrow()
             );
             result = 1;
             break;

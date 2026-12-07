@@ -256,6 +256,7 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     exercise_failed_controller_initialization(&shell);
     exercise_profile_sweep_completion_ownership(&shell);
     exercise_profile_sweep_close_failure(&shell);
+    exercise_pane_close_failure(&shell, &rules);
     exercise_connect_reference_profiles(&shell, &rules, &origin);
     exercise_panel_controls(&shell, &parent, &rules);
     exercise_draft_capture_and_recovery(&parent_pane, &origin);
@@ -623,12 +624,21 @@ fn default_profile_keeps_offline_answers_across_browser_environment_restart() {
                 rules: Rules::site(),
                 profile: ProfileKind::University,
             });
-            pump_until("native persistent browser navigation", || {
-                shell
-                    .view_by_brain(id)
-                    .and_then(|view| view.main_pane())
-                    .is_some_and(|pane| source(&pane) == page)
-            });
+            pump_until_with_detail(
+                "native persistent browser navigation",
+                || {
+                    shell
+                        .view_by_brain(id)
+                        .and_then(|view| view.main_pane())
+                        .is_some_and(|pane| source(&pane) == page)
+                },
+                || {
+                    format!(
+                        "launch={launch} view={id} {}",
+                        browser_fixture_state(&shell, id)
+                    )
+                },
+            );
             let native = shell.view_by_brain(id).unwrap().main_pane().unwrap();
             assert_ne!(native.view, id);
             assert_eq!(shell.view_by_key(native.view).unwrap().brain_id, id);
@@ -1222,6 +1232,7 @@ fn exercise_connect_reference_profiles(shell: &Rc<Shell>, rules: &Rules, origin:
         shell.profile_ledger.borrow().as_ref().unwrap().clone(),
         Box::new(move |ok| expired_done.set(Some(ok))),
         Instant::now(),
+        Box::new(|| Ok(())),
     );
     assert!(expired.finished());
     assert_eq!(expired_result.get(), Some(false));
@@ -1375,39 +1386,37 @@ fn test_controller_with_profile(shell: &Rc<Shell>, name: Option<&str>) -> ICoreW
 
 fn exercise_profile_sweep_completion_ownership(shell: &Rc<Shell>) {
     assert_eq!(shell.pending_controllers.get(), 0);
-    assert!(shell.profile_sweep.borrow().is_empty());
-    for stage in 0..3 {
+    for consumed in [false, true] {
         let controller = test_controller(shell);
         let webview = unsafe { controller.CoreWebView2().unwrap() };
-        let slot = RefCell::new(Some(()));
+        let calls = Rc::new(Cell::new(0));
+        let observed = calls.clone();
+        let slot: RefCell<Option<ProfileCleanupDone>> = RefCell::new(Some(Box::new(move |ok| {
+            assert!(!ok);
+            observed.set(observed.get() + 1);
+        })));
         let other = RefCell::new(Some(()));
         shell.pending_controllers.set(2);
         shell.lifecycle.borrow_mut().controller_requested();
-        if stage == 0 {
-            assert_eq!(shell.take_controller_completion(&slot), Some(()));
+        if consumed {
+            shell.take_controller_completion(&slot).unwrap()(false);
         }
-        let queued = "fpv1-00000000-0000-0000-0000-000000000000-1";
-        if stage < 2 {
-            shell.profile_sweep.borrow_mut().push_back(queued.into());
-        }
-        let deletions = shell.profile_deletions.borrow().len();
-        shell.stopping.set(stage == 1);
-        let status = if stage == 2 {
-            Err(Error::from(E_FAIL))
-        } else {
-            Ok(())
-        };
-        shell.complete_profile_sweep(&slot, status, Some(controller));
-        shell.stopping.set(false);
+        shell.complete_profile_cleanup_request(
+            &slot,
+            Err(Error::from(E_FAIL)),
+            Some(controller),
+            Instant::now() + Duration::from_secs(10),
+        );
         assert!(unsafe { webview.Navigate(w!("about:blank")) }.is_err());
         assert_eq!(shell.pending_controllers.get(), 1);
-        assert!(shell.lifecycle.borrow().callbacks_pending());
-        assert_eq!(shell.profile_deletions.borrow().len(), deletions);
-        assert_eq!(
-            shell.profile_sweep.borrow_mut().pop_front().as_deref(),
-            if stage < 2 { Some(queued) } else { None }
+        assert_eq!(calls.get(), 1);
+        shell.complete_profile_cleanup_request(
+            &slot,
+            Err(Error::from(E_FAIL)),
+            None,
+            Instant::now(),
         );
-        shell.complete_profile_sweep(&slot, Err(Error::from(E_FAIL)), None);
+        assert_eq!(calls.get(), 1);
         assert_eq!(shell.pending_controllers.get(), 1);
         assert_eq!(shell.take_controller_completion(&other), Some(()));
         assert_eq!(shell.pending_controllers.get(), 0);
@@ -1452,29 +1461,94 @@ fn exercise_late_failure_exit_status(shell: &Rc<Shell>) {
 }
 
 fn exercise_profile_sweep_close_failure(shell: &Rc<Shell>) {
-    assert_eq!(shell.pending_controllers.get(), 0);
-    assert!(shell.profile_sweep.borrow().is_empty());
     let ledger = shell.profile_ledger.borrow().clone().unwrap();
+    let name = "fpv999-00000000-0000-0000-0000-000000000000-1";
+    ledger.add(name).unwrap();
     let names = ledger.names();
-    let controller = test_controller_with_profile(shell, Some(names.first().unwrap()));
-    let webview = unsafe { controller.CoreWebView2().unwrap() };
-    let slot = RefCell::new(Some(()));
-    shell.pending_controllers.set(1);
-    shell.lifecycle.borrow_mut().controller_requested();
-    let deletions = shell.profile_deletions.borrow().len();
-    let called = Cell::new(false);
-    shell.complete_profile_sweep_with_close(&slot, Ok(()), Some(controller.clone()), |_| {
-        called.set(true);
-        Err(Error::from(E_FAIL))
+    let controller = test_controller_with_profile(shell, Some(name));
+    let called = Rc::new(Cell::new(false));
+    let observed = called.clone();
+    let result = Rc::new(Cell::new(None));
+    let returned = result.clone();
+    shell.complete_profile_cleanup(
+        Ok(()),
+        Some(controller.clone()),
+        Box::new(move |ok| returned.set(Some(ok))),
+        Instant::now() + Duration::from_secs(10),
+        move |_| {
+            observed.set(true);
+            Err(Error::from(E_FAIL))
+        },
+    );
+    pump_until("cleanup controller close failure", || {
+        shell.poll_profile_deletions();
+        result.get().is_some()
     });
     assert!(called.get());
-    assert!(slot.borrow().is_none());
-    assert_eq!(shell.pending_controllers.get(), 0);
-    assert!(!shell.lifecycle.borrow().callbacks_pending());
-    assert_eq!(shell.profile_deletions.borrow().len(), deletions);
+    assert_eq!(result.get(), Some(false));
     assert_eq!(ledger.names(), names);
     unsafe {
-        webview.Navigate(w!("about:blank")).unwrap();
+        let _ = controller.Close();
+    }
+    assert_eq!(ledger.names(), names);
+}
+
+fn exercise_pane_close_failure(shell: &Rc<Shell>, rules: &Rules) {
+    shell.open_view(ViewSpec {
+        id: 901,
+        kind: ViewKind::Canvas,
+        title: "Close failure fixture".into(),
+        first_url: None,
+        site_name: String::new(),
+        rules: rules.clone(),
+        profile: ProfileKind::Private,
+    });
+    pump_until("close failure controller", || {
+        shell
+            .view_by_brain(901)
+            .and_then(|view| view.main_pane())
+            .is_some()
+    });
+    let view = shell.view_by_brain(901).unwrap();
+    let pane = view.main_pane().unwrap();
+    let ledger = shell.profile_ledger.borrow().clone().unwrap();
+    let names = ledger.names();
+    let deletions = shell.profile_deletions.borrow().len();
+    let controller = RefCell::new(None);
+    assert!(
+        pane.close_with(|native| {
+            *controller.borrow_mut() = Some(native.clone());
+            assert!(pane.close().is_err());
+            Err(Error::from(E_FAIL))
+        })
+        .is_err()
+    );
+    assert!(pane.core().is_none());
+    assert!(pane.close().is_err());
+    shell.wipe_pane(&pane);
+    shell.wipe_pane(&pane);
+    assert_eq!(shell.profile_deletions.borrow().len(), deletions);
+    assert!(!pane.data_cleared());
+    assert_eq!(ledger.names(), names);
+    let controller = controller.into_inner().unwrap();
+    unsafe {
+        controller
+            .CoreWebView2()
+            .unwrap()
+            .Navigate(w!("about:blank"))
+            .unwrap();
         controller.Close().unwrap();
     }
+    shell.remove_view(&view, true);
+    assert_eq!(shell.profile_deletions.borrow().len(), deletions);
+    assert_eq!(ledger.names(), names);
+    shell.create_profile_cleanup(
+        pane.profile_name().to_owned(),
+        Box::new(|ok| assert!(ok)),
+        Instant::now() + Duration::from_secs(10),
+    );
+    pump_until("close failure fixture cleanup", || {
+        shell.poll_profile_deletions();
+        shell.pending_controllers.get() == 0 && shell.profile_deletions.borrow().is_empty()
+    });
 }

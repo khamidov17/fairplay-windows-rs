@@ -177,3 +177,36 @@ jobs:
             Get-Content -LiteralPath out/validation/windows-test-failures.txt
             exit 1
           }
+
+  installed_app_health:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      FAIRPLAY_REQUIRE_WEBVIEW2: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify byte-exact asset checkout
+        run: python -B packaging/test-asset-checkout.py
+      - name: Prepare stable Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test installed App health fixture boundaries
+        shell: pwsh
+        run: ./packaging/test-app-health-script.ps1
+      - name: Test configured installed App first-start health
+        shell: pwsh
+        run: ./packaging/test-app-health.ps1
+      - name: Preserve installed App health evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fairplay-installed-app-health-windows-x64
+          path: out/validation/app-health*
+          if-no-files-found: warn
+          retention-days: 14

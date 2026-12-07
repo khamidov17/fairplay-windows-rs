@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::Win32::Foundation::{E_FAIL, E_POINTER, RECT};
-use windows::core::{BOOL, Error, HSTRING, Interface, PWSTR, Result, w};
+use windows::core::{BOOL, Error, HRESULT, HSTRING, Interface, PWSTR, Result, w};
 
 pub type PaneId = u32;
 type ReadyCallback = Box<dyn FnOnce(Result<()>)>;
@@ -106,8 +106,10 @@ pub struct Pane {
     pub id: PaneId,
     pub view: u32,
     controller: RefCell<Option<ICoreWebView2Controller>>,
+    close_result: Cell<Option<HRESULT>>,
     assets: RefCell<Option<Rc<crate::asset_server::AssetServer>>>,
     profile: ICoreWebView2Profile,
+    profile_name: String,
     data_cleared: Cell<bool>,
     webview: RefCell<Option<ICoreWebView2>>,
     policy: RefCell<Box<dyn PanePolicy>>,
@@ -220,12 +222,18 @@ impl Pane {
         policy: Box<dyn PanePolicy>,
     ) -> Result<Rc<Pane>> {
         let webview = unsafe { controller.CoreWebView2()? };
+        let profile = unsafe { webview.cast::<ICoreWebView2_13>()?.Profile()? };
+        let mut profile_name = PWSTR::null();
+        unsafe { profile.ProfileName(&mut profile_name)? };
+        let profile_name = take_pwstr(profile_name);
         let pane = Rc::new(Pane {
             id,
             view: spec.view,
             controller: RefCell::new(Some(controller.clone())),
+            close_result: Cell::new(None),
             assets: RefCell::new(None),
-            profile: unsafe { webview.cast::<ICoreWebView2_13>()?.Profile()? },
+            profile,
+            profile_name,
             data_cleared: Cell::new(false),
             webview: RefCell::new(Some(webview.clone())),
             policy: RefCell::new(policy),
@@ -1203,6 +1211,11 @@ impl Pane {
         self.data_cleared.get()
     }
 
+    pub(crate) fn profile_name(&self) -> &str {
+        &self.profile_name
+    }
+
+    #[cfg(test)]
     pub(crate) fn profile(&self) -> ICoreWebView2Profile {
         self.profile.clone()
     }
@@ -1487,22 +1500,34 @@ impl Pane {
         Ok((controller, webview))
     }
 
-    /// Closing the controller ends the private profile with it: cookies, storage and cache of this pane go.
     pub fn close(&self) -> Result<()> {
+        self.close_with(|controller| unsafe { controller.Close() })
+    }
+
+    pub(crate) fn close_with(
+        &self,
+        close: impl FnOnce(&ICoreWebView2Controller) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(result) = self.close_result.get() {
+            return result.ok();
+        }
+        self.close_result.set(Some(E_FAIL));
         self.parked.set(true);
         self.blank_pending.set(false);
         self.pending_navigation.borrow_mut().take();
         let ready = self.scripts_ready.borrow_mut().take();
         let assets = self.assets.borrow_mut().take();
-        if let Some(assets) = assets {
-            assets.close();
-        }
         let controller = self.controller.borrow_mut().take();
         let _ = self.webview.borrow_mut().take();
         let result = match controller {
-            Some(controller) => unsafe { controller.Close() },
+            Some(controller) => close(&controller),
             None => Ok(()),
         };
+        self.close_result
+            .set(Some(result.as_ref().err().map_or(HRESULT(0), Error::code)));
+        if let Some(assets) = assets {
+            assets.close();
+        }
         if let Some(ready) = ready {
             ready(Err(Error::from(E_POINTER)));
         }

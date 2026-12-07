@@ -2,6 +2,29 @@
 
 STATUS: IN PROGRESS
 
+## Round 23 checkpoint
+
+Inherited round-22 work was externally checkpointed during startup as `a14b9f5`; it is preserved. Four available runtime slots covered installer/installed-App acceptance, shell cleanup, independent native review/mouse and coordinator validation. This team performed no Git mutations, remote-service calls, prohibited-directory reads or source-sibling writes.
+
+The supplied Windows report advanced from failed round 20 through round 21 to **round 22 at `a14b9f5`: native `47768910437`, package `47768910471`, both failed**, checked December 7 at 15:16:04 CST. The current round is not included. Prior filename exclusion and mouse probe repairs did not resolve the native failures. Profile queries after controller Close return `0x8007139f`; native persistent navigation and browser exit/hidden-screen failures remain.
+
+Implemented and independently reviewed:
+
+- Installer inventory omits only the actual root `exam-update.gate`, case-insensitively. The protected-file helper changes `.lock` to `.gate`; the previous exclusion targeted the wrong file. Root `.lock`, nested `.gate`, markers and offline data remain inventoried. The gate stays locked; portable/native regressions cover actual naming and exclusion scope.
+- Pane Close preserves its HRESULT across repeated/reentrant calls. A failed original close cannot authorize wiping. Owned private profiles use a hidden blank cleanup controller so identity, clearing and Delete use a valid profile. Durable ledger retirement requires successful cleanup-controller Close plus actual Deleted acknowledgement before the deadline. Reentry, failed close, cancellation and expiry preserve evidence.
+- Mouse probes use a nonzero u32 random marker with exact injected-callback matching unchanged. Intermediate-width truncation is a candidate explanation only; added native diagnostics retain observed marker/data for verification. Actual callback health remains mandatory.
+- Browser timeout diagnostics now retain bounded process/lifecycle state without borrowing lifecycle RefCells across COM. No speculative timeout extension or exit-acknowledgement bypass was introduced. Persistent navigation fixtures retain URL/title/error diagnostics.
+- Separate `installed_app_health` Windows job builds a labelled fixture-configured genuine package and launches normal installed App entry with the production desktop supervisor. Seeded Swapped startup must produce counted confirmation and an exact version marker. Fixture authority, retained process identities/handles and desktop restoration are enforced. PowerShell/native execution remains pending; full download/swap/rollback is not covered by this new fixture.
+
+Final validation: **1,461 host workspace tests pass, zero failed/ignored; 215 focused updater tests and 73 Python cases pass. Windows all-target check, host/Windows Clippy with optional App driver and warnings denied, formatting and diff checks pass.** Copied-real-server HTTP/verified HTTPS suites pass **731 assertions** (493 coordinator/managed plus 119 actual-App per transport), with simulated browser/Windows/persistence effects. The first coordinator run timed out during native PBKDF2 under concurrent compilation; one serialized rerun passed unchanged in about 58 seconds. Initial/final hashes match all **943 inventoried source paths**. Disk stayed above 2 GiB, about 10 GiB at handoff. Latest CI reread still reports failed `a14b9f5`; no current Windows success is claimed. Evidence: `docs/validation-round-23.md` and `docs/round-23-{update,shell,review}.md`.
+
+Component acceptance (not whole-app parity):
+
+- [ ] Execute current actual-gate installer, mouse marker and valid-profile cleanup regressions on Windows; confirm fresh native results.
+- [ ] Execute genuine installed-App seeded health job; complete actual download/apply/recovery/rollback later.
+- [ ] Diagnose remaining browser exit, hidden-screen and native navigation failures from current process/lifecycle/HRESULT evidence.
+- [ ] Complete physical lockdown/restoration/device, crash/relaunch, C# migration and institutional SSO/clipboard/Exit acceptance, current green Windows CI, current package size and comparable production RAM. STATUS remains IN PROGRESS.
+
 ## Round 22 checkpoint
 
 Inherited round-21 edits were externally checkpointed during startup as `738aac2`; they are preserved. Four runtime slots cover updater launch failures, shell/browser cleanup, independent review/native mouse lifecycle and coordinator validation. This team performs no Git mutations, remote-service calls, prohibited-directory reads or source-sibling writes.
@@ -513,13 +536,13 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md`. Round-22 final report still covers **round 20 at `973e308`**, native `47765530956` and package `47765530958`, both failed. Require a run containing round-21 and round-22 changes before claiming current repairs or green CI.
-2. Preserve this checkpoint and read `docs/validation-round-22.md` and `docs/round-22-{update,shell,review}.md`. Round21 was externally checkpointed as `738aac2`; coordinator owns commits/pushes. Check uncommitted work, disk and source hashes; use all four runtime slots with independent review.
-3. Verify Setup passes error 33 with the exact-root operation-gate inventory exclusion. Execute held-gate, fresh/legacy ACL, installer and real restricted job/thread handle failure regressions. Do not release the gate to make inventory work. Assignment/resume failures must confirm process/job cleanup before ordinary errors.
-4. Verify tagged nonzero mouse probes establish actual health without cursor movement/input counting, and stop/drop never posts after worker ownership ends. Preserve readiness deadlines and actual callback evidence.
-5. Execute profile controller/wipe ordering, duplicate completion/reentry, expiry/retry, close-failure and exit-evidence tests. Inspect retained HRESULTs/state for orphan/owner Deleted acknowledgement; never fabricate deletion success. Execute bounded message-loop/platform failure cleanup tests and distinguish selftest engine code 20 from startup timeout 24.
-6. Add actual installed-App first-start health acceptance as specified in `docs/round-22-update.md`: current CI packages lack embedded configuration, and existing update/health/rollback tests substitute fp-update-probe. Use a separate fixture-configured genuine package, normal App entry and genuine Swapped journal. Do not count --smoke-headless or probe health as App acceptance. Normal separate-desktop startup must pass first; full network updates need trusted/pinned HTTPS fixture support.
-7. Complete actual interrupted rollback/Swapping/Staged recovery, physical lockdown/device, crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Rebuild/remeasure final configured downloads and comparable production host RAM.
+1. Read `ci/LAST-RUN.md`. Round-23 latest report covers **round 22 at `a14b9f5`**, native `47768910437` and package `47768910471`, both failed. Require a run containing round-23 changes before claiming these repairs or green CI.
+2. Preserve this checkpoint and read `docs/validation-round-23.md` and `docs/round-23-{update,shell,review}.md`. Coordinator owns commits/pushes. Check uncommitted work, disk and source hashes; use all four runtime slots with independent review.
+3. Verify Setup and held-gate regression pass with actual `exam-update.gate` exclusion. Root `.lock` and nested `.gate` remain data. Never release the gate to make inventory pass.
+4. Verify exact-marker native mouse callbacks with the u32 carrier. If still failing, inspect observed flag/marker/data diagnostic; carrier truncation is unproven. Preserve actual callback health and no cursor movement/input counting.
+5. Execute hidden cleanup-controller owner/orphan paths, repeated failed Pane Close, acknowledgement-before-close, failure/cancellation/expiry and native close-failure regressions. Do not query profile identity after closing its last controller or retire evidence without Close and Deleted acknowledgement. Review new browser process/lifecycle and persistent-navigation diagnostics for unresolved shutdown/hidden-screen/navigation failures; no timeout relaxation is justified yet.
+6. Execute the separate `installed_app_health` CI job. It uses a fixture-configured genuine release package, normal App desktop supervisor and seeded Swapped journal, not fp-update-probe. Full actual-App update/download/recovery/rollback remains required after this narrow health fixture passes.
+7. Complete physical lockdown/device, crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Rebuild/remeasure final configured downloads and comparable production RAM.
 8. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and fresh Windows CI pass.
 
-Suggested checkpoint groups: native updater resume-denial regression; mouse worker ownership; profile sweep close-failure gate; shell failure cleanup; validation and handoff records.
+Suggested checkpoint groups: actual installer gate filename; pane/controller profile cleanup and acknowledgement gating; mouse candidate diagnostics; actual installed-App health fixture/workflow; validation and handoff records.
