@@ -87,3 +87,11 @@ function Test-AppHealthChildObservation($row, $process, [int]$parentPid, [dateti
     return $opened -ge $parentStarted.ToUniversalTime().Ticks -and
         ($observed - ($observed % 10)) -eq ($opened - ($opened % 10))
 }
+
+function Assert-AppHealthProcessAbsence([bool]$includeShell) {
+    $filter = "Name = 'FairPlay.Watchdog.exe'"
+    if ($includeShell) { $filter += " OR Name = 'FairPlay.Shell.exe'" }
+    if (@(Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop).Count -ne 0) {
+        throw "An unexpected FairPlay process remains; preserving installation."
+    }
+}

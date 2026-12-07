@@ -164,6 +164,36 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(set(report["results"]), {"http", "https"})
             self.assertTrue(all(value["error"] == "RuntimeError" and value["passed"] == 0 for value in report["results"].values()))
 
+    def test_cleanup_failure_preserves_results_and_runs_both_transports(self):
+        (module.ROOT / "out").mkdir(exist_ok=True)
+        for run_error in (None, ValueError("primary failure")):
+            with self.subTest(run_error=run_error), tempfile.TemporaryDirectory(dir=module.ROOT / "out") as directory:
+                root = Path(directory)
+                (root / "server" / "app").mkdir(parents=True)
+                (root / "server" / "tools").mkdir()
+                binary = root / "driver"
+                binary.write_bytes(b"fixture")
+                with patch.object(module, "ROOT", root), patch.object(module, "AppFixture") as fixture, patch.object(module.sys, "addaudithook"), patch("sys.stderr", new=io.StringIO()), patch("sys.stdout", new=io.StringIO()):
+                    fixture.return_value.results = ["completed assertion"]
+                    fixture.return_value.run.return_value = ["completed assertion"]
+                    fixture.return_value.run.side_effect = run_error
+                    fixture.return_value.stop.side_effect = RuntimeError("cleanup failed")
+                    with self.assertRaises(SystemExit) as caught:
+                        module.main(["--source", str(root), "--driver", str(binary)])
+                    self.assertEqual(caught.exception.code, 1)
+                    self.assertEqual(fixture.return_value.run.call_count, 2)
+                    self.assertEqual(fixture.return_value.stop.call_count, 2)
+                report = json.loads(next((root / "out").glob("*/report.json")).read_text())
+                self.assertEqual(set(report["results"]), {"http", "https"})
+                for result in report["results"].values():
+                    self.assertEqual(result["passed"], 1)
+                    self.assertEqual(result["cleanup_error"], "RuntimeError")
+                    if run_error:
+                        self.assertEqual(result["error"], "ValueError")
+                    else:
+                        self.assertEqual(result["assertions"], ["completed assertion"])
+                        self.assertNotIn("error", result)
+
     def test_missing_driver_fails_before_any_fixture_starts(self):
         (module.ROOT / "out").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=module.ROOT / "out") as directory:

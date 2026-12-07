@@ -107,14 +107,35 @@ class Driver:
         return answer
 
     def stop(self):
-        self.process.stdin.close()
+        failures = []
+        try:
+            self.process.stdin.close()
+        except BaseException as error:
+            failures.append(error)
         try:
             self.process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait(timeout=3)
-        self.reader.join(timeout=1)
-        self.process.stdout.close()
+        except BaseException as error:
+            if not isinstance(error, subprocess.TimeoutExpired):
+                failures.append(error)
+            try:
+                self.process.kill()
+            except BaseException as error:
+                failures.append(error)
+            try:
+                self.process.wait(timeout=3)
+            except BaseException as error:
+                failures.append(error)
+        try:
+            self.reader.join(timeout=1)
+            if self.reader.is_alive():
+                raise RuntimeError("lifecycle driver output reader did not stop")
+            self.process.stdout.close()
+        except BaseException as error:
+            failures.append(error)
+        if failures:
+            for error in failures[1:]:
+                failures[0].add_note(f"additional driver cleanup failure: {type(error).__name__}")
+            raise failures[0]
 
 
 class Fixture:

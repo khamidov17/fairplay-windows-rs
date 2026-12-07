@@ -129,6 +129,117 @@ if (Test-AppHealthChildObservation $identityRow $identityProcess 122 $identityTi
         }
     }
 }
+& {
+    $tokens = $null
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "test-app-health.ps1"), [ref]$tokens, [ref]$errors)
+    if ($errors.Count -gt 0) { throw "Installed App health script does not parse." }
+    $cleanup = @($ast.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq "Stop-AppHealthProcesses"
+    }, $true))
+    if ($cleanup.Count -ne 1) { throw "Expected one production App process cleanup function." }
+    . ([scriptblock]::Create($cleanup[0].Extent.Text))
+    function Assert-AppHealthProcessAbsence {
+        param($includeShell)
+        if ($includeShell) {
+            $events.Add("inventory-after")
+            if ($scenario -eq "survivor-after") { throw "Injected unexpected shell survivor." }
+        } else {
+            $events.Add("inventory-before")
+            if ($scenario -eq "helper-before") { throw "Injected unexpected recovery helper." }
+        }
+    }
+    function Observe-AppHealthChildren {
+        $events.Add("observe")
+        if (-not $supervisor.HasExited) { throw "Child observation raced a running supervisor." }
+        if ($scenario -eq "observation-failure") { throw "Injected final child observation failure." }
+        $children[124] = $lateChild
+    }
+    function Wait-AppHealthProcessExit {
+        param($process, $timeoutMs)
+        $events.Add("child-wait")
+        if ($timeoutMs -ne 5000) { throw "Child cleanup lost its bounded wait." }
+        if ($scenario -eq "child-failure") { throw "Injected child termination uncertainty." }
+        $process.HasExited = $true
+        return $true
+    }
+    foreach ($scenario in @("late-child", "already-exited", "kill-failure", "wait-failure", "observation-failure", "child-failure", "prior-uncertainty", "helper-before", "survivor-after")) {
+        $children = @{}
+        $checks = [Collections.Generic.List[object]]::new()
+        $events = [Collections.Generic.List[string]]::new()
+        $script:processCleanupConfirmed = $scenario -ne "prior-uncertainty"
+        $supervisor = [pscustomobject]@{ HasExited = $scenario -eq "already-exited" }
+        $supervisor | Add-Member ScriptMethod Kill {
+            if ($args.Count -ne 0) { throw "Supervisor stop must not reopen descendant PIDs." }
+            $events.Add("supervisor-kill")
+            if ($scenario -eq "kill-failure") { throw "Injected supervisor termination failure." }
+            $this.HasExited = $true
+        }
+        $supervisor | Add-Member ScriptMethod WaitForExit {
+            param($timeoutMs)
+            $events.Add("supervisor-wait")
+            if ($timeoutMs -ne 10000) { throw "Supervisor cleanup lost its bounded wait." }
+            return $scenario -ne "wait-failure"
+        }
+        $lateChild = [pscustomobject]@{ HasExited = $false }
+        $lateChild | Add-Member ScriptMethod CloseMainWindow {
+            $events.Add("child-close")
+            return $true
+        }
+        if ($scenario -in @("kill-failure", "wait-failure", "observation-failure")) { $children[124] = $lateChild }
+        Stop-AppHealthProcesses
+        $expected = switch ($scenario) {
+            "kill-failure" { @("supervisor-kill", "child-close", "child-wait") }
+            "wait-failure" { @("supervisor-kill", "supervisor-wait", "child-close", "child-wait") }
+            "observation-failure" { @("supervisor-kill", "supervisor-wait", "observe", "child-close", "child-wait") }
+            "already-exited" { @("supervisor-wait", "observe", "child-close", "child-wait") }
+            default { @("supervisor-kill", "supervisor-wait", "observe", "child-close", "child-wait") }
+        }
+        $expected = @("inventory-before") + @($expected) + @("inventory-after")
+        if (($events.ToArray() | ConvertTo-Json -Compress) -cne ($expected | ConvertTo-Json -Compress)) {
+            throw "Process cleanup lost its no-more-supervisor-spawns boundary: $scenario."
+        }
+        $expectedAuthority = $scenario -in @("late-child", "already-exited")
+        if ($script:processCleanupConfirmed -ne $expectedAuthority) {
+            throw "Process cleanup granted incorrect uninstall authority: $scenario."
+        }
+        if ($expectedAuthority -and (-not $lateChild.HasExited -or $children.Count -ne 1 -or $checks.Count -ne 0)) {
+            throw "A child created before supervisor termination escaped cleanup: $scenario."
+        }
+        if ($scenario -in @("kill-failure", "wait-failure", "observation-failure") -and -not $lateChild.HasExited) {
+            throw "A retained child escaped best-effort cleanup after supervisor uncertainty: $scenario."
+        }
+        if ($scenario -in @("kill-failure", "wait-failure", "observation-failure", "child-failure", "helper-before", "survivor-after") -and $checks.Count -ne 1) {
+            throw "Process cleanup omitted uncertainty evidence: $scenario."
+        }
+    }
+}
+& {
+    function Get-CimInstance {
+        param($ClassName, $Filter, $ErrorAction)
+        if ($ClassName -cne "Win32_Process" -or $ErrorAction -cne "Stop") { throw "Process inventory lost fail-closed enumeration." }
+        $script:inventoryFilter = $Filter
+        if ($inventoryFailure) { throw "Injected inventory failure." }
+        return $inventoryRows
+    }
+    foreach ($includeShell in @($false, $true)) {
+        foreach ($scenario in @("empty", "foreign-same-name", "missing-identity", "enumeration-failure")) {
+            $inventoryFailure = $scenario -eq "enumeration-failure"
+            $inventoryRows = switch ($scenario) {
+                "foreign-same-name" { @([pscustomobject]@{ ExecutablePath = "C:\other\FairPlay.Watchdog.exe"; ProcessId = 999 }) }
+                "missing-identity" { @([pscustomobject]@{ ExecutablePath = $null; ProcessId = $null }) }
+                default { @() }
+            }
+            $refused = $false
+            try { Assert-AppHealthProcessAbsence $includeShell } catch { $refused = $true }
+            if ($refused -ne ($scenario -ne "empty")) { throw "Unexpected process inventory granted uninstall authority: $scenario." }
+            $expectedFilter = "Name = 'FairPlay.Watchdog.exe'"
+            if ($includeShell) { $expectedFilter += " OR Name = 'FairPlay.Shell.exe'" }
+            if ($script:inventoryFilter -cne $expectedFilter) { throw "Unexpected process inventory narrowed its deny-only scope." }
+        }
+    }
+}
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ("fairplay-health-authority-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {

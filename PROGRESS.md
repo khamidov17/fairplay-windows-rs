@@ -2,6 +2,20 @@
 
 STATUS: IN PROGRESS
 
+## Round 27 checkpoint (validation in progress)
+
+Inherited round-26 changes were externally checkpointed during startup as `2c441d5`. The team uses all four available runtime slots: shell/native interception experiment, updater/installed-App cleanup, independent review and coordinator integration/server validation. No Git mutations, remote-service calls, prohibited-directory reads or source-sibling writes were performed by this team.
+
+The supplied Windows report remains round-25 `cece710`, checked December 7 at 16:21:19 CST: release candidate succeeds, native popup navigation/hidden-screen/updater descendant failures predate the inherited round-26 repairs. Current Windows execution is not established; no existing native acceptance was waived.
+
+Implemented so far:
+
+- Installed-App fixture stops and confirms its retained supervisor before its final child observation, then cleans retained identities. Every uncertainty permanently denies uninstall. Deny-only watchdog/shell inventory detects unexpected processes without granting name-based termination authority. Extracted production-function regression scenarios await PowerShell on Windows.
+- Native popup script-result and private cleanup assertions run outside COM callbacks so failures use normal fixture unwind cleanup. Actual completion and ledger retirement remain required.
+- App real-server runner preserves primary failures and cleanup errors separately, reports both transports and fails overall on cleanup uncertainty. Shared driver shutdown attempts bounded child reaping and reader cleanup even after a broken input pipe; a live reader is a failure and is not synchronously closed while blocked. Fault-injection and actual subprocess regressions cover this path.
+
+Baseline: all 943 inventoried source hashes match round 26; host workspace passes; Windows all-target check with `fp-harness/app-driver` passes. Fresh Python/frozen Cargo and copied-real-server evidence will be recorded in `docs/validation-round-27.md` before handoff. The source consent-policy conflict and challenged-response production implementation remain unchecked. A test-only Windows CDP interception experiment is in progress; it is not shipped behavior or native proof.
+
 ## Round 26 checkpoint
 
 Inherited round-25 work was preserved and externally checkpointed as `cece710`. Four runtime slots covered shell failures, installed-App fixture ownership, independent review and coordinator integration/source/server validation. This team made no Git mutations, remote-service calls, prohibited-directory reads or source-sibling writes.

@@ -465,7 +465,14 @@ def main(argv=None):
             failure = error
         finally:
             if fixture:
-                fixture.stop()
+                try:
+                    fixture.stop()
+                except BaseException as error:
+                    result = report["results"][scheme]
+                    result["cleanup_error"] = type(error).__name__
+                    traceback.print_exc()
+                    if failure is None:
+                        failure = error
     (folder / "report.json").write_text(json.dumps(report, indent=2))
     print(f"Application evidence: {folder / 'report.json'}", flush=True)
     if failure:

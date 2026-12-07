@@ -80,6 +80,41 @@ function Observe-AppHealthChildren {
     }
 }
 
+
+function Stop-AppHealthProcesses {
+    try { Assert-AppHealthProcessAbsence $false } catch {
+        $script:processCleanupConfirmed = $false
+        $checks.Add([ordered]@{ check = "No recovery helper before fixture cleanup"; passed = $false; detail = $_.Exception.Message })
+    }
+    if ($supervisor) {
+        try {
+            if (-not $supervisor.HasExited) { $supervisor.Kill() }
+            if (-not $supervisor.WaitForExit(10000)) {
+                throw "Supervisor exit is unconfirmed; preserving installation."
+            }
+            Observe-AppHealthChildren
+        } catch {
+            $script:processCleanupConfirmed = $false
+            $checks.Add([ordered]@{ check = "Supervisor stop and final child observation"; passed = $false; detail = $_.Exception.Message })
+        }
+    }
+    foreach ($child in $children.Values) {
+        try {
+            if (-not $child.HasExited) {
+                $null = $child.CloseMainWindow()
+                $null = Wait-AppHealthProcessExit $child 5000
+            }
+        } catch {
+            $script:processCleanupConfirmed = $false
+            $checks.Add([ordered]@{ check = "Owned child cleanup"; passed = $false; detail = $_.Exception.Message })
+        }
+    }
+    try { Assert-AppHealthProcessAbsence $true } catch {
+        $script:processCleanupConfirmed = $false
+        $checks.Add([ordered]@{ check = "No FairPlay processes after fixture cleanup"; passed = $false; detail = $_.Exception.Message })
+    }
+}
+
 try {
     $env:FAIRPLAY_BUILD_JSON = [ordered]@{
         ServerUrl = "https://127.0.0.1:18443"
@@ -148,24 +183,7 @@ public static class FairPlayHealthDesktop {
 } finally {
     $env:FAIRPLAY_BUILD_JSON = $oldJson
     try {
-        if ($supervisor -and -not $supervisor.HasExited) {
-            try { Observe-AppHealthChildren } catch {
-                $processCleanupConfirmed = $false
-                $checks.Add([ordered]@{ check = "Final owned child observation"; passed = $false; detail = $_.Exception.Message })
-            }
-        }
-        foreach ($child in $children.Values) {
-            try {
-                if (-not $child.HasExited) {
-                    $null = $child.CloseMainWindow()
-                    $null = Wait-AppHealthProcessExit $child 5000
-                }
-            } catch {
-                $processCleanupConfirmed = $false
-                $checks.Add([ordered]@{ check = "Owned child cleanup"; passed = $false; detail = $_.Exception.Message })
-            }
-        }
-        if ($supervisor) { $null = Wait-AppHealthProcessExit $supervisor 15000 }
+        Stop-AppHealthProcesses
     } catch {
         $processCleanupConfirmed = $false
         $checks.Add([ordered]@{ check = "Owned process cleanup"; passed = $false; detail = $_.Exception.Message })

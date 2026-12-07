@@ -71,12 +71,11 @@ fn evaluate(pane: &Rc<Pane>, script: &str) -> serde_json::Value {
     pane.eval(
         script,
         Box::new(move |json| {
-            *returned.borrow_mut() =
-                Some(serde_json::from_str::<serde_json::Value>(&json).unwrap());
+            *returned.borrow_mut() = Some(json);
         }),
     );
     pump_until("script result", || result.borrow().is_some());
-    result.borrow_mut().take().unwrap()
+    serde_json::from_str(&result.borrow_mut().take().unwrap()).unwrap()
 }
 
 fn source(pane: &Rc<Pane>) -> String {
@@ -1845,13 +1844,22 @@ fn exercise_pane_close_failure(shell: &Rc<Shell>, rules: &Rules) {
     shell.remove_view(&view, true);
     assert_eq!(shell.profile_deletions.borrow().len(), deletions);
     assert_eq!(ledger.names(), names);
+    let cleaned = Rc::new(Cell::new(None));
+    let completed = cleaned.clone();
     shell.create_profile_cleanup(
         pane.profile_name().to_owned(),
-        Box::new(|ok| assert!(ok)),
+        Box::new(move |ok| completed.set(Some(ok))),
         Instant::now() + Duration::from_secs(10),
     );
     pump_until("close failure fixture cleanup", || {
         shell.poll_profile_deletions();
-        shell.pending_controllers.get() == 0 && shell.profile_deletions.borrow().is_empty()
+        cleaned.get().is_some()
+            && shell.pending_controllers.get() == 0
+            && shell.profile_deletions.borrow().is_empty()
     });
+    assert_eq!(cleaned.get(), Some(true));
+    assert!(!ledger.names().contains(&pane.profile_name().to_owned()));
 }
+
+#[path = "shell_fetch_probe_tests.rs"]
+mod fetch_probe;
