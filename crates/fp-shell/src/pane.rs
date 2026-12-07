@@ -1575,6 +1575,15 @@ pub(crate) mod callback_tests {
         pane.script_pending.set(0);
     }
 
+    pub(crate) fn on_pending_close(pane: &Rc<Pane>, done: impl FnOnce() + 'static) {
+        assert_eq!(pane.script_pending.get(), 0);
+        pane.script_pending.set(1);
+        pane.when_scripts_ready(Box::new(move |result| {
+            assert!(result.is_err());
+            done();
+        }));
+    }
+
     pub(crate) fn assert_pending_close_is_cancelled_once(pane: &Rc<Pane>) {
         assert!(pane.core().is_some());
         assert_eq!(pane.script_pending.get(), 0);

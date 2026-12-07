@@ -37,10 +37,18 @@ impl PanePolicy for Policy {
     }
 }
 
-fn pump_until(label: &str, mut condition: impl FnMut() -> bool) {
+fn pump_until(label: &str, condition: impl FnMut() -> bool) {
+    pump_until_with_detail(label, condition, String::new);
+}
+
+fn pump_until_with_detail(
+    label: &str,
+    mut condition: impl FnMut() -> bool,
+    detail: impl Fn() -> String,
+) {
     let until = Instant::now() + Duration::from_secs(20);
     while !condition() {
-        assert!(Instant::now() < until, "Timed out: {label}");
+        assert!(Instant::now() < until, "Timed out: {label}: {}", detail());
         unsafe {
             let mut message = MSG::default();
             for _ in 0..64 {
@@ -243,8 +251,10 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     pump_until("parent navigation", || {
         source(&parent_pane) == format!("{origin}/parent")
     });
+    exercise_late_failure_exit_status(&shell);
     exercise_controller_completion_ownership(&shell);
     exercise_failed_controller_initialization(&shell);
+    exercise_profile_sweep_completion_ownership(&shell);
     exercise_connect_reference_profiles(&shell, &rules, &origin);
     exercise_panel_controls(&shell, &parent, &rules);
     exercise_draft_capture_and_recovery(&parent_pane, &origin);
@@ -532,12 +542,16 @@ fn default_profile_keeps_offline_answers_across_browser_environment_restart() {
             rules: Rules::site(),
             profile: ProfileKind::Shared,
         });
-        pump_until("persistent browser navigation", || {
-            shell
-                .view_by_brain(1)
-                .and_then(|view| view.main_pane())
-                .is_some_and(|pane| source(&pane) == page)
-        });
+        pump_until_with_detail(
+            "persistent browser navigation",
+            || {
+                shell
+                    .view_by_brain(1)
+                    .and_then(|view| view.main_pane())
+                    .is_some_and(|pane| source(&pane) == page)
+            },
+            || format!("launch={launch} {}", browser_fixture_state(&shell, 1)),
+        );
         let pane = shell.view_by_brain(1).unwrap().main_pane().unwrap();
         if launch == 0 {
             assert_eq!(
@@ -1128,8 +1142,19 @@ fn exercise_connect_reference_profiles(shell: &Rc<Shell>, rules: &Rules, origin:
         "shared"
     );
     shell.open_view(make(702, ProfileKind::SharedPrivate { owner: 700 }));
+    assert!(shell.pending_controllers.get() > 0);
     crate::pane::callback_tests::assert_pending_close_is_cancelled_once(&main);
     shell.remove_view(&owner, true);
+    assert!(
+        shell
+            .pending_profile_wipes
+            .borrow()
+            .iter()
+            .any(|wipe| Rc::ptr_eq(&wipe.pane, &main))
+    );
+    let queued = shell.pending_profile_wipes.borrow().len();
+    shell.wipe_pane(&main);
+    assert_eq!(shell.pending_profile_wipes.borrow().len(), queued);
     pump_until("Connect owner closes pending reference", || {
         shell.pending_controllers.get() == 0
     });
@@ -1144,39 +1169,127 @@ fn exercise_connect_reference_profiles(shell: &Rc<Shell>, rules: &Rules, origin:
     assert!(main.navigate(&format!("{origin}/closed-owner")).is_err());
     assert!(main.unpark().is_err());
     assert!(main.close().is_ok());
-    pump_until("Connect owner profile wipe", || main.data_cleared());
+    pump_until_with_detail(
+        "Connect owner profile wipe",
+        || {
+            shell.poll_profile_deletions();
+            main.data_cleared()
+        },
+        || {
+            let deletions: Vec<_> = shell
+                .profile_deletions
+                .borrow()
+                .iter()
+                .map(|deletion| deletion.diagnostic_state())
+                .collect();
+            format!(
+                "pending={} ledger={} deletions={deletions:?}",
+                shell.pending_controllers.get(),
+                shell
+                    .profile_ledger
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .names()
+                    .len()
+            )
+        },
+    );
     shell.open_view(make(703, ProfileKind::SharedPrivate { owner: 700 }));
     assert!(shell.view_by_brain(703).is_none());
+    shell.open_view(make(704, ProfileKind::Private));
+    pump_until("deferred wipe fixture navigation", || {
+        shell
+            .view_by_brain(704)
+            .and_then(|view| view.main_pane())
+            .is_some_and(|pane| source(&pane) == format!("{origin}/reference"))
+    });
+    let view = shell.view_by_brain(704).unwrap();
+    let pane = view.main_pane().unwrap();
+    let name = view.state.borrow().private_profile.clone().unwrap();
+    assert_eq!(
+        evaluate(
+            &pane,
+            "localStorage.setItem('expired-delete','preserved'); true"
+        ),
+        true
+    );
+    let expired_result = Rc::new(Cell::new(None));
+    let expired_done = expired_result.clone();
+    let expired = crate::private_profiles::Deletion::start(
+        pane.profile(),
+        shell.profile_ledger.borrow().as_ref().unwrap().clone(),
+        Box::new(move |ok| expired_done.set(Some(ok))),
+        Instant::now(),
+    );
+    assert!(expired.finished());
+    assert_eq!(expired_result.get(), Some(false));
+    assert!(
+        expired
+            .diagnostic_state()
+            .contains("delete_requested=false")
+    );
+    assert_eq!(
+        evaluate(&pane, "localStorage.getItem('expired-delete')"),
+        "preserved"
+    );
+    assert!(
+        shell
+            .profile_ledger
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .names()
+            .contains(&name)
+    );
+    shell.poll_profile_deletions();
+    assert!(!shell.lifecycle.borrow().callbacks_pending());
+    shell.pending_controllers.set(1);
+    shell.lifecycle.borrow_mut().controller_requested();
+    let completion = ControllerCompletion(shell);
+    let reentered = Rc::new(Cell::new(false));
+    let observed = reentered.clone();
+    let weak_shell = Rc::downgrade(shell);
+    let weak_pane = Rc::downgrade(&pane);
+    crate::pane::callback_tests::on_pending_close(&pane, move || {
+        let shell = weak_shell.upgrade().unwrap();
+        let pane = weak_pane.upgrade().unwrap();
+        assert!(shell.active_profile_wipes.borrow().contains(&pane.id));
+        shell.wipe_pane(&pane);
+        observed.set(true);
+    });
+    shell.remove_view(&view, true);
+    assert!(reentered.get());
+    shell.poll_profile_deletions();
+    assert_eq!(shell.pending_profile_wipes.borrow().len(), 1);
+    assert!(shell.profile_deletions.borrow().is_empty());
+    shell.pending_profile_wipes.borrow_mut()[0].deadline = Instant::now();
+    shell.poll_profile_deletions();
+    assert!(shell.pending_profile_wipes.borrow().is_empty());
+    assert!(!shell.active_profile_wipes.borrow().contains(&pane.id));
+    assert!(!pane.data_cleared());
+    assert!(
+        shell
+            .profile_ledger
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .names()
+            .contains(&name)
+    );
+    assert!(shell.lifecycle.borrow().callbacks_pending());
+    drop(completion);
+    assert!(!shell.lifecycle.borrow().callbacks_pending());
+    shell.wipe_pane(&pane);
+    pump_until("expired deferred wipe retry", || {
+        shell.poll_profile_deletions();
+        pane.data_cleared()
+    });
 }
 
 fn exercise_failed_controller_initialization(shell: &Rc<Shell>) {
     for stage in 0..3 {
-        let captured = Rc::new(RefCell::new(None));
-        let returned = captured.clone();
-        unsafe {
-            shell
-                .env
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .CreateCoreWebView2Controller(
-                    shell.hwnd,
-                    &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-                        move |status, controller| {
-                            *returned.borrow_mut() =
-                                Some(status.and_then(|()| {
-                                    controller.ok_or_else(|| Error::from(E_POINTER))
-                                }));
-                            Ok(())
-                        },
-                    )),
-                )
-                .unwrap();
-        }
-        pump_until("controller initialization failure fixture", || {
-            captured.borrow().is_some()
-        });
-        let controller = captured.borrow_mut().take().unwrap().unwrap();
+        let controller = test_controller(shell);
         let webview = unsafe { controller.CoreWebView2().unwrap() };
         let result = crate::pane::initialize_controller(&controller, || {
             if stage == 0 {
@@ -1221,4 +1334,110 @@ fn exercise_controller_completion_ownership(shell: &Rc<Shell>) {
     assert!(!shell.lifecycle.borrow().callbacks_pending());
     assert_eq!(shell.take_controller_completion(&second), None);
     assert_eq!(shell.pending_controllers.get(), 0);
+}
+
+fn test_controller(shell: &Rc<Shell>) -> ICoreWebView2Controller {
+    let captured = Rc::new(RefCell::new(None));
+    let returned = captured.clone();
+    unsafe {
+        shell
+            .env
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .CreateCoreWebView2Controller(
+                shell.hwnd,
+                &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                    move |status, controller| {
+                        *returned.borrow_mut() = Some(
+                            status.and_then(|()| controller.ok_or_else(|| Error::from(E_POINTER))),
+                        );
+                        Ok(())
+                    },
+                )),
+            )
+            .unwrap();
+    }
+    pump_until("controller initialization failure fixture", || {
+        captured.borrow().is_some()
+    });
+    captured.borrow_mut().take().unwrap().unwrap()
+}
+
+fn exercise_profile_sweep_completion_ownership(shell: &Rc<Shell>) {
+    assert_eq!(shell.pending_controllers.get(), 0);
+    assert!(shell.profile_sweep.borrow().is_empty());
+    for stage in 0..3 {
+        let controller = test_controller(shell);
+        let webview = unsafe { controller.CoreWebView2().unwrap() };
+        let slot = RefCell::new(Some(()));
+        let other = RefCell::new(Some(()));
+        shell.pending_controllers.set(2);
+        shell.lifecycle.borrow_mut().controller_requested();
+        if stage == 0 {
+            assert_eq!(shell.take_controller_completion(&slot), Some(()));
+        }
+        let queued = "fpv1-00000000-0000-0000-0000-000000000000-1";
+        if stage < 2 {
+            shell.profile_sweep.borrow_mut().push_back(queued.into());
+        }
+        let deletions = shell.profile_deletions.borrow().len();
+        shell.stopping.set(stage == 1);
+        let status = if stage == 2 {
+            Err(Error::from(E_FAIL))
+        } else {
+            Ok(())
+        };
+        shell.complete_profile_sweep(&slot, status, Some(controller));
+        shell.stopping.set(false);
+        assert!(unsafe { webview.Navigate(w!("about:blank")) }.is_err());
+        assert_eq!(shell.pending_controllers.get(), 1);
+        assert!(shell.lifecycle.borrow().callbacks_pending());
+        assert_eq!(shell.profile_deletions.borrow().len(), deletions);
+        assert_eq!(
+            shell.profile_sweep.borrow_mut().pop_front().as_deref(),
+            if stage < 2 { Some(queued) } else { None }
+        );
+        shell.complete_profile_sweep(&slot, Err(Error::from(E_FAIL)), None);
+        assert_eq!(shell.pending_controllers.get(), 1);
+        assert_eq!(shell.take_controller_completion(&other), Some(()));
+        assert_eq!(shell.pending_controllers.get(), 0);
+        assert!(!shell.lifecycle.borrow().callbacks_pending());
+    }
+}
+
+fn browser_fixture_state(shell: &Shell, view: u32) -> String {
+    let view = shell.view_by_brain(view);
+    let pane = view.as_ref().and_then(|view| view.main_pane());
+    let core = pane.as_ref().and_then(|pane| pane.core());
+    let identity = core.as_ref().map(|core| unsafe {
+        let mut url = windows::core::PWSTR::null();
+        let source = core.Source(&mut url).map(|()| take_pwstr(url));
+        let mut title = windows::core::PWSTR::null();
+        let title = core.DocumentTitle(&mut title).map(|()| take_pwstr(title));
+        (source, title)
+    });
+    format!(
+        "stage={} result={} pending={} view={} pane={} identity={identity:?}",
+        shell.stage.get(),
+        shell.result.get(),
+        shell.pending_controllers.get(),
+        view.is_some(),
+        pane.is_some(),
+    )
+}
+
+fn exercise_late_failure_exit_status(shell: &Rc<Shell>) {
+    assert!(!shell.stopping.get());
+    let result = shell.result.get();
+    shell.result.set(0);
+    shell.stopping.set(true);
+    shell.fail(Error::from(E_FAIL));
+    assert_eq!(
+        shell.result.get(),
+        crate::browser_events::SelfTestFailure::Engine.exit_code(shell.mode == RunMode::SelfTest)
+    );
+    assert!(shell.stopping.get());
+    shell.result.set(result);
+    shell.stopping.set(false);
 }

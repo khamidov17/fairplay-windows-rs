@@ -245,6 +245,7 @@ pub enum SelfTestFailure {
     Lifecycle,
     FallbackProfile,
     Profile,
+    StartupTimeout,
 }
 
 impl SelfTestFailure {
@@ -257,6 +258,7 @@ impl SelfTestFailure {
             Self::Lifecycle => 21,
             Self::FallbackProfile => 22,
             Self::Profile => 23,
+            Self::StartupTimeout => 24,
         }
     }
 }
@@ -272,6 +274,7 @@ mod self_test_failure_tests {
             (SelfTestFailure::Lifecycle, 21),
             (SelfTestFailure::FallbackProfile, 22),
             (SelfTestFailure::Profile, 23),
+            (SelfTestFailure::StartupTimeout, 24),
         ] {
             assert_eq!(failure.exit_code(true), expected);
             assert_eq!(failure.exit_code(false), 1);

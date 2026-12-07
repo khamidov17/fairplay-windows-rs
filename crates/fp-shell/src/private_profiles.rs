@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{ClearBrowsingDataCompletedHandler, ProfileDeletedEventHandler, take_pwstr};
 use windows::core::{Interface, PWSTR};
@@ -155,7 +157,12 @@ pub struct Deletion {
 }
 
 impl Deletion {
-    pub fn start(profile: ICoreWebView2Profile, ledger: Rc<Ledger>, done: Completion) -> Rc<Self> {
+    pub fn start(
+        profile: ICoreWebView2Profile,
+        ledger: Rc<Ledger>,
+        done: Completion,
+        deadline: Instant,
+    ) -> Rc<Self> {
         let mut name = PWSTR::null();
         let name = unsafe { profile.ProfileName(&mut name) }
             .inspect_err(|error| {
@@ -197,8 +204,11 @@ impl Deletion {
             completion: RefCell::new(Some(done)),
             result: Cell::new(None),
             delete_requested: Cell::new(false),
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline,
         });
+        if deletion.poll() {
+            return deletion;
+        }
         let profile = deletion.profile.borrow().clone();
         let Some(profile) = profile.filter(|_| {
             owned_name(&deletion.name) && deletion.ledger.names.borrow().contains(&deletion.name)
@@ -235,6 +245,9 @@ impl Deletion {
             return deletion;
         }
         deletion.token.set(token);
+        if deletion.poll() {
+            return deletion;
+        }
         let weak = Rc::downgrade(&deletion);
         let clear = unsafe {
             profile.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(
@@ -326,6 +339,16 @@ impl Deletion {
 
     pub fn finished(&self) -> bool {
         self.result.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diagnostic_state(&self) -> String {
+        format!(
+            "result={:?},delete_requested={},expired={}",
+            self.result.get(),
+            self.delete_requested.get(),
+            Instant::now() >= self.deadline
+        )
     }
 
     pub fn poll(&self) -> bool {

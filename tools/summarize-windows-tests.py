@@ -17,12 +17,17 @@ def summarize(log):
             target = line
             active = None
         if line.startswith("---- ") and line.endswith(" ----"):
-            active = [target, line, [], False]
+            active = [target, line, [], False, []]
             failures.append(active)
             continue
         if line.startswith("test result:") or line == "failures:":
             active = None
         if active is not None and line:
+            for marker in ("private profile ", "FairPlay failed at ", "WebView2 shutdown exceeded ", "Screen-check engine failed:"):
+                if marker in line:
+                    active[4].append(line[line.index(marker):][:220])
+                    active[4] = active[4][-3:]
+                    break
             if "panicked at" in line and not active[3]:
                 active[2].clear()
                 active[3] = True
@@ -43,7 +48,8 @@ def summarize(log):
             if depth < len(items) and len(selected) < 56:
                 selected.append(items[depth])
         depth += 1
-    for target, title, details, _ in selected:
+    native_details = []
+    for target, title, details, _, diagnostics in selected:
         useful = []
         for detail in details:
             if detail == "stack backtrace:":
@@ -54,8 +60,11 @@ def summarize(log):
             context.append(useful.pop(0)[:400])
         header = " | ".join([title[:297], *context, target[:297]])[:1000]
         output.extend([header, " | ".join(useful)[:1000]])
+        for diagnostic in diagnostics:
+            native_details.append(f"Native: {title[5:-5][:65]} | {diagnostic}"[:300])
     if len(failures) > len(selected):
         output.append(f"{len(failures) - len(selected)} additional failures are in the full log.")
+    output.extend(dict.fromkeys(native_details[-12:]))
     for target, error in dict.fromkeys(errors[-12:]):
         output.extend([target, error])
     return "\n".join(output) + "\n"

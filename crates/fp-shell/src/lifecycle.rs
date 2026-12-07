@@ -26,6 +26,10 @@ impl BrowserLifecycle {
         self.exited = false;
     }
 
+    pub fn controller_callback_started(&mut self) {
+        self.controller_pending = true;
+    }
+
     pub fn controller_completed(&mut self) {
         self.controller_pending = false;
     }
@@ -97,6 +101,20 @@ impl ShutdownBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_controller_callback_preserves_observed_browser_exit() {
+        let mut state = BrowserLifecycle::default();
+        state.environment_requested();
+        state.environment_completed();
+        state.browser_exited();
+        assert!(state.settled());
+        state.controller_callback_started();
+        assert!(state.callbacks_pending());
+        assert!(!state.settled());
+        state.controller_completed();
+        assert!(state.settled());
+    }
 
     #[test]
     fn browser_exit_waits_for_all_profile_cleanup_completions() {

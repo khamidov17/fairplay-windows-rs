@@ -566,7 +566,13 @@ pub fn recover_interrupted(layout: &Layout, now: u64) -> Result<()> {
             (true, true, false) | (false, true, false | true) => {
                 swap_back(layout, &crate::download::ThreadSleeper)?;
             }
-            (true, false, _) => {}
+            (true, false, _) => {
+                if !crate::fsutil::single_file_present(&layout.main_exe())? {
+                    return Err(UpdateError::Journal(
+                        "rollback recovery has no restored application",
+                    ));
+                }
+            }
             _ => return Err(UpdateError::Journal("ambiguous interrupted rollback")),
         }
         crate::install::record_updated_version(layout, &journal.from, now)?;
@@ -660,6 +666,9 @@ pub fn swap_back(layout: &Layout, sleeper: &dyn Sleeper) -> Result<()> {
     let previous = layout.previous();
     if !update_directory_present(layout, &previous)? {
         return Err(UpdateError::Journal("nothing to roll back to"));
+    }
+    if !crate::fsutil::single_file_present(&previous.join(MAIN_EXE))? {
+        return Err(UpdateError::Journal("rollback source has no application"));
     }
     let current_present = update_directory_present(layout, &current)?;
     let failed = layout.root().join("failed");
@@ -2563,6 +2572,87 @@ mod tests {
             State::Swapping
         );
         assert_eq!(read(fx.layout.previous().join(MAIN_EXE)), "old shell");
+    }
+
+    #[test]
+    fn rollback_refuses_missing_or_nonregular_application_before_mutation() {
+        for nonregular in [false, true] {
+            let fx = fixture();
+            swap(&fx.layout, "1.1.0", &NoSleep).unwrap();
+            let source = fx.layout.previous().join(MAIN_EXE);
+            fs::remove_file(&source).unwrap();
+            if nonregular {
+                fs::create_dir(&source).unwrap();
+            }
+            let failed = fx.layout.root().join("failed");
+            fs::create_dir(&failed).unwrap();
+            fs::write(failed.join("evidence"), b"retained").unwrap();
+            assert!(swap_back(&fx.layout, &NoSleep).is_err());
+            assert_eq!(read(fx.layout.main_exe()), "new shell 1.1.0");
+            assert_eq!(read(failed.join("evidence")), "retained");
+            assert_eq!(read(fx.layout.previous().join(WATCHDOG_EXE)), "old dog");
+        }
+    }
+
+    #[test]
+    fn interrupted_rollback_preserves_evidence_until_restored_application_is_valid() {
+        for point in 0..3 {
+            for nonregular in [false, true] {
+                let fx = fixture();
+                swap(&fx.layout, "1.1.0", &NoSleep).unwrap();
+                let journal = Journal::at(State::RollingBack, "1.0.0", "1.1.0", 0);
+                journal.write(&fx.layout).unwrap();
+                let failed = fx.layout.root().join("failed");
+                if point >= 1 {
+                    fs::rename(fx.layout.current(), &failed).unwrap();
+                }
+                if point >= 2 {
+                    fs::rename(fx.layout.previous(), fx.layout.current()).unwrap();
+                }
+                let restored = if point >= 2 {
+                    fx.layout.main_exe()
+                } else {
+                    fx.layout.previous().join(MAIN_EXE)
+                };
+                fs::remove_file(&restored).unwrap();
+                if nonregular {
+                    fs::create_dir(&restored).unwrap();
+                }
+                let launcher = FakeLauncher::new(&fx.layout, Behavior::Silent);
+                for now in [500, 501] {
+                    assert!(
+                        run_recovery(&fx.layout, &services(&launcher, &Gone, &Free), 1, &|| now,)
+                            .is_err()
+                    );
+                    assert_eq!(Journal::load(&fx.layout).unwrap(), Some(journal.clone()));
+                    assert!(launcher.started.borrow().is_empty());
+                    assert!(cache::read_rejected(&fx.layout.update_state()).is_empty());
+                    assert!(fx.layout.staged("1.1.0").join("manifest.json").is_file());
+                    let new_app = if point == 0 {
+                        fx.layout.main_exe()
+                    } else {
+                        failed.join(MAIN_EXE)
+                    };
+                    assert_eq!(read(new_app), "new shell 1.1.0");
+                    assert_eq!(
+                        startup_check(&fx.layout, "1.0.0", now),
+                        StartupAction::RecoveryRequired
+                    );
+                }
+                if nonregular {
+                    fs::remove_dir(&restored).unwrap();
+                }
+                fs::write(&restored, b"old shell").unwrap();
+                run_recovery(&fx.layout, &services(&launcher, &Gone, &Free), 1, &|| 502).unwrap();
+                assert_eq!(read(fx.layout.main_exe()), "old shell");
+                assert_eq!(
+                    Journal::load(&fx.layout).unwrap().unwrap().state,
+                    State::RolledBack
+                );
+                assert_eq!(launcher.started.borrow().len(), 1);
+                assert!(!failed.exists());
+            }
+        }
     }
 
     #[test]

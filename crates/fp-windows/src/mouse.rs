@@ -13,7 +13,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEINPUT,
+    SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -391,10 +392,10 @@ fn probe_input(marker: usize) -> INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
-                dx: 0,
+                dx: 1,
                 dy: 0,
                 mouseData: 0,
-                dwFlags: MOUSEEVENTF_MOVE,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE,
                 time: 0,
                 dwExtraInfo: marker,
             },
@@ -472,6 +473,30 @@ mod tests {
             assert_eq!(hook.set_locked(true), Err(MouseError::Stopped));
             assert_eq!(hook.pulse_probe(), Err(MouseError::Stopped));
         }
+    }
+
+    #[test]
+    fn native_probe_reaches_hook_without_moving_cursor_or_counting_input() {
+        let mut hook = MouseHook::start().unwrap();
+        let mut before = windows_sys::Win32::Foundation::POINT::default();
+        assert_ne!(unsafe { GetCursorPos(&mut before) }, 0);
+        let result = (|| {
+            hook.pulse_probe()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !hook.is_healthy() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok::<_, MouseError>(hook.is_healthy())
+        })();
+        let mut after = windows_sys::Win32::Foundation::POINT::default();
+        let cursor_read = unsafe { GetCursorPos(&mut after) };
+        let counts = hook.counts();
+        let stopped = hook.stop();
+        assert!(result.unwrap(), "native mouse probe was not acknowledged");
+        assert_ne!(cursor_read, 0);
+        assert_eq!((before.x, before.y), (after.x, after.y));
+        assert_eq!(counts, Counts::default());
+        stopped.unwrap();
     }
 
     #[test]
@@ -607,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_tagged_zero_motion_probe_is_consumed_without_counting_synthetic_input() {
+    fn exact_tagged_motion_probe_is_consumed_without_counting_synthetic_input() {
         let shared = Arc::new(Shared {
             marker: 12345,
             ..Shared::default()
@@ -682,7 +707,13 @@ mod tests {
                 mouse.dwFlags,
                 mouse.dwExtraInfo
             ),
-            (0, 0, 0, MOUSEEVENTF_MOVE, shared.marker)
+            (
+                1,
+                0,
+                0,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE,
+                shared.marker
+            )
         );
         STATE.with(|value| value.borrow_mut().take());
         SHARED.with(|value| value.borrow_mut().take());

@@ -129,6 +129,32 @@ test result: FAILED. 0 passed; 1 failed
         self.assertIn('ready=false elapsed=10000 keyboard=true mouse=false', capped)
         self.assertIn('windows_smoke.rs:193:5', summary)
 
+    def test_profile_diagnostic_before_panic_survives_capture_and_line_caps(self):
+        log = "Running tests/browser.rs\n---- profile_cleanup stdout ----\n"
+        log += "browser progress\n" * 100
+        log += "[webview] private profile Delete failed: HRESULT 0x80070005\n"
+        log += "thread 'profile_cleanup' panicked at shell.rs:42:9:\nTimed out: profile wipe\n"
+        summary = module.summarize(log)
+        capped = "\n".join(("x" * 100 + line)[:400] for line in summary.splitlines())
+        self.assertIn("private profile Delete failed: HRESULT 0x80070005", capped)
+        self.assertIn("Timed out: profile wipe", capped)
+        self.assertNotIn("browser progress", summary)
+
+    def test_native_diagnostics_still_fit_full_coordinator_tail(self):
+        log = ""
+        for target in range(8):
+            log += f"Running target-{target}\n"
+            for case in range(7):
+                log += f"---- case-{target}-{case} stdout ----\n"
+                log += "private profile Delete failed: HRESULT 0x80070005\n"
+                log += "thread panicked at file.rs:1\noriginal failure\n"
+            log += "error: test failed\n"
+        result = module.summarize(log)
+        tail = (result + "post job cleanup\n" * 50).splitlines()[-200:]
+        self.assertEqual(sum("---- case-" in line for line in tail), 56)
+        self.assertEqual(sum(line.startswith("Native:") for line in tail), 12)
+        self.assertIn("Windows test failure digest (full evidence: windows-tests.log)", tail)
+
 
 if __name__ == "__main__":
     unittest.main()

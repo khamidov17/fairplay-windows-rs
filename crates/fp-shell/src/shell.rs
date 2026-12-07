@@ -82,6 +82,19 @@ struct PendingPane {
     done: PaneDone,
 }
 
+struct PendingProfileWipe {
+    pane: Rc<Pane>,
+    deadline: Instant,
+}
+
+struct ControllerCompletion<'a>(&'a Shell);
+
+impl Drop for ControllerCompletion<'_> {
+    fn drop(&mut self) {
+        self.0.controller_completed();
+    }
+}
+
 pub struct Shell {
     pub hwnd: HWND,
     instance: HINSTANCE,
@@ -95,6 +108,8 @@ pub struct Shell {
     profile_ledger: RefCell<Option<Rc<crate::private_profiles::Ledger>>>,
     profile_deletions: RefCell<Vec<Rc<crate::private_profiles::Deletion>>>,
     profile_sweep: RefCell<VecDeque<String>>,
+    pending_profile_wipes: RefCell<Vec<PendingProfileWipe>>,
+    active_profile_wipes: RefCell<BTreeSet<u32>>,
     fallback_profile: RefCell<Option<Profile>>,
     profile_retry_allowed: Cell<bool>,
     profile_retry_attempted: Cell<bool>,
@@ -213,6 +228,8 @@ impl Shell {
                 profile_ledger: RefCell::new(None),
                 profile_deletions: RefCell::new(Vec::new()),
                 profile_sweep: RefCell::new(VecDeque::new()),
+                pending_profile_wipes: RefCell::new(Vec::new()),
+                active_profile_wipes: RefCell::new(BTreeSet::new()),
                 fallback_profile: RefCell::new(None),
                 profile_retry_allowed: Cell::new(false),
                 profile_retry_attempted: Cell::new(false),
@@ -321,8 +338,10 @@ impl Shell {
                 error.code().0 as u32
             ),
         );
-        self.result.set(1);
-        self.finish(1);
+        let code = crate::browser_events::SelfTestFailure::Engine
+            .exit_code(self.mode == RunMode::SelfTest);
+        self.result.set(code);
+        self.finish(code);
     }
 
     // ---------------------------------------------------------------- engine
@@ -630,13 +649,12 @@ impl Shell {
                                 }
                                 return Ok(());
                             };
-                            let pending = shell.take_controller_completion(&slot_cb);
+                            let pending = slot_cb.borrow_mut().take();
                             let Some((spec, done)) = pending else {
-                                if let Some(controller) = controller {
-                                    let _ = controller.Close();
-                                }
+                                shell.close_unowned_controller(controller);
                                 return Ok(());
                             };
+                            let _completion = ControllerCompletion(&shell);
                             if shell.stopping.get() {
                                 if let Some(controller) = controller {
                                     let _ = controller.Close();
@@ -689,6 +707,18 @@ impl Shell {
             self.controller_completed();
         }
         pending
+    }
+
+    fn close_unowned_controller(&self, controller: Option<ICoreWebView2Controller>) {
+        if let Some(controller) = controller {
+            self.lifecycle.borrow_mut().controller_callback_started();
+            self.pending_controllers
+                .set(self.pending_controllers.get() + 1);
+            let _completion = ControllerCompletion(self);
+            unsafe {
+                let _ = controller.Close();
+            }
+        }
     }
 
     fn controller_completed(&self) {
@@ -974,6 +1004,22 @@ impl Shell {
     }
 
     fn poll_profile_deletions(&self) {
+        let queued = std::mem::take(&mut *self.pending_profile_wipes.borrow_mut());
+        for wipe in queued {
+            if Instant::now() >= wipe.deadline {
+                wipe.pane.mark_data_cleared(false);
+                self.active_profile_wipes.borrow_mut().remove(&wipe.pane.id);
+                self.lifecycle.borrow_mut().cleanup_completed();
+                crate::diagnostics::write(
+                    "webview",
+                    "private profile cleanup timed out waiting for controller completion",
+                );
+            } else if self.pending_controllers.get() == 0 {
+                self.start_profile_wipe(wipe);
+            } else {
+                self.pending_profile_wipes.borrow_mut().push(wipe);
+            }
+        }
         let pending = self.profile_deletions.borrow().clone();
         for deletion in pending {
             deletion.poll();
@@ -984,6 +1030,15 @@ impl Shell {
     }
 
     fn delete_profile(&self, profile: ICoreWebView2Profile, done: Box<dyn FnOnce(bool)>) {
+        self.delete_profile_before(profile, done, Instant::now() + Duration::from_secs(10));
+    }
+
+    fn delete_profile_before(
+        &self,
+        profile: ICoreWebView2Profile,
+        done: Box<dyn FnOnce(bool)>,
+        deadline: Instant,
+    ) {
         let ledger = self.profile_ledger.borrow().clone();
         let Some(ledger) = ledger else {
             done(false);
@@ -1000,18 +1055,42 @@ impl Shell {
                 }
                 done(ok);
             }),
+            deadline,
         );
         self.profile_deletions.borrow_mut().push(deletion);
     }
 
     pub(crate) fn wipe_pane(&self, pane: &Rc<Pane>) {
-        if pane.close().is_err() {
+        if !self.active_profile_wipes.borrow_mut().insert(pane.id) {
             return;
         }
-        let weak = Rc::downgrade(pane);
-        self.delete_profile(
-            pane.profile(),
+        let wipe = PendingProfileWipe {
+            pane: pane.clone(),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        self.lifecycle.borrow_mut().cleanup_requested();
+        if pane.close().is_err() {
+            self.active_profile_wipes.borrow_mut().remove(&pane.id);
+            self.lifecycle.borrow_mut().cleanup_completed();
+            return;
+        }
+        if self.pending_controllers.get() == 0 {
+            self.start_profile_wipe(wipe);
+        } else {
+            self.pending_profile_wipes.borrow_mut().push(wipe);
+        }
+    }
+
+    fn start_profile_wipe(&self, wipe: PendingProfileWipe) {
+        let weak = Rc::downgrade(&wipe.pane);
+        let shell = self.me.borrow().clone();
+        let pane_id = wipe.pane.id;
+        self.delete_profile_before(
+            wipe.pane.profile(),
             Box::new(move |ok| {
+                if let Some(shell) = shell.upgrade() {
+                    shell.active_profile_wipes.borrow_mut().remove(&pane_id);
+                }
                 if let Some(pane) = weak.upgrade() {
                     pane.mark_data_cleared(ok);
                 }
@@ -1019,7 +1098,9 @@ impl Shell {
                     eprintln!("Private browser profile cleanup will be retried on the next start.");
                 }
             }),
+            wipe.deadline,
         );
+        self.lifecycle.borrow_mut().cleanup_completed();
     }
 
     fn sweep_next_profile(self: &Rc<Self>) {
@@ -1034,43 +1115,98 @@ impl Shell {
             return;
         };
         let weak = Rc::downgrade(self);
+        let slot = Rc::new(RefCell::new(Some(())));
+        let slot_cb = slot.clone();
+        let requested = Cell::new(false);
         let result = (|| -> Result<()> {
             let environment = environment.cast::<ICoreWebView2Environment10>()?;
             unsafe {
                 let options = environment.CreateCoreWebView2ControllerOptions()?;
                 options.SetIsInPrivateModeEnabled(true)?;
                 options.SetProfileName(&HSTRING::from(name))?;
+                requested.set(true);
                 self.lifecycle.borrow_mut().controller_requested();
                 self.pending_controllers
                     .set(self.pending_controllers.get() + 1);
-                let created = environment.CreateCoreWebView2ControllerWithOptions(self.hwnd, &options, &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |status, controller| {
-                    let Some(shell) = weak.upgrade() else { if let Some(controller) = controller { let _ = controller.Close(); } return Ok(()); };
-                    shell.controller_completed();
-                    let profile = status.and_then(|()| controller.as_ref().ok_or_else(|| Error::from(E_POINTER)).and_then(|controller| {
-                        controller.SetIsVisible(false)?;
-                        controller.CoreWebView2()?.cast::<ICoreWebView2_13>()?.Profile()
-                    }));
-                    if let Some(controller) = controller { let _ = controller.Close(); }
-                    match profile {
-                        Ok(profile) => {
-                            let weak = Rc::downgrade(&shell);
-                            shell.delete_profile(profile, Box::new(move |ok| {
-                                if !ok { eprintln!("An old private browser profile remains queued for cleanup."); }
-                                if let Some(shell) = weak.upgrade() { shell.sweep_next_profile(); }
-                            }));
-                        }
-                        Err(_) => shell.sweep_next_profile(),
-                    }
-                    Ok(())
-                })));
-                if created.is_err() {
-                    self.controller_completed();
-                }
-                created
+                environment.CreateCoreWebView2ControllerWithOptions(
+                    self.hwnd,
+                    &options,
+                    &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                        move |status, controller| {
+                            if let Some(shell) = weak.upgrade() {
+                                shell.complete_profile_sweep(&slot_cb, status, controller);
+                            } else if let Some(controller) = controller {
+                                let _ = controller.Close();
+                            }
+                            Ok(())
+                        },
+                    )),
+                )
             }
         })();
         if result.is_err() {
-            self.sweep_next_profile();
+            let owned = if requested.get() {
+                self.take_controller_completion(&slot)
+            } else {
+                slot.borrow_mut().take()
+            };
+            if owned.is_some() {
+                self.sweep_next_profile();
+            }
+        }
+    }
+
+    fn complete_profile_sweep(
+        self: &Rc<Self>,
+        slot: &RefCell<Option<()>>,
+        status: Result<()>,
+        controller: Option<ICoreWebView2Controller>,
+    ) {
+        let owned = slot.borrow_mut().take().is_some();
+        if !owned {
+            self.close_unowned_controller(controller);
+            return;
+        }
+        let _completion = ControllerCompletion(self);
+        if self.stopping.get() {
+            if let Some(controller) = controller {
+                unsafe {
+                    let _ = controller.Close();
+                }
+            }
+            return;
+        }
+        let profile = status.and_then(|()| {
+            let controller = controller.as_ref().ok_or_else(|| Error::from(E_POINTER))?;
+            unsafe {
+                controller.SetIsVisible(false)?;
+                controller
+                    .CoreWebView2()?
+                    .cast::<ICoreWebView2_13>()?
+                    .Profile()
+            }
+        });
+        if let Some(controller) = controller {
+            unsafe {
+                let _ = controller.Close();
+            }
+        }
+        match profile {
+            Ok(profile) => {
+                let weak = Rc::downgrade(self);
+                self.delete_profile(
+                    profile,
+                    Box::new(move |ok| {
+                        if !ok {
+                            eprintln!("An old private browser profile remains queued for cleanup.");
+                        }
+                        if let Some(shell) = weak.upgrade() {
+                            shell.sweep_next_profile();
+                        }
+                    }),
+                );
+            }
+            Err(_) => self.sweep_next_profile(),
         }
     }
 
@@ -3340,8 +3476,10 @@ impl Shell {
                         .is_none_or(|v| v.panes.borrow().is_empty())
                 {
                     eprintln!("FairPlay did not finish starting within 30 seconds.");
-                    self.result.set(1);
-                    self.finish(1);
+                    let code = crate::browser_events::SelfTestFailure::StartupTimeout
+                        .exit_code(self.mode == RunMode::SelfTest);
+                    self.result.set(code);
+                    self.finish(code);
                 }
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), INIT);

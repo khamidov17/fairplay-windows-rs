@@ -75,6 +75,9 @@ fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, String>, depth: u32)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            if relative.eq_ignore_ascii_case("exam-update.lock") {
+                continue;
+            }
             let mut file = fs::File::open(&path)?;
             let mut hasher = Sha256::new();
             io::copy(&mut file, &mut hasher)?;
@@ -351,6 +354,42 @@ mod tests {
         assert_eq!(data_lost(&before, &after), ["native-lock.dat"]);
         after.0.insert("native-lock.dat".into(), "a".into());
         assert!(data_lost(&before, &after).is_empty());
+    }
+
+    #[test]
+    fn inventory_excludes_only_the_root_operation_gate() {
+        let t = TempDir::new("migration-operation-gate");
+        let layout = test_layout(t.path());
+        fs::create_dir_all(layout.data_dir().join("nested")).unwrap();
+        fs::write(layout.data_dir().join("exam-update.lock"), b"gate").unwrap();
+        fs::write(layout.data_dir().join("exam-active.marker"), b"marker").unwrap();
+        fs::write(layout.data_dir().join("nested/exam-update.lock"), b"data").unwrap();
+        let recorded = inventory(&layout).unwrap();
+        assert_eq!(recorded.0.len(), 2);
+        assert!(recorded.0.contains_key("exam-active.marker"));
+        assert!(recorded.0.contains_key("nested/exam-update.lock"));
+        assert_eq!(
+            read_limited(&layout.data_dir().join("exam-update.lock"), 16).unwrap(),
+            b"gate"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inventory_preserves_the_held_native_operation_gate() {
+        let t = TempDir::new("migration-held-operation-gate");
+        let layout = test_layout(t.path());
+        fs::create_dir_all(layout.data_dir()).unwrap();
+        fs::write(layout.data_dir().join("offline-answers"), b"saved answers").unwrap();
+        let gate = fp_windows::lock_marker::OperationGuard::acquire(&layout.data_dir()).unwrap();
+        let recorded = inventory(&layout).expect("inventory while setup owns the operation gate");
+        assert_eq!(recorded.0.len(), 1);
+        assert!(recorded.0.contains_key("offline-answers"));
+        assert!(fp_windows::lock_marker::OperationGuard::acquire(&layout.data_dir()).is_err());
+        assert!(layout.data_dir().join("exam-update.lock").is_file());
+        drop(gate);
+        assert!(fp_windows::lock_marker::OperationGuard::acquire(&layout.data_dir()).is_ok());
+        assert_eq!(inventory(&layout).unwrap(), recorded);
     }
 
     #[test]

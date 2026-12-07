@@ -847,13 +847,23 @@ mod tests {
         let path = profile.path().to_owned();
         let replacement = path.with_extension("moved");
         assert!(std::fs::rename(&path, &replacement).is_err());
+        let writable_directory = OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&path)
+            .unwrap();
         assert!(
             OpenOptions::new()
-                .write(true)
+                .access_mode(DELETE.0)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
                 .open(&path)
                 .is_err()
         );
+        std::fs::write(path.join("write-sharing"), b"kept").unwrap();
+        std::fs::rename(path.join("write-sharing"), path.join("renamed-child")).unwrap();
+        assert_eq!(std::fs::read(path.join("renamed-child")).unwrap(), b"kept");
+        drop(writable_directory);
+        assert!(std::fs::rename(&path, &replacement).is_err());
         profile.browser_requested();
         assert!(profile.cleanup(false).is_err());
         assert!(path.is_dir());

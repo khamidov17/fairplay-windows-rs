@@ -2,6 +2,33 @@
 
 STATUS: IN PROGRESS
 
+## Round 21 checkpoint
+
+Round 20 was initially uncommitted and was externally checkpointed during startup as `973e308`. Four available runtime slots covered updater/installer, shell, independent review/native readiness and integration validation. This team performed no Git mutations, pushes, remote-service calls, prohibited-directory reads or source-sibling writes.
+
+The supplied CI advanced from `962815c` through `cbfaf344` to **round-20 checkpoint `973e308`: native `47765530956`, package `47765530958`, both failed**, checked December 7 at 14:50:24 CST. Setup gets past ACL protection and fails during inventory with file-lock error 33. The live-profile fixture fails a stale write-sharing assertion after root-rename refusal passes. Browser orphan/owner deletion acknowledgements and hidden-screen selftest still fail; preview identifies an installed/nonfailed mouse hook lacking probe acknowledgement. The final report does not cover this round's changes, so no current Windows success is claimed.
+
+Implemented and independently reviewed:
+
+- Installer migration inventory omits only the root operation-gate coordination file, avoiding hashing its own exclusively locked byte range. The lock stays held; marker/offline/nested data remain inventoried. Portable exclusion-scope and native actual-held-gate regressions cover the repair.
+- Rollback validates a regular single-link restored executable before destructive changes or recovery commit/cleanup. Missing/nonregular paths preserve journal/payload evidence across repeated attempts; repaired retry is covered.
+- A native query-only job fixture forces real assignment access denial through the production helper and requires confirmed suspended-child exit. Resume failure injection remains open.
+- Orphan-profile callbacks settle only their own creation request. Private-pane wipes now wait through pending controller initialization/close/handoff, with active pane identities suppressing reentrant duplicates. Queueing retains the original ten-second deadline; expiry retains the ledger and permits retry. Late callbacks preserve observed browser exit. Native fixtures cover pending references, reentry, expiry/retry and expired-start refusal; the lifecycle exit-preservation regression passes portably.
+- Mouse probes now send tagged nonzero/noncoalesced movement consumed by the exact-marker hook. Actual callback observation remains required. A native fixture requires health without cursor movement/input counting; this is a reviewed candidate readiness repair awaiting Windows execution.
+- The profile fixture accepts intended directory write sharing while requiring DELETE/root-rename refusal and shutdown acknowledgement. Bounded CI diagnostics retain native profile HRESULTs, browser state and distinct selftest failure phases. Review preserved late-shutdown failure precedence and added coverage.
+
+Final validation: **1,461 host workspace tests pass, zero failed/ignored; Windows all-target check, host/Windows all-target Clippy with optional App driver and warnings denied, formatting and diff checks pass.** Python tooling passes **73 cases**. Copied-real-server HTTP/verified HTTPS suites pass **731 assertions** (493 coordinator/managed and 119 actual-App per transport), with simulated browser/Windows/storage effects. All **943 inventoried source paths** match initial/final hashes. Builds stayed above 2 GiB free. Exact evidence and limits: `docs/validation-round-21.md`; reviews: `docs/round-21-{update,shell,review}.md`.
+
+Component acceptance (not whole-app parity):
+
+- [x] Rollback missing/nonregular executable refusal and repair/retry preservation: implemented, portable tests pass and independent review completed.
+- [x] Exact-root inventory exclusion scope and transient callback exit-evidence preservation: portable regressions pass and independent review completed.
+- [x] Failure digest retains selected pre-panic native diagnostics within the coordinator tail: fourteen Python regressions pass.
+- [ ] Execute current installer held-gate, job-assignment cleanup, mouse, profile-sharing and controller/deletion regressions on Windows; confirm reported failures actually clear.
+- [ ] Diagnose remaining hidden-screen/orphan-profile/browser failures from current native state/HRESULT evidence. Queue ordering is a proven defect, but its causal role in the CI timeout is not confirmed.
+- [ ] Complete installed-App health/recovery/rollback, physical lockdown/restoration/device, crash/relaunch, C# migration and institutional SSO/clipboard/Exit acceptance.
+- [ ] Obtain green workspace/package CI and comparable production host RAM. Prior checkpoint downloads are below 20,000,000 bytes; this round did not measure a new Windows package. STATUS remains IN PROGRESS.
+
 ## Round 20 checkpoint
 
 Inherited round-19 work was externally checkpointed as `cbfaf34`; this round started with a clean worktree. Four runtime slots covered updater recovery/native launch, shell controller ownership, independent review/desktop lock observation and coordinator validation. No Git mutations, pushes, remote-service calls, source-sibling writes or prohibited-directory reads were performed.
@@ -464,13 +491,13 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md` again. Round-20 startup/final evidence remains completed failures at `962815c`: native `47762644229`, package `47762644234`. Require a run covering round-19 and round-20 changes before claiming repairs or green CI.
-2. Preserve this checkpoint and read `docs/validation-round-20.md` and `docs/round-20-{update,shell,review}.md`. Coordinator owns commits/pushes. Check uncommitted work, disk and source hashes; use the four runtime slots with separate ownership and independent review.
-3. Confirm protection-handle READ_CONTROL resolves SetSecurityInfo error 5; execute fresh and legacy effective ACL/inheritance regressions and full setup/install/update acceptance. Preserve protected user/SYSTEM ACLs and deny-delete guards.
-4. Confirm profile write sharing resolves child rename/ledger error 32. Execute WebView2 initialization cleanup, duplicate controller completion and private deletion deadline tests. For preview/startup failures, inspect complete keyboard/mouse/elapsed diagnostics from the improved digest/raw artifact; do not relax readiness gates.
-5. Exercise installed-App first-start health and abandoned-Staged/interrupted-Swapping recovery. Missing executable and unconfirmed failed-launch termination must preserve recovery evidence. Execute suspended-child cleanup and, where feasible, native job-assignment/resume failure injection; no rollback may assume an unconfirmed child exited.
-6. Execute unavailable lock-event marker fallback, hidden-child termination fallback, watchdog desktop adoption and restoration on Windows. No normal-desktop fallback may start while the original child could remain alive.
-7. Complete physical lockdown/device, crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Rebuild/remeasure final configured downloads and obtain comparable production host RAM.
+1. Read `ci/LAST-RUN.md`. Round-21 final report covers **round 20 at `973e308`**, native `47765530956` and package `47765530958`, both failed. Require a run containing round-21 changes before claiming repairs or green CI.
+2. Preserve this checkpoint and read `docs/validation-round-21.md` and `docs/round-21-{update,shell,review}.md`. Coordinator owns commits/pushes. Check uncommitted work, disk and source hashes; use all four runtime slots with separate ownership and independent review.
+3. Verify Setup passes error 33 with the operation-gate inventory exclusion. Execute held-gate, fresh/legacy ACL, installer, installed-App first-start/health/rollback and real restricted-job assignment regressions. Do not release the gate to make inventory work.
+4. Verify nonzero tagged mouse probes establish actual hook health without cursor movement or counting. Preserve readiness deadlines and failure rules; inspect fresh native facts if preview remains red.
+5. Execute private-profile controller/wipe ordering, duplicate completion/reentry, expiry/retry and exit-evidence tests. Read retained native HRESULTs and timeout state for orphan/owner Deleted acknowledgement; no deletion acknowledgement may be fabricated. Distinguish selftest engine code 20 from startup timeout 24.
+6. Exercise interrupted rollback/Swapping/Staged recovery and actual launch failure handling. Missing executables or unconfirmed child termination must retain evidence; ResumeThread failure injection is still outstanding.
+7. Complete physical lockdown/device, crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Rebuild/remeasure final configured downloads and comparable production host RAM.
 8. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and fresh Windows CI pass.
 
-Suggested checkpoint groups: recovery journal/launch termination authority; WebView2 initialization and callback ownership; native lock-event observation; legacy ACL regression; validation and handoff records.
+Suggested checkpoint groups: installer gate inventory and rollback preservation; native assignment/probe regressions; controller/private-profile cleanup ordering; profile fixture and native diagnostics; validation and handoff records.

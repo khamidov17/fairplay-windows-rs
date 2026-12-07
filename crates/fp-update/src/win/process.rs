@@ -105,6 +105,15 @@ fn terminated(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
     Ok(units)
 }
 
+fn assign_job(process: &mut Spawned, job: OwnedHandle) -> io::Result<()> {
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.0.as_raw_handle()) } == 0 {
+        let error = io::Error::last_os_error();
+        return Err(crate::error::failed_launch(error, || process.kill()));
+    }
+    process.1 = Some(job);
+    Ok(())
+}
+
 fn spawn_default(exe: &Path, args: &[&str], flags: u32, track_tree: bool) -> io::Result<Spawned> {
     let exe = exe.canonicalize()?;
     let executable = terminated(exe.as_os_str())?;
@@ -153,22 +162,16 @@ fn spawn_default(exe: &Path, args: &[&str], flags: u32, track_tree: bool) -> io:
     }
     let thread = unsafe { OwnedHandle::from_raw_handle(process.hThread) };
     let child = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
-    if let Some(job_handle) = &job {
-        if unsafe { AssignProcessToJobObject(job_handle.as_raw_handle(), child.as_raw_handle()) }
-            == 0
-        {
-            let error = io::Error::last_os_error();
-            let mut process = Spawned(child, None);
-            return Err(crate::error::failed_launch(error, || process.kill()));
-        }
+    let mut process = Spawned(child, None);
+    if let Some(job) = job {
+        assign_job(&mut process, job)?;
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             let error = io::Error::last_os_error();
-            let mut process = Spawned(child, job);
             return Err(crate::error::failed_launch(error, || process.kill()));
         }
     }
     drop(thread);
-    Ok(Spawned(child, job))
+    Ok(process)
 }
 
 impl crate::apply::UpdateGuard for ShellExclusion {}
@@ -320,6 +323,43 @@ mod tests {
         assert!(!WinWaiter.wait_exit(child.id(), Duration::from_millis(200)));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn native_job_assignment_failure_confirms_suspended_child_exit() {
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows_sys::Win32::System::JobObjects::OpenJobObjectW;
+        use windows_sys::Win32::System::SystemServices::JOB_OBJECT_QUERY;
+
+        let name = format!(
+            r"Local\FairPlay.UpdateAssignmentTest.{}",
+            std::process::id()
+        );
+        let name = terminated(std::ffi::OsStr::new(&name)).unwrap();
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), name.as_ptr()) };
+        assert!(!job.is_null(), "{}", io::Error::last_os_error());
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let restricted = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, name.as_ptr()) };
+        assert!(!restricted.is_null(), "{}", io::Error::last_os_error());
+        let restricted = unsafe { OwnedHandle::from_raw_handle(restricted) };
+        let mut process = spawn_default(&cmd(), &["/C", "exit 0"], CREATE_SUSPENDED, false)
+            .expect("create suspended child");
+        assert!(!process.has_exited());
+        let result = assign_job(&mut process, restricted);
+        let exited = process.has_exited();
+        if !exited {
+            process.kill();
+        }
+        assert_eq!(
+            result.unwrap_err().raw_os_error(),
+            Some(ERROR_ACCESS_DENIED as i32)
+        );
+        assert!(
+            exited,
+            "failed assignment must confirm child exit before returning"
+        );
+        assert!(process.1.is_none());
+        assert_eq!(active_processes(&job).unwrap(), 0);
     }
 
     #[test]
