@@ -197,7 +197,15 @@ pub fn set_locked(locked: bool) {
 pub fn locked_event_state() -> Option<bool> {
     let name = wide(LOCKED_EVENT_NAME);
     let handle = Handle::new(unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) })?;
-    Some(unsafe { WaitForSingleObject(handle.raw(), 0) } == WAIT_OBJECT_0)
+    event_state(handle.raw())
+}
+
+fn event_state(handle: HANDLE) -> Option<bool> {
+    match unsafe { WaitForSingleObject(handle, 0) } {
+        WAIT_OBJECT_0 => Some(true),
+        windows_sys::Win32::Foundation::WAIT_TIMEOUT => Some(false),
+        _ => None,
+    }
 }
 
 /// Child, before any UI: a fresh desktop has no text-services monitor (ctfmon), so IMEs would
@@ -1130,6 +1138,30 @@ mod tests {
         assert_eq!(locked_event_state(), Some(true));
         set_locked(false);
         assert_eq!(locked_event_state(), Some(false));
+    }
+
+    #[test]
+    fn unavailable_lock_event_retains_live_marker_fallback() {
+        struct LiveMarker;
+        impl LockMarkerProbe for LiveMarker {
+            fn exists(&self) -> bool {
+                true
+            }
+            fn owner_alive(&self) -> bool {
+                true
+            }
+        }
+        let event = Handle::new(unsafe { CreateEventW(null(), 1, 0, null()) }).unwrap();
+        assert_eq!(event_state(event.raw()), Some(false));
+        assert!(!logic::is_exam_locked(
+            event_state(event.raw()),
+            &LiveMarker
+        ));
+        assert_ne!(unsafe { SetEvent(event.raw()) }, 0);
+        assert_eq!(event_state(event.raw()), Some(true));
+        assert!(logic::is_exam_locked(event_state(event.raw()), &LiveMarker));
+        assert_eq!(event_state(null_mut()), None);
+        assert!(logic::is_exam_locked(event_state(null_mut()), &LiveMarker));
     }
 
     #[test]

@@ -190,6 +190,26 @@ fn guard_resource(
     Ok(())
 }
 
+pub(crate) fn initialize_controller<T>(
+    controller: &ICoreWebView2Controller,
+    initialize: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    struct Pending<'a>(Option<&'a ICoreWebView2Controller>);
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if let Some(controller) = self.0 {
+                unsafe {
+                    let _ = controller.Close();
+                }
+            }
+        }
+    }
+    let mut pending = Pending(Some(controller));
+    let result = initialize()?;
+    pending.0 = None;
+    Ok(result)
+}
+
 impl Pane {
     pub(crate) fn create(
         id: PaneId,

@@ -153,22 +153,18 @@ fn spawn_default(exe: &Path, args: &[&str], flags: u32, track_tree: bool) -> io:
     }
     let thread = unsafe { OwnedHandle::from_raw_handle(process.hThread) };
     let child = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
-    if let Some(job) = &job {
-        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+    if let Some(job_handle) = &job {
+        if unsafe { AssignProcessToJobObject(job_handle.as_raw_handle(), child.as_raw_handle()) }
+            == 0
+        {
             let error = io::Error::last_os_error();
-            unsafe {
-                TerminateProcess(child.as_raw_handle(), 1);
-                WaitForSingleObject(child.as_raw_handle(), 5_000);
-            }
-            return Err(error);
+            let mut process = Spawned(child, None);
+            return Err(crate::error::failed_launch(error, || process.kill()));
         }
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             let error = io::Error::last_os_error();
-            unsafe {
-                TerminateJobObject(job.as_raw_handle(), 1);
-                WaitForSingleObject(child.as_raw_handle(), 5_000);
-            }
-            return Err(error);
+            let mut process = Spawned(child, job);
+            return Err(crate::error::failed_launch(error, || process.kill()));
         }
     }
     drop(thread);
@@ -324,6 +320,16 @@ mod tests {
         assert!(!WinWaiter.wait_exit(child.id(), Duration::from_millis(200)));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn failed_launch_cleanup_confirms_a_suspended_native_child_exit() {
+        let mut process = spawn_default(&cmd(), &["/C", "exit 0"], CREATE_SUSPENDED, false)
+            .expect("create suspended child");
+        assert!(!process.has_exited());
+        let error = crate::error::failed_launch(io::Error::from_raw_os_error(5), || process.kill());
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert!(process.has_exited());
     }
 
     #[test]

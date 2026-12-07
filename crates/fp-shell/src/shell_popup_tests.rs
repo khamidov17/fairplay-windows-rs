@@ -243,6 +243,8 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     pump_until("parent navigation", || {
         source(&parent_pane) == format!("{origin}/parent")
     });
+    exercise_controller_completion_ownership(&shell);
+    exercise_failed_controller_initialization(&shell);
     exercise_connect_reference_profiles(&shell, &rules, &origin);
     exercise_panel_controls(&shell, &parent, &rules);
     exercise_draft_capture_and_recovery(&parent_pane, &origin);
@@ -1145,4 +1147,78 @@ fn exercise_connect_reference_profiles(shell: &Rc<Shell>, rules: &Rules, origin:
     pump_until("Connect owner profile wipe", || main.data_cleared());
     shell.open_view(make(703, ProfileKind::SharedPrivate { owner: 700 }));
     assert!(shell.view_by_brain(703).is_none());
+}
+
+fn exercise_failed_controller_initialization(shell: &Rc<Shell>) {
+    for stage in 0..3 {
+        let captured = Rc::new(RefCell::new(None));
+        let returned = captured.clone();
+        unsafe {
+            shell
+                .env
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .CreateCoreWebView2Controller(
+                    shell.hwnd,
+                    &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                        move |status, controller| {
+                            *returned.borrow_mut() =
+                                Some(status.and_then(|()| {
+                                    controller.ok_or_else(|| Error::from(E_POINTER))
+                                }));
+                            Ok(())
+                        },
+                    )),
+                )
+                .unwrap();
+        }
+        pump_until("controller initialization failure fixture", || {
+            captured.borrow().is_some()
+        });
+        let controller = captured.borrow_mut().take().unwrap().unwrap();
+        let webview = unsafe { controller.CoreWebView2().unwrap() };
+        let result = crate::pane::initialize_controller(&controller, || {
+            if stage == 0 {
+                return Err(Error::from(E_FAIL));
+            }
+            unsafe {
+                controller.SetIsVisible(false)?;
+                webview.Settings()?.SetAreDevToolsEnabled(false)?;
+            }
+            if stage == 1 {
+                return Err(Error::from(E_FAIL));
+            }
+            Ok(())
+        });
+        if stage < 2 {
+            assert_eq!(result.unwrap_err().code(), E_FAIL);
+            assert!(unsafe { webview.Navigate(w!("about:blank")) }.is_err());
+        } else {
+            result.unwrap();
+            unsafe {
+                webview.Navigate(w!("about:blank")).unwrap();
+                controller.Close().unwrap();
+            }
+        }
+    }
+}
+
+fn exercise_controller_completion_ownership(shell: &Rc<Shell>) {
+    assert_eq!(shell.pending_controllers.get(), 0);
+    let first = RefCell::new(Some(1));
+    let second = RefCell::new(Some(2));
+    shell.pending_controllers.set(2);
+    shell.lifecycle.borrow_mut().controller_requested();
+    assert_eq!(shell.take_controller_completion(&first), Some(1));
+    assert_eq!(shell.pending_controllers.get(), 1);
+    assert!(shell.lifecycle.borrow().callbacks_pending());
+    assert_eq!(shell.take_controller_completion(&first), None);
+    assert_eq!(shell.pending_controllers.get(), 1);
+    assert!(shell.lifecycle.borrow().callbacks_pending());
+    assert_eq!(shell.take_controller_completion(&second), Some(2));
+    assert_eq!(shell.pending_controllers.get(), 0);
+    assert!(!shell.lifecycle.borrow().callbacks_pending());
+    assert_eq!(shell.take_controller_completion(&second), None);
+    assert_eq!(shell.pending_controllers.get(), 0);
 }

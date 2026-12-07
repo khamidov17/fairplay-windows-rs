@@ -608,16 +608,18 @@ impl Shell {
         let weak = Rc::downgrade(self);
         let slot_cb = slot.clone();
         let env_cb = environment.clone();
+        let requested = Cell::new(false);
         let started = (|| -> Result<()> {
             let env10 = environment.cast::<ICoreWebView2Environment10>()?;
             unsafe {
                 let options = env10.CreateCoreWebView2ControllerOptions()?;
                 options.SetIsInPrivateModeEnabled(private)?;
                 options.SetProfileName(&HSTRING::from(profile.as_str()))?;
+                requested.set(true);
                 self.lifecycle.borrow_mut().controller_requested();
                 self.pending_controllers
                     .set(self.pending_controllers.get() + 1);
-                let result = env10.CreateCoreWebView2ControllerWithOptions(
+                env10.CreateCoreWebView2ControllerWithOptions(
                     parent,
                     &options,
                     &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
@@ -628,8 +630,11 @@ impl Shell {
                                 }
                                 return Ok(());
                             };
-                            shell.controller_completed();
-                            let Some((spec, done)) = slot_cb.borrow_mut().take() else {
+                            let pending = shell.take_controller_completion(&slot_cb);
+                            let Some((spec, done)) = pending else {
+                                if let Some(controller) = controller {
+                                    let _ = controller.Close();
+                                }
                                 return Ok(());
                             };
                             if shell.stopping.get() {
@@ -642,36 +647,48 @@ impl Shell {
                                 let rc: Rc<dyn PaneSink> = shell.clone();
                                 Rc::downgrade(&rc)
                             };
-                            let created = status
-                                .and_then(|()| controller.ok_or_else(|| Error::from(E_POINTER)))
-                                .and_then(|controller| {
-                                    controller.SetIsVisible(false)?;
-                                    Pane::create(
-                                        id,
-                                        spec.params,
-                                        controller,
-                                        sink,
-                                        &env_cb,
-                                        spec.policy,
-                                    )
-                                });
+                            let created = match controller {
+                                Some(controller) => {
+                                    crate::pane::initialize_controller(&controller, || {
+                                        status?;
+                                        controller.SetIsVisible(false)?;
+                                        Pane::create(
+                                            id,
+                                            spec.params,
+                                            controller.clone(),
+                                            sink,
+                                            &env_cb,
+                                            spec.policy,
+                                        )
+                                    })
+                                }
+                                None => Err(status.err().unwrap_or_else(|| Error::from(E_POINTER))),
+                            };
                             done(&shell, created);
                             Ok(())
                         },
                     )),
-                );
-                if result.is_err() {
-                    self.controller_completed();
-                }
-                result
+                )
             }
         })();
         if let Err(error) = started {
-            let callback = slot.borrow_mut().take();
+            let callback = if requested.get() {
+                self.take_controller_completion(&slot)
+            } else {
+                slot.borrow_mut().take()
+            };
             if let Some((_, done)) = callback {
                 done(self, Err(error));
             }
         }
+    }
+
+    fn take_controller_completion<T>(&self, slot: &RefCell<Option<T>>) -> Option<T> {
+        let pending = slot.borrow_mut().take();
+        if pending.is_some() {
+            self.controller_completed();
+        }
+        pending
     }
 
     fn controller_completed(&self) {

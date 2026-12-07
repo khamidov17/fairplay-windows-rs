@@ -820,6 +820,13 @@ pub fn run_apply(
         .start_app(&layout.main_exe(), &["--first-start", &journal.to])
     {
         Ok(child) => child,
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::error::UnconfirmedAppTermination>()) =>
+        {
+            return Err(error.into());
+        }
         Err(_) => {
             return roll_back(
                 layout,
@@ -935,10 +942,13 @@ pub fn run_recovery(
     {
         return Err(UpdateError::Journal("recovery journal authority changed"));
     }
-    if current.state == State::Staged {
-        if now().saturating_sub(current.updated) < BUSY_SECONDS {
-            return Err(UpdateError::Journal("staged update is still busy"));
-        }
+    if current.state == State::Staged && now().saturating_sub(current.updated) < BUSY_SECONDS {
+        return Err(UpdateError::Journal("staged update is still busy"));
+    }
+    recover_interrupted(layout, now())?;
+    let recovered =
+        Journal::load(layout)?.ok_or(UpdateError::Journal("recovery journal disappeared"))?;
+    if recovered.state == State::Staged {
         if !update_directory_present(layout, &layout.current())?
             || !crate::fsutil::single_file_present(&layout.main_exe())?
         {
@@ -946,11 +956,6 @@ pub fn run_recovery(
                 "staged recovery has no current application",
             ));
         }
-    }
-    recover_interrupted(layout, now())?;
-    let recovered =
-        Journal::load(layout)?.ok_or(UpdateError::Journal("recovery journal disappeared"))?;
-    if recovered.state == State::Staged {
         remove_file_if_exists(&layout.journal())?;
     }
     drop((exclusion, operation));
@@ -1068,6 +1073,7 @@ mod tests {
         Silent,
         Dies,
         WontStart,
+        FailedStartUnkillable,
         Unkillable,
     }
 
@@ -1145,6 +1151,14 @@ mod tests {
             self.started
                 .borrow_mut()
                 .push((content, args.iter().map(|s| s.to_string()).collect()));
+            if self.behavior == Behavior::FailedStartUnkillable
+                && args.first() == Some(&"--first-start")
+            {
+                return Err(crate::error::failed_launch(
+                    io::Error::other("resume failed"),
+                    || false,
+                ));
+            }
             if self.behavior == Behavior::WontStart && args.first() == Some(&"--first-start") {
                 return Err(io::Error::other("cannot start"));
             }
@@ -1659,6 +1673,47 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_swap_without_current_executable_retains_recovery_evidence() {
+        for previous_moved in [false, true] {
+            let fx = fixture();
+            fs::remove_file(fx.layout.main_exe()).unwrap();
+            if previous_moved {
+                fs::rename(fx.layout.current(), fx.layout.previous()).unwrap();
+            }
+            Journal::at(State::Swapping, "1.0.0", "1.1.0", 1)
+                .write(&fx.layout)
+                .unwrap();
+            let manifest = fs::read(fx.layout.staged("1.1.0").join("manifest.json")).unwrap();
+            let launcher = FakeLauncher::new(&fx.layout, Behavior::Silent);
+            assert!(matches!(
+                run_recovery(&fx.layout, &services(&launcher, &Gone, &Free), 42, &|| 1000),
+                Err(UpdateError::Journal(
+                    "staged recovery has no current application"
+                ))
+            ));
+            let retained = Journal::load(&fx.layout).unwrap().unwrap();
+            assert_eq!(retained.state, State::Staged);
+            assert_eq!(retained.from, "1.0.0");
+            assert_eq!(retained.to, "1.1.0");
+            assert_eq!(
+                fs::read(fx.layout.staged("1.1.0").join("manifest.json")).unwrap(),
+                manifest
+            );
+            assert!(fx.layout.current().is_dir());
+            assert!(launcher.started.borrow().is_empty());
+            assert_eq!(
+                startup_check(&fx.layout, "1.0.0", 1200),
+                StartupAction::RecoveryRequired
+            );
+            assert!(
+                run_recovery(&fx.layout, &services(&launcher, &Gone, &Free), 42, &|| 1200,)
+                    .is_err()
+            );
+            assert_eq!(Journal::load(&fx.layout).unwrap(), Some(retained));
+        }
+    }
+
+    #[test]
     fn interrupted_recovery_refuses_live_marker_and_retains_unconfirmed_new_version() {
         let fx = fixture();
         Journal::at(State::Swapping, "1.0.0", "1.1.0", 1)
@@ -2050,6 +2105,34 @@ mod tests {
         assert!(!fx.layout.root().join("failed").exists());
         assert!(cache::read_rejected(&fx.layout.update_state()).is_empty());
         assert_eq!(launcher.started.borrow().len(), 1);
+    }
+
+    #[test]
+    fn unconfirmed_failed_launch_preserves_both_versions_without_rollback_or_relaunch() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        let launcher = FakeLauncher::new(&fx.layout, Behavior::FailedStartUnkillable);
+        let error = run_apply(
+            &fx.layout,
+            &services(&launcher, &Gone, &Free),
+            4242,
+            &|| 200,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, UpdateError::Io(ref error) if error.get_ref().is_some_and(|cause| cause.is::<crate::error::UnconfirmedAppTermination>()))
+        );
+        assert_eq!(read(fx.layout.main_exe()), "new shell 1.1.0");
+        assert_eq!(read(fx.layout.previous().join(MAIN_EXE)), "old shell");
+        assert_eq!(
+            Journal::load(&fx.layout).unwrap(),
+            Some(Journal::at(State::Swapped, "1.0.0", "1.1.0", 200))
+        );
+        assert!(fx.layout.staging().exists());
+        assert!(!fx.layout.root().join("failed").exists());
+        assert!(cache::read_rejected(&fx.layout.update_state()).is_empty());
+        assert_eq!(launcher.started.borrow().len(), 1);
+        assert!(!launcher.operation_held.get() && !launcher.exclusion_held.get());
     }
 
     #[test]

@@ -2,6 +2,30 @@
 
 STATUS: IN PROGRESS
 
+## Round 20 checkpoint
+
+Inherited round-19 work was externally checkpointed as `cbfaf34`; this round started with a clean worktree. Four runtime slots covered updater recovery/native launch, shell controller ownership, independent review/desktop lock observation and coordinator validation. No Git mutations, pushes, remote-service calls, source-sibling writes or prohibited-directory reads were performed.
+
+Startup and final `ci/LAST-RUN.md` report the same completed failures at **`962815c`: native `47762644229`, package `47762644234`**, checked December 7 at 14:26:47 CST. These predate round-19 repairs. Installer SetSecurityInfo error 5, profile-sharing failures, browser smoke failures and preview readiness still require a fresh Windows run; no current native repair or green CI is claimed.
+
+Implemented and independently reviewed:
+
+- Interrupted Swapping recovery now validates the restored executable before retiring the recovered Staged journal. Missing executables preserve journal/version/payload evidence and refuse relaunch, including repeated retries.
+- Failed job assignment or thread resume after native process creation must confirm child termination before returning an ordinary launch error. Unconfirmed cleanup carries a typed error; apply preserves Swapped/current/previous/staging and refuses rollback or another launch. Native suspended-child cleanup and portable full-transaction refusal regressions cover the boundary; actual Assign/Resume failure injection remains unexecuted.
+- Failed WebView2 initialization closes its controller. Late callbacks without a pending slot also close supplied controllers. Completion accounting now requires ownership of that operation's pending slot, preventing duplicate/immediate-error callbacks from settling another controller request. Native fixtures cover failed/partial/successful initialization and two-operation completion ownership.
+- Failed native lock-event observation retains the existing live-marker fallback; only WAIT_TIMEOUT is explicit unlocked evidence. Native tests cover reset/set events and invalid handles.
+- A native legacy ACL regression now requires replacing inherited Everyone access on pre-existing descendants with effective user/SYSTEM permissions, preserving content and rename protection. Production DACL policy is unchanged.
+
+Final validation: **1,457 native workspace tests pass, zero failed/ignored; Windows all-target check, host and Windows all-target Clippy with the optional App driver and warnings denied, formatting and diff checks pass.** Python tooling passes **71 cases**. Copied-real-server HTTP/verified HTTPS suites pass **731 assertions** (493 coordinator/managed and 119 actual-App per transport), with simulated OS/browser/storage effects. All **943 inventoried source paths** match initial/final hashes. Disk stayed above 2 GiB, approximately 9.1 GiB at handoff. Exact logs and scope: `docs/validation-round-20.md`; reviews: `docs/round-20-{update,shell,review}.md`.
+
+Component acceptance (not whole-app parity):
+
+- [x] Missing restored executable and unconfirmed launch cleanup preserve recovery evidence; portable regressions pass and independent review completed.
+- [ ] Execute native legacy ACL inheritance, suspended-child cleanup, WebView2 initialization/completion and lock-event fallback regressions on Windows.
+- [ ] Resolve reported installer/profile/browser/preview failures using current Windows CI; inherited round-19 fixes are not yet proven by the supplied report.
+- [ ] Complete installed-App health/recovery/rollback, physical lockdown/restoration/device, crash/relaunch, C# migration and institutional SSO/clipboard/Exit acceptance.
+- [ ] Obtain fresh green workspace/package CI and comparable production RAM. Historical checkpoint download sizes remain below 20,000,000 bytes; no current Windows package or RAM measurement was made. STATUS remains IN PROGRESS.
+
 ## Round 19 checkpoint
 
 Inherited round-18 changes were preserved and externally checkpointed by the coordinator as `962815c`. Four available runtime slots covered updater, shell/App, independent recovery review and coordinator integration/validation. This team made no Git mutations, pushes, remote-service calls or source-sibling writes.
@@ -440,13 +464,13 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md` again. Round-19 latest supplied results are completed failures at `962815c`: native `47762644229`, package `47762644234`. Require a new run covering round-19 changes before claiming native repairs or CI green.
-2. Preserve this checkpoint and read `docs/validation-round-19.md` plus `docs/round-19-{update,shell,review}.md`. Coordinator owns commits/pushes. Check disk and source hashes; use the four available runtime slots with separate ownership and independent review.
-3. Confirm protection-handle READ_CONTROL resolves the exact SetSecurityInfo error 5 without changing the actual protected/inherited DACL. Run directory/setup/install/update acceptance. If it still fails, use native evidence rather than loosening ACLs or sharing.
-4. Confirm directory write sharing resolves profile child rename/ledger error 32 and inspect downstream browser smoke tests. The final replayed digest should retain early failures previously cut from the coordinator tail. Preview readiness is independent of profile sharing; obtain full keyboard/mouse/elapsed diagnostics from the improved digest or raw artifact before diagnosing it. Preserve profile deletion deadline, durable acknowledgement and zero-only selftest gates.
-5. Exercise actual App first-start confirmation and abandoned-Staged recovery under native helper/operation/single-instance guards. Confirm fresh journals cannot be cleared, new stages wait for health, and unconfirmed process termination preserves recovery evidence.
-6. Execute hidden-child failure fallback, watchdog relaunch/desktop adoption and restoration on Windows. No normal fallback may begin while the original hidden child might still be alive.
-7. Complete physical lockdown/restoration/device, cross-process crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Supplied checkpoint download sizes meet the budget; remeasure the final app and collect comparable production host RAM.
+1. Read `ci/LAST-RUN.md` again. Round-20 startup/final evidence remains completed failures at `962815c`: native `47762644229`, package `47762644234`. Require a run covering round-19 and round-20 changes before claiming repairs or green CI.
+2. Preserve this checkpoint and read `docs/validation-round-20.md` and `docs/round-20-{update,shell,review}.md`. Coordinator owns commits/pushes. Check uncommitted work, disk and source hashes; use the four runtime slots with separate ownership and independent review.
+3. Confirm protection-handle READ_CONTROL resolves SetSecurityInfo error 5; execute fresh and legacy effective ACL/inheritance regressions and full setup/install/update acceptance. Preserve protected user/SYSTEM ACLs and deny-delete guards.
+4. Confirm profile write sharing resolves child rename/ledger error 32. Execute WebView2 initialization cleanup, duplicate controller completion and private deletion deadline tests. For preview/startup failures, inspect complete keyboard/mouse/elapsed diagnostics from the improved digest/raw artifact; do not relax readiness gates.
+5. Exercise installed-App first-start health and abandoned-Staged/interrupted-Swapping recovery. Missing executable and unconfirmed failed-launch termination must preserve recovery evidence. Execute suspended-child cleanup and, where feasible, native job-assignment/resume failure injection; no rollback may assume an unconfirmed child exited.
+6. Execute unavailable lock-event marker fallback, hidden-child termination fallback, watchdog desktop adoption and restoration on Windows. No normal-desktop fallback may start while the original child could remain alive.
+7. Complete physical lockdown/device, crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Rebuild/remeasure final configured downloads and obtain comparable production host RAM.
 8. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and fresh Windows CI pass.
 
-Suggested checkpoint groups: native directory access/sharing repairs; profile deadline and desktop termination authority; first-start/staging and abandoned-stage recovery; compact final CI failure replay; validation/handoff records.
+Suggested checkpoint groups: recovery journal/launch termination authority; WebView2 initialization and callback ownership; native lock-event observation; legacy ACL regression; validation and handoff records.

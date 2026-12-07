@@ -422,6 +422,54 @@ mod tests {
     }
 
     #[test]
+    fn protecting_legacy_directory_replaces_inherited_broad_descendant_access() {
+        use windows_sys::Win32::Security::{
+            CONTAINER_INHERIT_ACE, INHERITED_ACE, OBJECT_INHERIT_ACE,
+        };
+
+        let base = crate::testutil::TempDir::new("legacy-directory-acl");
+        let root = base.path().join("install");
+        let broad: Vec<u16> = "D:P(A;OICI;FA;;;WD)"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    broad.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let _descriptor = LocalAllocation(descriptor);
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        assert_ne!(
+            unsafe { CreateDirectoryW(wide(&root).unwrap().as_ptr(), &attributes) },
+            0
+        );
+        let directory = root.join("existing");
+        fs::create_dir(&directory).unwrap();
+        let file = directory.join("payload");
+        fs::write(&file, b"preserved legacy payload").unwrap();
+        let guard = InstallRootGuard::acquire(&root).expect("protect legacy installation root");
+        let inherited_flags = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
+        assert_private_acl(&root, true, inherited_flags);
+        assert_private_acl(&directory, false, inherited_flags | INHERITED_ACE);
+        assert_private_acl(&file, false, INHERITED_ACE);
+        assert_eq!(fs::read(&file).unwrap(), b"preserved legacy payload");
+        assert!(fs::rename(&root, base.path().join("moved")).is_err());
+        drop(guard);
+    }
+
+    #[test]
     fn directory_failure_retains_kind_operation_path_and_native_error() {
         let path = Path::new(r"C:\FairPlay\staging");
         let error = directory_error(
