@@ -5,7 +5,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DETACHED_PROCESS,
     PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
@@ -66,10 +66,10 @@ fn active_processes(job: &OwnedHandle) -> io::Result<u32> {
 
 impl AppProcess for Spawned {
     fn has_exited(&mut self) -> bool {
-        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) != WAIT_TIMEOUT }
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_OBJECT_0 }
     }
 
-    fn kill(&mut self) {
+    fn kill(&mut self) -> bool {
         if let Some(job) = &self.1 {
             unsafe {
                 TerminateJobObject(job.as_raw_handle(), 1);
@@ -85,6 +85,11 @@ impl AppProcess for Spawned {
                 WaitForSingleObject(self.0.as_raw_handle(), 5_000);
             }
         }
+        self.has_exited()
+            && self
+                .1
+                .as_ref()
+                .is_none_or(|job| active_processes(job).ok() == Some(0))
     }
 }
 
@@ -170,7 +175,23 @@ fn spawn_default(exe: &Path, args: &[&str], flags: u32, track_tree: bool) -> io:
     Ok(Spawned(child, job))
 }
 
+impl crate::apply::UpdateGuard for ShellExclusion {}
+impl crate::apply::UpdateGuard for fp_windows::lock_marker::OperationGuard {}
+
 impl Launcher for WinLauncher {
+    fn operation_guard(
+        &self,
+        layout: &crate::paths::Layout,
+    ) -> io::Result<Box<dyn crate::apply::UpdateGuard>> {
+        fp_windows::lock_marker::OperationGuard::acquire(&layout.data_dir())
+            .map(|guard| Box::new(guard) as Box<dyn crate::apply::UpdateGuard>)
+    }
+
+    fn exclude_app(&self) -> io::Result<Box<dyn crate::apply::UpdateGuard>> {
+        ShellExclusion::acquire(SHELL_INSTANCE_MUTEX)
+            .map(|guard| Box::new(guard) as Box<dyn crate::apply::UpdateGuard>)
+    }
+
     fn start_app(&self, exe: &Path, args: &[&str]) -> io::Result<Box<dyn AppProcess>> {
         spawn_default(exe, args, CREATE_NEW_PROCESS_GROUP, true)
             .map(|process| Box::new(process) as Box<dyn AppProcess>)
@@ -242,6 +263,50 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "subprocess fixture invoked by mutation_guards_release_before_child_startup"]
+    fn update_startup_guard_child() {
+        let root = std::env::var_os("FAIRPLAY_UPDATE_TEST_GUARD_ROOT").unwrap();
+        let name = std::env::var("FAIRPLAY_UPDATE_TEST_GUARD_MUTEX").unwrap();
+        let layout = crate::paths::test_layout(Path::new(&root));
+        let _operation = WinLauncher.operation_guard(&layout).unwrap();
+        let _exclusion = ShellExclusion::acquire(&name).unwrap();
+    }
+
+    #[test]
+    fn mutation_guards_release_before_child_startup() {
+        let base = crate::testutil::TempDir::new("update-mutation-guards");
+        let layout = crate::paths::test_layout(base.path());
+        let name = format!(r"Local\FairPlay.UpdateGuardTest.{}", std::process::id());
+        let operation = WinLauncher.operation_guard(&layout).unwrap();
+        let exclusion = ShellExclusion::acquire(&name).unwrap();
+        assert!(WinLauncher.operation_guard(&layout).is_err());
+        assert!(ShellExclusion::acquire(&name).is_err());
+        drop((exclusion, operation));
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "win::process::tests::update_startup_guard_child",
+                "--nocapture",
+            ])
+            .env("FAIRPLAY_UPDATE_TEST_GUARD_ROOT", base.path())
+            .env("FAIRPLAY_UPDATE_TEST_GUARD_MUTEX", name)
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            crate::child_wait::wait(
+                &mut child,
+                Duration::from_secs(15),
+                || started.elapsed(),
+                std::thread::sleep,
+            ),
+            crate::child_wait::Outcome::Completed
+        );
+        assert!(child.try_wait().unwrap().unwrap().success());
+    }
+
+    #[test]
     fn waiter_sees_a_child_exit_and_a_missing_pid() {
         let child = Command::new(cmd()).args(["/C", "exit 0"]).spawn().unwrap();
         let pid = child.id();
@@ -275,7 +340,7 @@ mod tests {
             .start_app(&cmd(), &["/C", "ping -n 30 127.0.0.1 >nul"])
             .unwrap();
         assert!(!live.has_exited());
-        live.kill();
+        assert!(live.kill());
         assert!(live.has_exited());
     }
 
@@ -295,7 +360,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let descendants = active_processes(child.1.as_ref().unwrap()).unwrap();
-        child.kill();
+        assert!(child.kill());
         assert!(descendants >= 2, "the fixture must create a child process");
         assert_eq!(active_processes(child.1.as_ref().unwrap()).unwrap(), 0);
         assert!(child.has_exited());

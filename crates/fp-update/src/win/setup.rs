@@ -325,19 +325,7 @@ fn begin_uninstall(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
             .temp
             .join(format!("FairPlay-Uninstall-{}.exe", std::process::id()));
         let _parents = copy_uninstaller(&env.me, &copy)?;
-        let mut command = Command::new(&copy);
-        command
-            .args([
-                "--uninstall-finish",
-                "--quiet",
-                "--wait-pid",
-                &std::process::id().to_string(),
-            ])
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        if !parsed.quiet {
-            // keep the final report (success or error) visible
-            command.args(["--silent"]);
-        }
+        let mut command = uninstall_handoff_command(&copy, parsed.quiet, std::process::id());
         if let Err(error) = command.spawn() {
             let _ = fs::remove_file(&copy);
             return Err(error.into());
@@ -345,6 +333,19 @@ fn begin_uninstall(env: &mut SetupEnv, parsed: &SetupArgs) -> Result<()> {
         return Ok(());
     }
     do_uninstall(env, parsed)
+}
+
+fn uninstall_handoff_command(path: &Path, quiet: bool, parent_pid: u32) -> Command {
+    let mut command = Command::new(path);
+    command
+        .args([
+            "--uninstall-finish",
+            if quiet { "--quiet" } else { "--silent" },
+            "--wait-pid",
+            &parent_pid.to_string(),
+        ])
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    command
 }
 
 fn copy_uninstaller(
@@ -529,6 +530,26 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    #[test]
+    fn uninstall_handoff_preserves_interactive_reporting_and_explicit_quiet() {
+        for quiet in [false, true] {
+            let path = Path::new(r"C:\Uninstall Fixture\Uninstall.exe");
+            let command = uninstall_handoff_command(path, quiet, 42);
+            assert_eq!(command.get_program(), path.as_os_str());
+            let args: Vec<_> = command
+                .get_args()
+                .map(|value| value.to_str().unwrap().to_owned())
+                .collect();
+            let parsed = setup_args::parse(&args);
+            assert!(parsed.uninstall_finish);
+            assert!(!parsed.uninstall);
+            assert_eq!(parsed.wait_pid, 42);
+            assert_eq!(parsed.quiet, quiet);
+            assert_eq!(parsed.silent, !quiet);
+            assert!(parsed.unknown.is_empty());
+        }
     }
 
     #[test]

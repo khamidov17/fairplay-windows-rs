@@ -66,9 +66,6 @@ pub fn run_helper_if_requested(args: &[String]) -> Option<i32> {
     if !process::wait_for_desktop_host(std::time::Duration::from_secs(10)) {
         return Some(1);
     }
-    let Ok(_gate) = fp_windows::lock_marker::OperationGuard::acquire(&layout.data_dir()) else {
-        return Some(1);
-    };
     let activity = MarkerActivity {
         data_dir: layout.data_dir(),
     };

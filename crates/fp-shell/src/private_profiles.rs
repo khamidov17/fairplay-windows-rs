@@ -158,6 +158,15 @@ impl Deletion {
     pub fn start(profile: ICoreWebView2Profile, ledger: Rc<Ledger>, done: Completion) -> Rc<Self> {
         let mut name = PWSTR::null();
         let name = unsafe { profile.ProfileName(&mut name) }
+            .inspect_err(|error| {
+                crate::diagnostics::write(
+                    "webview",
+                    &format!(
+                        "private profile identity query failed: HRESULT 0x{:08x}",
+                        error.code().0 as u32
+                    ),
+                );
+            })
             .ok()
             .map(|()| take_pwstr(name))
             .unwrap_or_default();
@@ -168,7 +177,18 @@ impl Deletion {
             .find(|entry| entry.eq_ignore_ascii_case(&name))
             .cloned()
             .unwrap_or(name);
-        let profile = profile.cast::<ICoreWebView2Profile8>().ok();
+        let profile = profile
+            .cast::<ICoreWebView2Profile8>()
+            .inspect_err(|error| {
+                crate::diagnostics::write(
+                    "webview",
+                    &format!(
+                        "private profile deletion interface unavailable: HRESULT 0x{:08x}",
+                        error.code().0 as u32
+                    ),
+                );
+            })
+            .ok();
         let deletion = Rc::new(Self {
             profile: RefCell::new(profile),
             token: Cell::new(0),
@@ -218,8 +238,17 @@ impl Deletion {
         let weak = Rc::downgrade(&deletion);
         let clear = unsafe {
             profile.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(
-                move |_result| {
+                move |result| {
                     if let Some(deletion) = weak.upgrade() {
+                        if let Err(error) = result {
+                            crate::diagnostics::write(
+                                "webview",
+                                &format!(
+                                    "private profile data clear completed with failure: HRESULT 0x{:08x}",
+                                    error.code().0 as u32
+                                ),
+                            );
+                        }
                         deletion.request_delete();
                     }
                     Ok(())

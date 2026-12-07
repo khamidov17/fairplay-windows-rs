@@ -199,10 +199,14 @@ impl ExamActivity for MarkerActivity {
 
 pub trait AppProcess {
     fn has_exited(&mut self) -> bool;
-    fn kill(&mut self);
+    fn kill(&mut self) -> bool;
 }
 
+pub trait UpdateGuard {}
+
 pub trait Launcher {
+    fn operation_guard(&self, layout: &Layout) -> io::Result<Box<dyn UpdateGuard>>;
+    fn exclude_app(&self) -> io::Result<Box<dyn UpdateGuard>>;
     fn start_app(&self, exe: &Path, args: &[&str]) -> io::Result<Box<dyn AppProcess>>;
     fn spawn_helper(&self, exe: &Path, args: &[String]) -> io::Result<()>;
 }
@@ -692,6 +696,7 @@ fn roll_back(
     child: Option<&mut Box<dyn AppProcess>>,
     now: u64,
 ) -> Result<Outcome> {
+    let operation = services.launcher.operation_guard(layout)?;
     if services.activity.context().may_install().is_err() {
         return Ok(Outcome::RefusedLocked);
     }
@@ -702,11 +707,22 @@ fn roll_back(
         });
     }
     let child_was_stopped = child.is_some();
-    if let Some(child) = child {
-        child.kill();
+    if let Some(child) = child
+        && !child.kill()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "updated application termination was not confirmed",
+        )
+        .into());
+    }
+    let exclusion = services.launcher.exclude_app()?;
+    if services.activity.context().may_install().is_err() {
+        return Ok(Outcome::RefusedLocked);
     }
     journal = bound_swapped_journal(layout, &journal)?;
     if journal.state == State::Confirmed {
+        drop((exclusion, operation));
         if child_was_stopped {
             services.launcher.start_app(&layout.main_exe(), &[])?;
         }
@@ -727,6 +743,7 @@ fn roll_back(
     journal.write(layout)?;
     let _ = remove_dir_all_if_exists(&layout.staging());
     let _ = remove_file_if_exists(&layout.health_file());
+    drop((exclusion, operation));
     let _ = services
         .launcher
         .start_app(&layout.main_exe(), &["--after-rollback"]);
@@ -738,8 +755,13 @@ fn roll_back(
 
 /// Nothing was changed: forget the pending update (the staged files stay for a later try) and start the installed
 /// version again, which must not find a "the updater is busy" journal.
-fn abandon(layout: &Layout, services: &Services<'_>) {
+fn abandon(
+    layout: &Layout,
+    services: &Services<'_>,
+    guards: (Box<dyn UpdateGuard>, Box<dyn UpdateGuard>),
+) {
     let _ = remove_file_if_exists(&layout.journal());
+    drop(guards);
     let _ = services.launcher.start_app(&layout.main_exe(), &[]);
 }
 
@@ -754,9 +776,12 @@ pub fn run_apply(
     if wait_pid != 0 && !services.waiter.wait_exit(wait_pid, PARENT_EXIT_TIMEOUT) {
         return Ok(Outcome::ParentStillRunning);
     }
+    let operation = services.launcher.operation_guard(layout)?;
+    let exclusion = services.launcher.exclude_app()?;
+    let guards = (exclusion, operation);
     if services.activity.context().may_install().is_err() {
         if Journal::read(layout).is_some_and(|journal| journal.state == State::Staged) {
-            abandon(layout, services);
+            abandon(layout, services, guards);
         }
         return Ok(Outcome::RefusedLocked);
     }
@@ -771,11 +796,11 @@ pub fn run_apply(
         .and_then(|m| verify_tree(&staged_app_dir(layout, &journal.to), &m));
     if let Err(error) = verified {
         let _ = remove_dir_all_if_exists(&layout.staged(&journal.to));
-        abandon(layout, services);
+        abandon(layout, services, guards);
         return Err(error);
     }
     if services.activity.context().may_install().is_err() {
-        abandon(layout, services);
+        abandon(layout, services, guards);
         return Ok(Outcome::RefusedLocked);
     }
     journal.state = State::Swapping;
@@ -787,6 +812,7 @@ pub fn run_apply(
     journal.starts = 0;
     journal.updated = now();
     journal.write(layout)?;
+    drop(guards);
     let mut child = match services
         .launcher
         .start_app(&layout.main_exe(), &["--first-start", &journal.to])
@@ -804,19 +830,23 @@ pub fn run_apply(
         }
     };
     for _ in 0..HEALTH_POLLS {
-        let mut current = bound_swapped_journal(layout, &journal)?;
+        let current = bound_swapped_journal(layout, &journal)?;
         let confirmed = current.state == State::Confirmed
             || read_limited(&layout.health_file(), 256)
                 .is_ok_and(|b| String::from_utf8_lossy(&b).trim() == journal.to);
         if confirmed {
-            if current.state != State::Confirmed {
-                crate::install::record_updated_version(layout, &current.to, now())?;
-                current.state = State::Confirmed;
-                current.updated = now();
-                current.write(layout)?;
+            if current.state != State::Confirmed
+                && let Ok(_operation) = services.launcher.operation_guard(layout)
+                && services.activity.context().may_install().is_ok()
+            {
+                let mut current = bound_swapped_journal(layout, &journal)?;
+                if current.state != State::Confirmed {
+                    crate::install::record_updated_version(layout, &current.to, now())?;
+                    current.state = State::Confirmed;
+                    current.updated = now();
+                    current.write(layout)?;
+                }
             }
-            let _ = remove_dir_all_if_exists(&layout.previous());
-            let _ = remove_dir_all_if_exists(&layout.staging());
             return Ok(Outcome::Applied {
                 version: journal.to,
             });
@@ -884,18 +914,23 @@ pub fn run_recovery(
     if wait_pid != 0 && !services.waiter.wait_exit(wait_pid, PARENT_EXIT_TIMEOUT) {
         return Ok(Outcome::ParentStillRunning);
     }
+    let operation = services.launcher.operation_guard(layout)?;
+    let exclusion = services.launcher.exclude_app()?;
     if services.activity.context().may_install().is_err() {
         return Ok(Outcome::RefusedLocked);
     }
     recover_interrupted(layout, now())?;
     let recovered =
         Journal::load(layout)?.ok_or(UpdateError::Journal("recovery journal disappeared"))?;
+    if recovered.state == State::Staged {
+        remove_file_if_exists(&layout.journal())?;
+    }
+    drop((exclusion, operation));
     if recovered.state == State::Swapped {
         services
             .launcher
             .start_app(&layout.main_exe(), &["--first-start", &recovered.to])?;
     } else if recovered.state == State::Staged {
-        remove_file_if_exists(&layout.journal())?;
         services
             .launcher
             .start_app(&layout.main_exe(), &["--after-recovery"])?;
@@ -1001,22 +1036,28 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Behavior {
         Confirms,
+        ConfirmsThenBusy,
         Silent,
         Dies,
         WontStart,
+        Unkillable,
     }
 
     struct FakeProc {
         exited: Rc<Cell<bool>>,
         killed: Rc<Cell<bool>>,
         dies: bool,
+        kill_succeeds: bool,
+        operation_held: Rc<Cell<bool>>,
     }
     impl AppProcess for FakeProc {
         fn has_exited(&mut self) -> bool {
             self.dies || self.exited.get()
         }
-        fn kill(&mut self) {
+        fn kill(&mut self) -> bool {
+            assert!(self.operation_held.get());
             self.killed.set(true);
+            self.kill_succeeds
         }
     }
 
@@ -1026,6 +1067,10 @@ mod tests {
         started: RefCell<Vec<(String, Vec<String>)>>,
         helpers: RefCell<Vec<Vec<String>>>,
         killed: Rc<Cell<bool>>,
+        operation_held: Rc<Cell<bool>>,
+        exclusion_held: Rc<Cell<bool>>,
+        refuse_exclusion: Cell<bool>,
+        refuse_operation: Cell<bool>,
     }
     impl FakeLauncher {
         fn new(layout: &Layout, behavior: Behavior) -> Self {
@@ -1035,11 +1080,39 @@ mod tests {
                 started: Default::default(),
                 helpers: Default::default(),
                 killed: Default::default(),
+                operation_held: Default::default(),
+                exclusion_held: Default::default(),
+                refuse_exclusion: Default::default(),
+                refuse_operation: Default::default(),
             }
         }
     }
+    struct FakeGuard(Option<Rc<Cell<bool>>>);
+    impl Drop for FakeGuard {
+        fn drop(&mut self) {
+            if let Some(held) = &self.0 {
+                assert!(held.replace(false));
+            }
+        }
+    }
+    impl UpdateGuard for FakeGuard {}
+
     impl Launcher for FakeLauncher {
+        fn operation_guard(&self, _: &Layout) -> io::Result<Box<dyn UpdateGuard>> {
+            if self.refuse_operation.get() || self.operation_held.replace(true) {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            Ok(Box::new(FakeGuard(Some(self.operation_held.clone()))))
+        }
+        fn exclude_app(&self) -> io::Result<Box<dyn UpdateGuard>> {
+            assert!(self.operation_held.get());
+            if self.refuse_exclusion.get() || self.exclusion_held.replace(true) {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            Ok(Box::new(FakeGuard(Some(self.exclusion_held.clone()))))
+        }
         fn start_app(&self, exe: &Path, args: &[&str]) -> io::Result<Box<dyn AppProcess>> {
+            assert!(!self.operation_held.get() && !self.exclusion_held.get());
             let content = fs::read_to_string(exe).unwrap_or_default();
             self.started
                 .borrow_mut()
@@ -1047,14 +1120,22 @@ mod tests {
             if self.behavior == Behavior::WontStart && args.first() == Some(&"--first-start") {
                 return Err(io::Error::other("cannot start"));
             }
-            if self.behavior == Behavior::Confirms && args.first() == Some(&"--first-start") {
+            if matches!(
+                self.behavior,
+                Behavior::Confirms | Behavior::ConfirmsThenBusy
+            ) && args.first() == Some(&"--first-start")
+            {
                 // the new app confirms through the real API, like the shell would
                 confirm_healthy(&self.layout, args[1], 1000).unwrap();
+                self.refuse_operation
+                    .set(self.behavior == Behavior::ConfirmsThenBusy);
             }
             Ok(Box::new(FakeProc {
                 exited: Rc::new(Cell::new(false)),
                 killed: self.killed.clone(),
                 dies: self.behavior == Behavior::Dies && args.first() == Some(&"--first-start"),
+                kill_succeeds: self.behavior != Behavior::Unkillable,
+                operation_held: self.operation_held.clone(),
             }))
         }
         fn spawn_helper(&self, exe: &Path, args: &[String]) -> io::Result<()> {
@@ -1125,11 +1206,17 @@ mod tests {
             }
             true
         }
-        fn kill(&mut self) {
+        fn kill(&mut self) -> bool {
             panic!("damaged journal must not authorize rollback");
         }
     }
     impl Launcher for FaultLauncher {
+        fn operation_guard(&self, _: &Layout) -> io::Result<Box<dyn UpdateGuard>> {
+            Ok(Box::new(FakeGuard(None)))
+        }
+        fn exclude_app(&self) -> io::Result<Box<dyn UpdateGuard>> {
+            Ok(Box::new(FakeGuard(None)))
+        }
         fn start_app(&self, _: &Path, _: &[&str]) -> io::Result<Box<dyn AppProcess>> {
             if !self.on_exit {
                 fs::write(self.layout.health_file(), b"1.1.0").unwrap();
@@ -1196,8 +1283,9 @@ mod tests {
             fn has_exited(&mut self) -> bool {
                 false
             }
-            fn kill(&mut self) {
+            fn kill(&mut self) -> bool {
                 confirm_healthy(&self.0, "1.1.0", 300).unwrap();
+                true
             }
         }
         let fx = fixture();
@@ -1753,6 +1841,102 @@ mod tests {
         assert_eq!(cache::read_rejected(&fx.layout.update_state()), ["1.1.0"]);
         // the old app was relaunched
         assert_eq!(l.started.borrow().last().unwrap().1, ["--after-rollback"]);
+    }
+
+    #[test]
+    fn confirmed_app_can_enter_an_exam_without_failing_helper_health() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        let launcher = FakeLauncher::new(&fx.layout, Behavior::ConfirmsThenBusy);
+        assert_eq!(
+            run_apply(&fx.layout, &services(&launcher, &Gone, &Free), 0, &|| 300).unwrap(),
+            Outcome::Applied {
+                version: "1.1.0".into()
+            }
+        );
+        assert!(launcher.refuse_operation.get());
+        assert_eq!(
+            Journal::load(&fx.layout).unwrap().unwrap().state,
+            State::Confirmed
+        );
+        assert_eq!(read(fx.layout.main_exe()), "new shell 1.1.0");
+        assert!(!launcher.killed.get());
+        assert_eq!(launcher.started.borrow().len(), 1);
+    }
+
+    #[test]
+    fn live_shell_exclusion_refuses_apply_rollback_and_recovery_without_mutation() {
+        for state in [State::Staged, State::Swapped, State::Swapping] {
+            let fx = fixture();
+            if state != State::Staged {
+                swap(&fx.layout, "1.1.0", &NoSleep).unwrap();
+            }
+            let journal = Journal::at(state, "1.0.0", "1.1.0", 200);
+            journal.write(&fx.layout).unwrap();
+            let launcher = FakeLauncher::new(&fx.layout, Behavior::Confirms);
+            launcher.refuse_exclusion.set(true);
+            let services = services(&launcher, &Gone, &Free);
+            let result = match state {
+                State::Staged => run_apply(&fx.layout, &services, 0, &|| 300),
+                State::Swapped => run_rollback(&fx.layout, &services, 0, &|| 300),
+                State::Swapping => run_recovery(&fx.layout, &services, 0, &|| 300),
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(result, Err(UpdateError::Io(ref error)) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+            assert_eq!(Journal::load(&fx.layout).unwrap().unwrap(), journal);
+            assert_eq!(
+                read(fx.layout.main_exe()),
+                if state == State::Staged {
+                    "old shell"
+                } else {
+                    "new shell 1.1.0"
+                }
+            );
+            assert_eq!(fx.layout.previous().exists(), state != State::Staged);
+            assert!(fx.layout.staging().exists());
+            assert!(launcher.started.borrow().is_empty());
+            assert!(!launcher.operation_held.get() && !launcher.exclusion_held.get());
+            launcher.refuse_exclusion.set(false);
+            let result = match state {
+                State::Staged => run_apply(&fx.layout, &services, 0, &|| 301),
+                State::Swapped => run_rollback(&fx.layout, &services, 0, &|| 301),
+                State::Swapping => run_recovery(&fx.layout, &services, 0, &|| 301),
+                _ => unreachable!(),
+            };
+            assert!(result.is_ok());
+            assert_eq!(launcher.started.borrow().len(), 1);
+            assert!(!launcher.operation_held.get() && !launcher.exclusion_held.get());
+        }
+    }
+
+    #[test]
+    fn unconfirmed_termination_preserves_both_versions_and_swapped_journal() {
+        let fx = fixture();
+        begin(&fx, &Free).0.unwrap();
+        let launcher = FakeLauncher::new(&fx.layout, Behavior::Unkillable);
+        let error = run_apply(
+            &fx.layout,
+            &services(&launcher, &Gone, &Free),
+            4242,
+            &|| 200,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, UpdateError::Io(ref error) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        assert!(launcher.killed.get());
+        assert_eq!(read(fx.layout.main_exe()), "new shell 1.1.0");
+        assert_eq!(read(fx.layout.previous().join(MAIN_EXE)), "old shell");
+        assert_eq!(
+            Journal::load(&fx.layout).unwrap().unwrap(),
+            Journal::at(State::Swapped, "1.0.0", "1.1.0", 200)
+        );
+        assert!(fx.layout.staging().exists());
+        assert!(!fx.layout.root().join("failed").exists());
+        assert!(cache::read_rejected(&fx.layout.update_state()).is_empty());
+        assert_eq!(launcher.started.borrow().len(), 1);
     }
 
     #[test]

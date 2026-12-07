@@ -278,6 +278,108 @@ mod tests {
         assert_eq!(s, "D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)");
     }
 
+    struct LocalAllocation(*mut c_void);
+
+    impl Drop for LocalAllocation {
+        fn drop(&mut self) {
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    fn assert_private_acl(path: &Path, protected: bool, expected_flags: u32) {
+        use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, GetAce, GetSecurityDescriptorControl, IsValidSid,
+            SE_DACL_PROTECTED,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, READ_CONTROL};
+
+        let file = OpenOptions::new()
+            .read(true)
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .expect("open ACL readback handle");
+        let mut descriptor = null_mut();
+        let mut dacl = null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(status, 0, "read native DACL: {}", path.display());
+        let _descriptor = LocalAllocation(descriptor);
+        assert!(!descriptor.is_null() && !dacl.is_null());
+        let (mut control, mut revision) = (0, 0);
+        assert_ne!(
+            unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) },
+            0
+        );
+        assert_eq!(control & SE_DACL_PROTECTED != 0, protected);
+        assert_eq!(unsafe { (*dacl).AceCount }, 2);
+        let mut actual_sids = Vec::new();
+        for index in 0..2 {
+            let mut ace = null_mut();
+            assert_ne!(unsafe { GetAce(dacl, index, &mut ace) }, 0);
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            assert_eq!(header.AceType, 0);
+            assert!(usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>());
+            let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+            assert_eq!(allowed.Mask, FILE_ALL_ACCESS);
+            assert_eq!(u32::from(header.AceFlags), expected_flags);
+            let sid = std::ptr::addr_of!(allowed.SidStart).cast_mut().cast();
+            assert_ne!(unsafe { IsValidSid(sid) }, 0);
+            let mut text = null_mut();
+            assert_ne!(unsafe { ConvertSidToStringSidW(sid, &mut text) }, 0);
+            let _text = LocalAllocation(text.cast());
+            let mut length = 0;
+            while unsafe { *text.add(length) } != 0 {
+                length += 1;
+            }
+            actual_sids.push(
+                String::from_utf16(unsafe { std::slice::from_raw_parts(text, length) }).unwrap(),
+            );
+        }
+        actual_sids.sort();
+        let mut expected_sids = vec![user_sid_string().unwrap(), "S-1-5-18".to_owned()];
+        expected_sids.sort();
+        assert_eq!(actual_sids, expected_sids);
+    }
+
+    #[test]
+    fn native_directory_dacl_is_private_and_children_inherit_only_user_and_system() {
+        use windows_sys::Win32::Security::{
+            CONTAINER_INHERIT_ACE, INHERITED_ACE, OBJECT_INHERIT_ACE,
+        };
+
+        let base = crate::testutil::TempDir::new("private-directory-acl");
+        let root = base.path().join("install");
+        let guard = InstallRootGuard::acquire(&root).expect("protect fresh installation root");
+        let inherited_flags = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
+        assert_private_acl(&root, true, inherited_flags);
+        let directory = root.join("child");
+        fs::create_dir(&directory).unwrap();
+        let file = directory.join("payload");
+        fs::write(&file, b"payload").unwrap();
+        assert_private_acl(&directory, false, inherited_flags | INHERITED_ACE);
+        assert_private_acl(&file, false, INHERITED_ACE);
+        ProtectedDirs
+            .create_private(&root)
+            .expect("reprotect populated installation root");
+        assert_private_acl(&root, true, inherited_flags);
+        assert_private_acl(&directory, false, inherited_flags | INHERITED_ACE);
+        assert_private_acl(&file, false, INHERITED_ACE);
+        drop(guard);
+    }
+
     #[test]
     fn directory_failure_retains_kind_operation_path_and_native_error() {
         let path = Path::new(r"C:\FairPlay\staging");

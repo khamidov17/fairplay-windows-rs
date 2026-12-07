@@ -2,6 +2,31 @@
 
 STATUS: IN PROGRESS
 
+## Round 18 checkpoint
+
+Inherited round-17 edits were preserved and externally checkpointed by the coordinator as `eee41fb`. Four available runtime slots covered installer and recovery fixes, shell lifecycle, independent review and integration/server validation, with follow-up reviews between slices. This team made no Git mutations, remote-service calls or source-sibling writes.
+
+Startup CI was failed package run `47687770906` at `7afc9af`, reporting root-protection error 5. The report advanced to **in-progress run `47688775361` at `eee41fb`**. Its result is not yet available. No exact native failing operation or installer repair is claimed; inherited finer diagnostics and the new actual DACL readback/inheritance regression await Windows execution.
+
+Implemented and independently reviewed:
+
+- Updater rollback requires confirmed root-process and tracked-job termination; failed native waits no longer count as process exit. Unconfirmed termination preserves both versions and the Swapped journal.
+- Apply, rollback and interrupted recovery now acquire explicit operation/app-exclusion guards for mutations and release them before launch. This fixes the whole-helper operation gate blocking actual App startup recovery and closes manual rollback's live-app exclusion gap. Rollback rechecks activity and journal after stopping the child. Confirmed health skips duplicate helper cleanup; marker-only fallback commits only under an available operation gate and defers cleanup.
+- Watchdog verified relaunch precedes bounded network-report waits, avoiding the proven report-delay conflict with the desktop supervisor's ten-second adoption window. A successful relaunch owns the newly persisted crash notice; failed/no relaunch retains direct-delivery fallback. Recovery leases, durable evidence and at-least-once delivery semantics are preserved.
+- Device-check dialog creation failure stops before spawning background work. Interactive uninstall handoff preserves reporting while explicit quiet mode remains quiet. Private-profile diagnostics retain previously discarded native HRESULTs without changing deletion authority or success rules.
+
+Validation: **1,446 native workspace tests pass, zero failed/ignored; Windows all-target check, host and Windows all-target Clippy with the optional App driver and warnings denied, formatting and diff checks pass.** The final bounded native child fixture is included in the passing Windows Clippy check. Python tooling passes **69 cases**. Copied-real-server HTTP/verified HTTPS flows pass **731 assertions** (493 coordinator/managed plus 119 actual-App per transport); browser/OS/storage effects are simulated. All **943 inventoried source paths** match initial/final rehashes. Disk remained above 2 GiB, about 7.1 GiB at handoff. Evidence and limits: `docs/validation-round-18.md`, `docs/round-18-{update,shell,review}.md`.
+
+Component acceptance (not whole-app parity):
+
+- [x] Portable rollback termination refusal, scoped guard release/exclusion and confirmed-health regressions; full native host suite passes and independent review completed.
+- [x] Portable watchdog relaunch/report ownership ordering and failure-code regressions; independent shell review completed.
+- [ ] Execute actual DACL inheritance, child startup gate reacquisition, native termination, uninstall argument and failed device-check dialog regressions on Windows. The explicitly ignored child fixture is invoked by its parent acceptance test.
+- [ ] Obtain current workspace/package Windows results and resolve setup error 5, private-profile deletion, preview and hidden-screen selftest failures from actual native evidence.
+- [ ] Execute actual App updater startup/health/rollback and watchdog desktop-adoption/report overlap on Windows; portable fake-port tests do not prove native timing or institutional behavior.
+
+Physical lockdown/restoration/device acceptance, crash/relaunch and C# migration, browser/SSO/clipboard/Exit UX, corrected download sizes and comparable production RAM remain open. STATUS remains IN PROGRESS.
+
 ## Round 17 checkpoint
 
 Inherited round-16 work was preserved and externally checkpointed as `7afc9af`. Four available runtime slots covered integration/server validation, installer investigation, shell lifecycle and independent review, with follow-up reviews of directory ownership and shutdown ordering. This team made no Git mutations, pushes, remote-service calls or source-sibling writes.
@@ -388,12 +413,13 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md` and full Windows logs. Handoff reports failed package run `47687770906` at `7afc9af`: `setup protect installation root` returns Windows error 5. This includes round-16 diagnostics but predates round-17 finer contexts. Require a current workspace result and package result. Do not infer Windows runtime success from cross-compilation.
-2. Preserve round-17 changes; read `docs/validation-round-17.md` and `docs/round-17-{shell,update,review}.md`. Coordinator owns commits/pushes. Check disk and source hashes; serialize heavy builds and use the four available slots with distinct ownership and independent review.
-3. Inspect setup entry/installation phase plus directory operation/path diagnostics. The first installer acceptance step now preserves `install-ci-setup.log`; updater acceptance preserves its own setup log. Fix the identified error-5 operation without relaxing sharing, ACL or ownership checks. Verify actual installation, feed download, apply, health and rollback.
-4. Run corrected setup fixture mutex tests, guarded staging/placement/cleanup and prior round-16 sharing/path-preservation tests on Windows. The fixture namespace correction is separate from the real package error.
-5. Inspect private-profile clear/Delete/Deleted/ledger phases, per-hook preview diagnostics and selftest failure codes (20 engine, 21 lifecycle wait, 22 fallback-profile cleanup, 23 private-profile cleanup). Start is a private named profile. Controllers currently close before profile clear/Delete; source review and cached bindings did not prove a lifetime cause. Preserve strict acknowledgement and zero-only selftest success gates; execute new late-callback regressions.
-6. Complete physical lockdown/restoration/device, cross-process crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Remeasure corrected downloads and comparable production host RAM.
-7. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and fresh Windows CI pass.
+1. Read `ci/LAST-RUN.md` and all supplied native failure diagnostics. Round-18 handoff most recently reports **in-progress `47688775361` at `eee41fb`**; the last completed failure was package `47687770906` at `7afc9af` with `setup protect installation root` error 5. Require both a current workspace and package result; cross-compilation is not native acceptance.
+2. Preserve round-18 changes; read `docs/validation-round-18.md` and `docs/round-18-{update,shell,review}.md`. Coordinator owns commits/pushes. Check disk/source hashes and use the four available runtime slots with distinct ownership and independent review.
+3. Use inherited precise root-presence/directory-operation diagnostics and retained setup logs to identify the error-5 call. Do not relax ACL, sharing, identity or reparse defenses without evidence. Execute real DACL readback, directory lifecycle and corrected setup fixtures.
+4. Exercise the new updater mutation guard lifetimes on Windows with the actual App: initial startup recovery must acquire its operation gate after helper release; live apps must block apply/manual rollback/recovery; unconfirmed child termination must preserve files/journal; healthy apps entering exams must remain running. The probe alone does not exercise actual WinLock startup.
+5. Validate watchdog relaunch before report waits and desktop adoption on Windows. Newly persisted crash notices belong to App after successful relaunch; no/failed relaunch retains fallback delivery. Physical restoration duration and at-least-once reporting remain native gates.
+6. Run the failed-device-dialog, private-profile acknowledgement and HRESULT diagnostics; inspect clear/Delete/Deleted/ledger, preview-hook and selftest failure phases. Do not infer a COM lifetime cause or weaken strict acknowledgements/zero-only selftest gates.
+7. Complete physical lockdown/restoration/device, cross-process crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Remeasure corrected downloads and comparable production host RAM.
+8. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and fresh Windows CI pass.
 
-Suggested checkpoint groups: private-profile acknowledgement ownership; setup diagnostics and native fixture correction; installer CI failure evidence; validation/handoff records.
+Suggested checkpoint groups: updater termination/scoped mutation guards and uninstall reporting; watchdog relaunch/report ownership; shell failure-path gating/profile diagnostics; native ACL acceptance; validation/handoff records.

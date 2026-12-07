@@ -47,6 +47,28 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(run(arguments))
 }
 
+#[cfg(any(windows, test))]
+fn finish_recovery(
+    relaunch: impl FnOnce() -> std::io::Result<()>,
+    deliver: impl FnOnce(bool) -> bool,
+    report_failed: bool,
+) -> u8 {
+    let launched = relaunch().is_ok();
+    let delivered = deliver(launched);
+    if !launched {
+        12
+    } else if report_failed || !delivered {
+        13
+    } else {
+        10
+    }
+}
+
+#[cfg(any(windows, test))]
+fn direct_crash_delivery(restart_requested: bool, launch_succeeded: bool) -> bool {
+    !restart_requested || !launch_succeeded
+}
+
 #[cfg(not(windows))]
 fn run(arguments: Arguments) -> u8 {
     let _ = (arguments.owner, arguments.directory);
@@ -136,7 +158,11 @@ fn run_windows(arguments: Arguments) -> std::io::Result<u8> {
                                 lease,
                                 intent == Some(fp_core::watchdog::RestartMode::Managed),
                                 now,
-                                delivery.reserved_until(now),
+                                if intent.is_some() {
+                                    0
+                                } else {
+                                    delivery.reserved_until(now)
+                                },
                             ) {
                                 Ok(pending) => {
                                     pending_report = pending;
@@ -151,24 +177,26 @@ fn run_windows(arguments: Arguments) -> std::io::Result<u8> {
                             Err(fp_core::recovery::RecoveryError::Unavailable)
                         }
                     }) {
-                        Ok(report) if report.remaining == 0 => {
-                            report_failed |= !delivery.finish_bounded();
-                            if let Some((id, event)) = pending_report {
-                                delivery.start(id, event);
-                                report_failed |= !delivery.finish_bounded();
-                            }
-                            if monitor.restart_armed()
-                                && parent_image
-                                    .launch(monitor.native_restart(), exam_desktop)
-                                    .is_err()
-                            {
-                                12
-                            } else if report_failed {
-                                13
-                            } else {
-                                10
-                            }
-                        }
+                        Ok(report) if report.remaining == 0 => finish_recovery(
+                            || {
+                                if monitor.restart_armed() {
+                                    parent_image.launch(monitor.native_restart(), exam_desktop)
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |launched| {
+                                let mut delivered = delivery.finish_bounded();
+                                if direct_crash_delivery(monitor.restart_armed(), launched)
+                                    && let Some((id, event)) = pending_report
+                                {
+                                    delivery.start(id, event);
+                                    delivered &= delivery.finish_bounded();
+                                }
+                                delivered
+                            },
+                            report_failed,
+                        ),
                         _ => 11,
                     },
                 );
@@ -183,6 +211,79 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn recovery_relaunch_precedes_report_wait_and_delivery_errors_cannot_skip_it() {
+        use std::cell::Cell;
+        for report_failed in [false, true] {
+            for delivered in [false, true] {
+                let launched = Cell::new(false);
+                let code = finish_recovery(
+                    || {
+                        launched.set(true);
+                        Ok(())
+                    },
+                    |success| {
+                        assert!(success);
+                        assert!(launched.get(), "report delivery must not delay relaunch");
+                        delivered
+                    },
+                    report_failed,
+                );
+                assert!(launched.get());
+                assert_eq!(code, if report_failed || !delivered { 13 } else { 10 });
+            }
+        }
+    }
+
+    #[test]
+    fn restarted_app_owns_crash_report_but_absent_app_keeps_direct_fallback() {
+        for (restart_requested, launch_succeeded, expected) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            let direct = std::cell::Cell::new(false);
+            let code = finish_recovery(
+                || {
+                    if launch_succeeded {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other("launch failed"))
+                    }
+                },
+                |success| {
+                    direct.set(direct_crash_delivery(restart_requested, success));
+                    true
+                },
+                false,
+            );
+            assert_eq!(direct.get(), expected);
+            assert_eq!(code, if launch_succeeded { 10 } else { 12 });
+        }
+    }
+
+    #[test]
+    fn failed_relaunch_still_attempts_durable_report_delivery() {
+        use std::cell::Cell;
+        for delivered in [false, true] {
+            let attempted = Cell::new(false);
+            assert_eq!(
+                finish_recovery(
+                    || Err(std::io::Error::other("launch refused")),
+                    |success| {
+                        assert!(!success);
+                        attempted.set(true);
+                        delivered
+                    },
+                    false,
+                ),
+                12,
+            );
+            assert!(attempted.get());
+        }
     }
 
     #[test]

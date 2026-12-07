@@ -52,7 +52,7 @@ fn spec(body: String, complete: bool) -> DialogSpec {
 }
 
 impl CheckWindow {
-    fn show(self: &Rc<Self>, body: String, complete: bool) {
+    fn show(self: &Rc<Self>, body: String, complete: bool) -> bool {
         let weak = Rc::downgrade(self);
         let then = Rc::new(move |result: DialogResult| {
             if let Some(window) = weak.upgrade() {
@@ -74,27 +74,33 @@ impl CheckWindow {
             unsafe {
                 PostQuitMessage(1);
             }
+            return false;
         }
+        true
     }
 
     fn start(self: &Rc<Self>) {
         if self.worker.borrow().is_some() {
             return;
         }
-        self.show(
+        if !self.show(
             "Checking this PC… The separate exam screen check can take up to a minute.".into(),
             false,
-        );
+        ) {
+            return;
+        }
         let check = self.check.clone();
         match std::thread::Builder::new()
             .name("fairplay-device-check".into())
             .spawn(move || check.run())
         {
             Ok(worker) => *self.worker.borrow_mut() = Some(worker),
-            Err(error) => self.show(
-                format!("[fail] The check could not start.\r\n{error}"),
-                true,
-            ),
+            Err(error) => {
+                self.show(
+                    format!("[fail] The check could not start.\r\n{error}"),
+                    true,
+                );
+            }
         }
     }
 
@@ -201,6 +207,43 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn failed_window_creation_does_not_launch_a_device_check() {
+        let config = Arc::new(
+            AppConfig::development(|key| match key {
+                "FAIRPLAY_SERVER" => Some("http://127.0.0.1:1".into()),
+                "FAIRPLAY_APP_KEY" => Some("device-check-local-test-0123456789".into()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        let check = Arc::new(
+            WinReadinessCheck::with_screen_probe(config, |_| {
+                panic!("failed window must not start the screen probe")
+            })
+            .unwrap(),
+        );
+        let shell = Shell::native_owner(crate::prod::make_brain()).unwrap();
+        unsafe {
+            DestroyWindow(shell.hwnd).unwrap();
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() {}
+        }
+        let window = Rc::new(CheckWindow {
+            shell,
+            check,
+            worker: RefCell::new(None),
+        });
+        window.start();
+        assert!(window.worker.borrow().is_none());
+        assert!(app_dialog::test_report(DIALOG).is_none());
+        unsafe {
+            let mut message = MSG::default();
+            assert!(PeekMessageW(&mut message, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool());
+            assert_eq!(message.wParam.0, 1);
+        }
+    }
 
     #[test]
     fn standalone_native_window_checks_rechecks_and_closes_without_an_application_host() {
