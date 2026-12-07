@@ -12,7 +12,18 @@ $profileAssignments = @($buildAst.FindAll({
     $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -match '\$profileArgs$'
 }, $true))
 if ($profileAssignments.Count -ne 1) { throw "Expected one packaging profile argument assignment." }
+$outputAssignments = @($buildAst.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$release'
+}, $true))
+if ($outputAssignments.Count -ne 1) { throw "Expected one packaging output directory assignment." }
+$metadata = [pscustomobject]@{ target_directory = Join-Path ([IO.Path]::GetTempPath()) "fairplay-cargo-output" }
+$Target = "x86_64-pc-windows-msvc"
 foreach ($BuildProfile in @("release", "dist", "dev")) {
+    . ([scriptblock]::Create($outputAssignments[0].Extent.Text))
+    $expectedProfile = if ($BuildProfile -eq "dev") { "debug" } else { $BuildProfile }
+    $expectedOutput = Join-Path (Join-Path $metadata.target_directory $Target) $expectedProfile
+    if ($release -cne $expectedOutput) { throw "Packaging reads the wrong Cargo output directory for $BuildProfile." }
     . ([scriptblock]::Create($profileAssignments[0].Extent.Text))
     if ($profileArgs -isnot [string[]]) { throw "Packaging profile arguments must remain an array for native splatting." }
     $observedArguments = python -c 'import json,sys; print(json.dumps(sys.argv[1:]))' build @profileArgs --locked --target x86_64-pc-windows-msvc -p fp-watchdog
@@ -82,15 +93,52 @@ try {
     $replacement = Join-Path $fixture "replacement.json"
     [IO.File]::WriteAllText($observed, "original")
     [IO.File]::WriteAllText($replacement, "replacement")
-    $handle = Open-AppHealthEvidenceFile $observed
+    $probe = Join-Path $fixture "app-health-rename-probe.exe"
+    & rustc --edition 2024 -C debuginfo=0 (Join-Path $PSScriptRoot "app-health-rename-probe.rs") -o $probe
+    if ($LASTEXITCODE -ne 0) { throw "Production rename boundary probe compilation failed." }
+    $boundary = [ordered]@{
+        api = "Rust std::fs::rename (fp-update fsutil::write_atomic replacement)"
+        rustc = (& rustc --version)
+        powershell = $PSVersionTable.PSVersion.ToString()
+        destination_attributes = [IO.File]::GetAttributes($observed).ToString()
+        replacement_attributes = [IO.File]::GetAttributes($replacement).ToString()
+        no_delete_share = $null
+        observer = $null
+        snapshots_preserved = $false
+    }
     try {
-        [IO.File]::Move($replacement, $observed, $true)
-        if ((Read-AppHealthEvidenceFile $observed) -cne "replacement") { throw "Observer blocked atomic evidence replacement." }
-        $reader = [IO.StreamReader]::new($handle)
+        if (([IO.File]::GetAttributes($observed) -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+            throw "Observer fixture unexpectedly created a read-only destination."
+        }
+        $denying = [IO.File]::Open($observed, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
         try {
-            if ($reader.ReadToEnd() -cne "original") { throw "Held evidence handle did not preserve its original snapshot." }
-        } finally { $reader.Dispose() }
-    } finally { $handle.Dispose() }
+            $boundary.no_delete_share = (& $probe $replacement $observed) | ConvertFrom-Json -AsHashtable
+            if ($LASTEXITCODE -ne 0 -or $boundary.no_delete_share.ok -or
+                [IO.File]::ReadAllText($observed) -cne "original" -or [IO.File]::ReadAllText($replacement) -cne "replacement") {
+                throw "Rename probe did not respect a reader that denies delete sharing."
+            }
+        } finally { $denying.Dispose() }
+        $handle = Open-AppHealthEvidenceFile $observed
+        try {
+            if ($handle -isnot [IO.FileStream] -or -not $handle.CanRead -or $handle.CanWrite) {
+                throw "Evidence observer did not return the expected read-only FileStream."
+            }
+            $boundary.observer = (& $probe $replacement $observed) | ConvertFrom-Json -AsHashtable
+            if ($LASTEXITCODE -ne 0 -or -not $boundary.observer.ok) {
+                throw "Production rename failed with the evidence observer held: $($boundary.observer | ConvertTo-Json -Compress)"
+            }
+            if ((Read-AppHealthEvidenceFile $observed) -cne "replacement") { throw "Observer blocked atomic evidence replacement." }
+            $reader = [IO.StreamReader]::new($handle)
+            try {
+                if ($reader.ReadToEnd() -cne "original") { throw "Held evidence handle did not preserve its original snapshot." }
+            } finally { $reader.Dispose() }
+            $boundary.snapshots_preserved = $true
+        } finally { $handle.Dispose() }
+    } finally {
+        $validation = Join-Path (Split-Path -Parent $PSScriptRoot) "out/validation"
+        New-Item -ItemType Directory -Force -Path $validation | Out-Null
+        $boundary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $validation "app-health-observer-boundary.json") -Encoding utf8
+    }
     [IO.File]::WriteAllText($observed, ("a" * 65536), [Text.UTF8Encoding]::new($false))
     if ((Read-AppHealthEvidenceFile $observed).Length -ne 65536) { throw "Evidence reader rejected its exact size limit." }
     [IO.File]::WriteAllBytes($observed, [byte[]]::new(65537))
@@ -127,6 +175,31 @@ try {
         if (-not $refused -and $result -ne $case.result) { throw "Incorrect normal/terminated process result." }
         if ($process.calls[0] -ne 123 -or ($process.calls.Count -gt 1 -and $process.calls[1] -ne 10000)) {
             throw "Process cleanup lost its bounded waits."
+        }
+    }
+    $powerShellImage = (Get-Process -Id $PID).Path
+    foreach ($case in @(
+        @{ command = "exit 23"; wait = 10000; normal = $true; exitCode = 23 },
+        @{ command = "Start-Sleep -Seconds 60"; wait = 50; normal = $false; exitCode = $null }
+    )) {
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($case.command))
+        $process = Start-Process -FilePath $powerShellImage -ArgumentList @("-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", $encoded) -PassThru
+        try {
+            $null = $process.Handle
+            $normal = Wait-AppHealthProcessExit $process $case.wait
+            if ($normal -ne $case.normal -or -not $process.HasExited) {
+                throw "Real fixture process exit was not confirmed with the expected timeout result."
+            }
+            if ($case.normal -and $process.ExitCode -ne $case.exitCode) {
+                throw "Real fixture process exit code was lost."
+            }
+        } finally {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill($true)
+                    if (-not $process.WaitForExit(10000)) { throw "Real fixture regression child termination is unconfirmed." }
+                }
+            } finally { $process.Dispose() }
         }
     }
     foreach ($setupExited in @($false, $true)) {

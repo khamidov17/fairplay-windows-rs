@@ -156,6 +156,8 @@ pub struct Deletion {
     delete_requested: Cell<bool>,
     delete_accepted: Cell<bool>,
     clear_only: bool,
+    clear_accepted: Cell<bool>,
+    clear_acknowledged: Cell<Option<bool>>,
     close_controller: RefCell<Option<CloseController>>,
     close_confirmed: Cell<bool>,
     deletion_acknowledged: Cell<bool>,
@@ -234,6 +236,8 @@ impl Deletion {
             delete_requested: Cell::new(false),
             delete_accepted: Cell::new(false),
             clear_only,
+            clear_accepted: Cell::new(false),
+            clear_acknowledged: Cell::new(None),
             close_controller: RefCell::new(Some(close_controller)),
             close_confirmed: Cell::new(false),
             deletion_acknowledged: Cell::new(false),
@@ -309,7 +313,15 @@ impl Deletion {
                 },
             )))
         };
-        if let Err(error) = clear {
+        deletion.finish_clear_request(clear);
+        deletion
+    }
+
+    fn finish_clear_request(&self, result: windows::core::Result<()>) {
+        if self.poll() {
+            return;
+        }
+        if let Err(error) = result {
             crate::diagnostics::write(
                 "webview",
                 &format!(
@@ -317,17 +329,28 @@ impl Deletion {
                     error.code().0 as u32
                 ),
             );
-            if deletion.clear_only {
-                deletion.complete_clear(false);
+            if self.clear_only {
+                self.finish(false);
             } else {
-                deletion.request_delete();
+                self.request_delete();
             }
+            return;
         }
-        deletion
+        self.clear_accepted.set(true);
+        if self.clear_only
+            && let Some(cleared) = self.clear_acknowledged.get()
+        {
+            self.complete_clear(cleared);
+        }
     }
 
     fn complete_clear(&self, cleared: bool) {
         if self.poll() {
+            return;
+        }
+        let cleared = self.clear_acknowledged.get().unwrap_or(cleared);
+        self.clear_acknowledged.set(Some(cleared));
+        if !self.clear_accepted.get() {
             return;
         }
         if !cleared {
@@ -454,11 +477,13 @@ impl Deletion {
         self.result.get().is_some()
     }
 
-    #[cfg(test)]
     pub(crate) fn diagnostic_state(&self) -> String {
         format!(
-            "result={:?},delete_requested={},accepted={},acknowledged={},closed={},expired={}",
+            "result={:?},clear_only={},clear_accepted={},clear_acknowledged={:?},delete_requested={},accepted={},acknowledged={},closed={},expired={}",
             self.result.get(),
+            self.clear_only,
+            self.clear_accepted.get(),
+            self.clear_acknowledged.get(),
             self.delete_requested.get(),
             self.delete_accepted.get(),
             self.deletion_acknowledged.get(),
@@ -471,11 +496,15 @@ impl Deletion {
         if self.result.get().is_none() && Instant::now() >= self.deadline {
             crate::diagnostics::write(
                 "webview",
-                if self.delete_requested.get() {
-                    "private profile deletion timed out waiting for Deleted acknowledgement"
-                } else {
-                    "private profile deletion timed out waiting for data clear completion"
-                },
+                &format!(
+                    "{}: {}",
+                    if self.delete_requested.get() {
+                        "private profile deletion timed out waiting for Deleted acknowledgement"
+                    } else {
+                        "private profile deletion timed out waiting for data clear completion"
+                    },
+                    self.diagnostic_state()
+                ),
             );
             self.finish(false);
         }
@@ -534,6 +563,8 @@ mod tests {
                 delete_requested: Cell::new(false),
                 delete_accepted: Cell::new(true),
                 clear_only: true,
+                clear_accepted: Cell::new(true),
+                clear_acknowledged: Cell::new(None),
                 close_controller: RefCell::new(Some(Box::new(move || {
                     closed_count.set(closed_count.get() + 1);
                     if closed {
@@ -557,6 +588,79 @@ mod tests {
             assert_eq!(calls.get(), 1);
             assert_eq!(closes.get(), 1);
             assert!(!deletion.delete_requested.get());
+            assert_eq!(
+                Ledger::open(root.path().to_owned()).unwrap().names(),
+                [NAME]
+            );
+            drop(deletion);
+            drop(ledger);
+            root.cleanup(true).unwrap();
+        }
+    }
+
+    #[test]
+    fn clear_only_waits_for_request_acceptance_and_keeps_first_callback_result() {
+        for (synchronous, accepted, cleared) in [
+            (true, true, true),
+            (true, false, true),
+            (true, true, false),
+            (false, true, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            let mut root = crate::profile::Profile::new().unwrap();
+            let ledger = Ledger::open(root.path().to_owned()).unwrap();
+            ledger.add(NAME).unwrap();
+            let calls = Rc::new(Cell::new(0));
+            let observed = calls.clone();
+            let closes = Rc::new(Cell::new(0));
+            let closed_count = closes.clone();
+            let deletion = Deletion {
+                profile: RefCell::new(None),
+                token: Cell::new(0),
+                name: NAME.into(),
+                ledger: ledger.clone(),
+                completion: RefCell::new(Some(Box::new(move |ok| {
+                    observed.set(observed.get() + 1);
+                    assert_eq!(ok, accepted && cleared);
+                }))),
+                result: Cell::new(None),
+                delete_requested: Cell::new(false),
+                delete_accepted: Cell::new(false),
+                clear_only: true,
+                clear_accepted: Cell::new(false),
+                clear_acknowledged: Cell::new(None),
+                close_controller: RefCell::new(Some(Box::new(move || {
+                    closed_count.set(closed_count.get() + 1);
+                    Ok(())
+                }))),
+                close_confirmed: Cell::new(false),
+                deletion_acknowledged: Cell::new(false),
+                deadline: Instant::now() + Duration::from_secs(10),
+            };
+            if synchronous {
+                deletion.complete_clear(cleared);
+                deletion.complete_clear(!cleared);
+                assert_eq!(calls.get(), 0);
+                assert_eq!(closes.get(), 0);
+                assert!(!deletion.finished());
+            }
+            deletion.finish_clear_request(if accepted {
+                Ok(())
+            } else {
+                Err(windows::Win32::Foundation::E_FAIL.into())
+            });
+            if !synchronous {
+                assert_eq!(deletion.finished(), !accepted);
+                assert_eq!(calls.get(), u32::from(!accepted));
+                deletion.complete_clear(cleared);
+            }
+            assert_eq!(deletion.result.get(), Some(accepted && cleared));
+            assert!(!deletion.delete_requested.get());
+            deletion.complete_clear(true);
+            deletion.finish_clear_request(Ok(()));
+            assert_eq!(calls.get(), 1);
+            assert_eq!(closes.get(), 1);
             assert_eq!(
                 Ledger::open(root.path().to_owned()).unwrap().names(),
                 [NAME]
@@ -593,6 +697,8 @@ mod tests {
                 delete_requested: Cell::new(false),
                 delete_accepted: Cell::new(true),
                 clear_only: true,
+                clear_accepted: Cell::new(true),
+                clear_acknowledged: Cell::new(None),
                 close_controller: RefCell::new(Some(Box::new(move || {
                     entered_close.set(true);
                     let deletion = reentered.borrow().upgrade().unwrap();
@@ -789,6 +895,8 @@ mod tests {
             delete_requested: Cell::new(false),
             delete_accepted: Cell::new(true),
             clear_only: false,
+            clear_accepted: Cell::new(true),
+            clear_acknowledged: Cell::new(None),
             close_controller: RefCell::new(None),
             close_confirmed: Cell::new(true),
             deletion_acknowledged: Cell::new(false),
@@ -836,6 +944,8 @@ mod tests {
                 delete_requested: Cell::new(requested),
                 delete_accepted: Cell::new(true),
                 clear_only: false,
+                clear_accepted: Cell::new(true),
+                clear_acknowledged: Cell::new(None),
                 close_controller: RefCell::new(None),
                 close_confirmed: Cell::new(true),
                 deletion_acknowledged: Cell::new(false),
@@ -888,6 +998,8 @@ mod tests {
                 delete_requested: Cell::new(false),
                 delete_accepted: Cell::new(false),
                 clear_only: false,
+                clear_accepted: Cell::new(true),
+                clear_acknowledged: Cell::new(None),
                 close_controller: RefCell::new(Some(Box::new(move || {
                     observed.set(observed.get() + 1);
                     Ok(())
@@ -953,6 +1065,8 @@ mod tests {
             delete_requested: Cell::new(true),
             delete_accepted: Cell::new(true),
             clear_only: false,
+            clear_accepted: Cell::new(true),
+            clear_acknowledged: Cell::new(None),
             close_controller: RefCell::new(None),
             close_confirmed: Cell::new(true),
             deletion_acknowledged: Cell::new(false),
@@ -997,6 +1111,8 @@ mod tests {
             delete_requested: Cell::new(true),
             delete_accepted: Cell::new(true),
             clear_only: false,
+            clear_accepted: Cell::new(true),
+            clear_acknowledged: Cell::new(None),
             close_controller: RefCell::new(None),
             close_confirmed: Cell::new(true),
             deletion_acknowledged: Cell::new(false),
@@ -1039,6 +1155,8 @@ mod tests {
                 delete_requested: Cell::new(true),
                 delete_accepted: Cell::new(true),
                 clear_only: false,
+                clear_accepted: Cell::new(true),
+                clear_acknowledged: Cell::new(None),
                 close_controller: RefCell::new(None),
                 close_confirmed: Cell::new(false),
                 deletion_acknowledged: Cell::new(false),
@@ -1094,6 +1212,8 @@ mod tests {
             delete_requested: Cell::new(true),
             delete_accepted: Cell::new(true),
             clear_only: false,
+            clear_accepted: Cell::new(true),
+            clear_acknowledged: Cell::new(None),
             close_controller: RefCell::new(Some(Box::new(move || {
                 observed.set(observed.get() + 1);
                 Ok(())
@@ -1135,6 +1255,8 @@ mod tests {
             delete_requested: Cell::new(false),
             delete_accepted: Cell::new(true),
             clear_only: false,
+            clear_accepted: Cell::new(true),
+            clear_acknowledged: Cell::new(None),
             close_controller: RefCell::new(None),
             close_confirmed: Cell::new(true),
             deletion_acknowledged: Cell::new(false),

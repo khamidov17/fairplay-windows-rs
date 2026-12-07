@@ -112,6 +112,7 @@ impl Context {
         let options: ICoreWebView2EnvironmentOptions =
             CoreWebView2EnvironmentOptions::default().into();
         let weak = Rc::downgrade(self);
+        let profile_path = HSTRING::from(self.profile.borrow().path().as_os_str());
         let result = (|| unsafe {
             options.SetAdditionalBrowserArguments(w!("--disable-features=Translate,TouchpadOverscrollHistoryNavigation --disable-background-networking"))?;
             options
@@ -119,7 +120,7 @@ impl Context {
                 .SetExclusiveUserDataFolderAccess(true)?;
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
-                &HSTRING::from(self.profile.borrow().path().as_os_str()),
+                &profile_path,
                 &options,
                 &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
                     move |status, environment| {

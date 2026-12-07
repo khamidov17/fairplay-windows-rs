@@ -2,6 +2,31 @@
 
 STATUS: IN PROGRESS
 
+## Round 25 checkpoint
+
+Inherited round-24 edits were preserved and externally checkpointed as `b8d8db1`. Four runtime slots covered shell cleanup, packaging/companion scopes, independent review, and coordinator integration. This team performed no Git mutations, remote-service calls, prohibited-directory reads or source-sibling writes.
+
+The supplied Windows report advanced to round-24 `b8d8db1`, checked December 7 at 15:57:56 CST: release package `47774477838` succeeds; native `47774477845` fails persistent navigation, profile clear/controller completion and hidden-screen Engine20. Hidden-screen now reports HRESULT `0x80070578` (invalid window handle); installed-App pre-build fixture fails File.Move overwrite with access denied. Fresh follow-up changes and diagnostics are implemented and independently reviewed; their Windows outcome is pending. Current round-25 Windows execution is not established.
+
+Implemented and independently reviewed:
+
+- Clear-only private cleanup requires both initiating COM request acceptance and first callback success, successful controller Close and original deadline. Native regressions cover synchronous/asynchronous ordering, failed initiation, repeated callbacks and retained ledger. Timeout logs now include bounded operation state; Delete acknowledgement requirements remain intact.
+- Native environment creation copies its profile path before COM, removing a reentrant RefCell borrow. Hidden-screen log evidence must occur after a fresh protected fixture boundary; stale completion cannot satisfy the diagnostic assertion. Engine20 cause remains unproven.
+- Packaging maps dev to Cargo's debug directory. Production assignment regression covers profile arguments and paths; real subprocess fixtures cover normal exit and bounded forced termination. PowerShell execution remains Windows-only.
+- Every Connect reference tab now has an independent strict sign-in scope. Confirmed redirects bind to admitted navigation IDs; own-site SourceChanged/completion and tab closure clear authority. Frames/documents share the scope, malformed/unrelated sources remain refused, and sign-in popups cannot bypass policy. Box keeps its path/host ceiling and gains only the source-backed recorded-chain Duo exception. Only exact OJ tabs get the HTTPS port-4431 service. Default exam/generic scopes retain their defaults. Blocked notices expose only the parsed host.
+- Real-server App fixtures now query the actual navigation policy for signed reference views, covering direct Duo refusal, confirmed Box chain admission, account settings refusal, scope reset, generic SAML redirects and unrelated-link refusal. Browser callbacks remain explicitly simulated.
+- Source refresh captures five Mac behavior files plus a later version-only Config.swift change to 0.9.3. The refreshed 943-path snapshot matches; source siblings remain untouched.
+- Fresh CI follow-up separates synchronous script completion from deliberately deferred popup creation, retaining all real popup/cleanup assertions. Precise controller/pane phase, HWND/thread and pending-navigation diagnostics expose unresolved native causes. The digest retains first-cause/parent evidence through cleanup noise.
+- Installed-App observer regression now tests the production Rust rename boundary with the reader held, old/new snapshot assertions and a negative sharing control; archived results distinguish actual native behavior without assuming the .NET failure cause. Windows execution remains required.
+
+Frozen validation: **1,469 host workspace tests pass, zero failed/ignored; host Clippy, Windows all-target check/Clippy with optional App driver and warnings denied, formatting and driver build pass.** Python tooling passes **74 cases**. Rebuilt real-server suites pass **771 assertions** over HTTP/verified HTTPS: 511 coordinator/managed and 130 actual-App per transport. Correct harness build enables `fp-harness/app-driver`; a stale-driver feature mistake was diagnosed and corrected before these final results. Native browser, PowerShell, hardware and SSO success are not inferred. Exact evidence and retained failures: `docs/validation-round-25.md`. Reviews: `docs/round-25-{shell,update,review}.md`.
+
+Component acceptance (not whole-app parity):
+
+- [x] Companion strict scope, opt-in Duo chain, isolated OJ origin, popup/source/resource and host-only notice policies: implemented, portable regressions pass, independent review completed.
+- [ ] Execute current profile clear/delete, hidden-screen diagnostic boundary and installed-App PowerShell/health regressions on Windows; obtain fresh green CI.
+- [ ] Complete genuine installed-App download/apply/recovery/rollback, physical lockdown/restoration/device/crash/relaunch, C# migration, institutional SSO/clipboard/Exit, current package size and comparable production host RAM. STATUS remains IN PROGRESS.
+
 ## Round 24 checkpoint
 
 Inherited round-23 edits were preserved and externally checkpointed as `e8c0f2c`. Four runtime slots covered shell cleanup, updater/installed-App acceptance, independent review/native input, and coordinator integration. This team performed no Git mutations, remote-service calls, prohibited-directory reads or source-sibling writes.
@@ -561,13 +586,13 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md` and uncommitted changes. Round-24 latest report covers round-23 `e8c0f2c`: package passes, native fails three shell cases and installed health build invocation. Require a run containing current round-24 changes before claiming native repairs or green CI. Coordinator owns commits and pushes.
-2. Read `docs/validation-round-24.md` and `docs/round-24-{shell,update,review}.md`. Use all four runtime slots, preserve checkpoint edits and check disk before builds.
-3. Verify current source against `docs/source-snapshot-round-24.tsv`; two server files changed externally this round. See `docs/source-refresh-round-24.md`. Preserve connector named-redemption compatibility and optional site-declared discovery restrictions.
-4. Execute installer held `exam-update.gate` inventory and setup regressions. Never release the gate to make inventory pass. Execute exact-marker native mouse tests; arbitrary WM_MOUSEMOVE payload is not identity, and successful SendInput alone never proves callback health.
-5. Execute live cleanup-controller clear/delete, failed Close, overlap/orphan retry, cancellation, expiry and acknowledgement regressions. Clear-only never retires the ledger; Delete needs actual acknowledgement. Inspect new native environment/controller HRESULT/process evidence for persistent navigation and browser shutdown.
-6. Hidden-screen selftest now writes a dedicated protected log after admission and flushes before signalling readiness; inspect its HRESULT and bounded CI log tails if Engine20 remains. Do not broadly enable handle inheritance or weaken hidden-desktop checks.
-7. Execute `installed_app_health` and PowerShell evidence-sharing/process-cleanup cases. It uses a genuine fixture-configured release App through its production supervisor but only seeds Swapped health; actual download/swap/recovery/rollback remains required.
-8. Complete physical lockdown/device/crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Rebuild/measure final configured download and comparable production RAM. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and current Windows CI pass.
+1. Read `ci/LAST-RUN.md` and uncommitted changes. Latest supplied report covers round-24 `b8d8db1`: package passes; native fails persistent navigation, deferred-popup fixture, invalid-window hidden-screen and observer replacement fixture. Require round-25 execution before claiming repairs or native success. Coordinator owns commits/pushes.
+2. Read `docs/validation-round-25.md` and `docs/round-25-{shell,update,review}.md`; use all four runtime slots and check disk before builds. Build the actual App driver explicitly with `tools/cargo.sh build --profile dev -p fp-harness --features app-driver --bins`; enabling the App library feature alone can leave a stale driver binary.
+3. Verify sources against `docs/source-snapshot-round-25.tsv`. Five Mac behavior files and a later version-only Config.swift changed externally; `docs/source-refresh-round-25.md` records their effect.
+4. Execute current profile clear/delete/request-acceptance/close/reentry/expiry tests. Delete still requires actual Deleted acknowledgement; never retire ledger on mere Delete HRESULT or clear-only success. Inspect bounded native operation/HRESULT/process evidence if orphan cleanup still fails.
+5. Execute hidden-screen selftest and its fresh diagnostic-boundary regression; use retained protected log HRESULTs to diagnose Engine20. Do not broaden inherited handles or weaken desktop admission/readiness.
+6. Execute installed_app_health, dev/release/dist packaging argument/path fixtures and real-process cleanup regressions. Genuine installed-App download/swap/recovery/rollback remains open beyond seeded health.
+7. Execute reference-tab SAML/Box/Duo/OJ flows in real WebView2, including navigation-method/source attribution, popup refusal, source reset during loading and host-only notices. Portable policy/App-driver tests simulate callbacks and do not prove institutional SSO.
+8. Complete physical lockdown/device/crash/relaunch, C# migration and SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Measure final configured download and comparable production host RAM. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and current Windows CI pass.
 
-Suggested checkpoint groups: live private clear and native browser diagnostics; native mouse matching; installed-App observer and cleanup authority; source refresh and connector compatibility coverage; validation/handoff.
+Suggested checkpoint groups: private clear request acceptance and native diagnostics; packaging dev output and process tests; companion scope/source parity and signed-reference App fixtures; validation/handoff.

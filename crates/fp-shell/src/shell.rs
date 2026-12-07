@@ -668,11 +668,14 @@ impl Shell {
                                 let rc: Rc<dyn PaneSink> = shell.clone();
                                 Rc::downgrade(&rc)
                             };
+                            let phase = Cell::new("controller completion");
                             let created = match controller {
                                 Some(controller) => {
                                     crate::pane::initialize_controller(&controller, || {
                                         status?;
+                                        phase.set("controller visibility");
                                         controller.SetIsVisible(false)?;
+                                        phase.set("pane initialization");
                                         Pane::create(
                                             id,
                                             spec.params,
@@ -685,6 +688,9 @@ impl Shell {
                                 }
                                 None => Err(status.err().unwrap_or_else(|| Error::from(E_POINTER))),
                             };
+                            if let Err(error) = &created {
+                                report_controller_failure(parent, phase.get(), error);
+                            }
                             done(&shell, created);
                             Ok(())
                         },
@@ -693,6 +699,7 @@ impl Shell {
             }
         })();
         if let Err(error) = started {
+            report_controller_failure(parent, "controller request", &error);
             let callback = if requested.get() {
                 self.take_controller_completion(&slot)
             } else {
@@ -976,8 +983,12 @@ impl Shell {
                             shell.start_nav.borrow_mut().arm();
                             let _ = pane.navigate_to_string(pages::START_HTML);
                         } else if let Some(url) = url
-                            && pane.navigate(&url).is_err()
+                            && let Err(error) = pane.navigate(&url)
                         {
+                            crate::diagnostics::write("webview", &format!(
+                                "Browser initial navigation failed: view={} key={} HRESULT 0x{:08x}",
+                                view.brain_id, view.key, error.code().0 as u32
+                            ));
                             shell.application_event(fp_app::api::Event::ViewFailed {
                                 view: view.brain_id,
                                 reason: "browser navigation failed".into(),
@@ -3600,6 +3611,25 @@ impl Shell {
             _ => None,
         }
     }
+}
+
+fn report_controller_failure(parent: HWND, phase: &str, error: &Error) {
+    let mut process = 0;
+    let thread = unsafe { GetWindowThreadProcessId(parent, Some(&mut process)) };
+    let valid = unsafe { IsWindow(Some(parent)).as_bool() };
+    crate::diagnostics::write(
+        "webview",
+        &format!(
+            "Browser controller failed: phase={} HRESULT 0x{:08x} parent_valid={} parent_thread={} parent_process={} current_thread={} desktop={}",
+            phase,
+            error.code().0 as u32,
+            valid,
+            thread,
+            process,
+            unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
+            fp_lockdown::win::exam_desktop::current_thread_desktop_name()
+        ),
+    );
 }
 
 thread_local! {

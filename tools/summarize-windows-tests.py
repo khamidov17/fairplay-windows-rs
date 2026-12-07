@@ -23,10 +23,10 @@ def summarize(log):
         if line.startswith("test result:") or line == "failures:":
             active = None
         if active is not None and line:
-            for marker in ("private profile ", "FairPlay failed at ", "WebView2 shutdown exceeded ", "Screen-check engine failed:"):
+            for marker in ("private profile ", "FairPlay failed at ", "WebView2 shutdown exceeded ", "Screen-check engine failed:", "Browser pane creation failed:", "Browser controller failed:", "Browser pane initialization failed:", "Browser initial navigation failed:"):
                 if marker in line:
                     active[4].append(line[line.index(marker):][:220])
-                    active[4] = active[4][-3:]
+                    active[4] = active[4][:2] + active[4][-2:] if len(active[4]) > 4 else active[4]
                     break
             if "panicked at" in line and not active[3]:
                 active[2].clear()

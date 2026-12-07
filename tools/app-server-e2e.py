@@ -343,6 +343,32 @@ class AppFixture(managed.ManagedFixture):
         self.check("site-declared App attempt starts without a teacher switch and locks", first["status"] == 201 and first["body"]["deadline"] == end and locked["locked"] and locked["owner"] == "Some(Connect)")
         print("REFERENCE EVIDENCE " + json.dumps({"allowed": first["body"].get("allowed"), "views": [{"id": v["id"], "kind": v["kind"], "ready": v["ready"]} for v in locked["views"]], "references": sorted(reference_sources(locked)), "opens": [c for c in locked["commands"] if c["kind"] == "open"]}), flush=True)
         self.check("signed allowed websites open separate App reference views", {"https://docs.python.org/", "https://duke.app.box.com/"}.issubset(reference_sources(locked)))
+        references = {target: view for view, target in locked["navigation_targets"].items()}
+        box = references["https://duke.app.box.com/"]
+        docs = references["https://docs.python.org/"]
+        box_url = "https://duke.app.box.com/"
+        idp = "https://shib.oit.duke.edu/idp"
+        duo = "https://api-appfixture.duosecurity.com/auth"
+
+        def navigate(view, target, source, nav_id, **fields):
+            return self.driver.call("navigation", view=view, url=target, source=source, nav_id=nav_id, **fields)["navigation_allowed"]
+
+        self.check("signed Box reference refuses a direct Duo script jump", not navigate(box, duo, box_url, 801))
+        self.check("signed Box reference starts its own navigation", navigate(box, box_url, box_url, 802))
+        self.check("signed Box reference confirms an IdP redirect on the same navigation", navigate(box, idp, box_url, 802, redirected=True))
+        self.driver.call("navigation-completed", view=box, url=idp, source=box_url, nav_id=802)
+        self.check("confirmed Box IdP chain may hand over to Duo by script", navigate(box, duo, idp, 803))
+        self.check("confirmed Box chain still rejects account settings", not navigate(box, "https://account.box.com/account", idp, 804))
+        self.check("Box reference returns to its own site", navigate(box, box_url, duo, 805))
+        self.driver.call("navigation-completed", view=box, url=box_url, source=duo, nav_id=805)
+        self.check("returning to Box retires prior chain authority", not navigate(box, duo, idp, 806))
+        docs_url = "https://docs.python.org/"
+        saml = "https://saml.reference-fixture.test/login"
+        self.check("ordinary reference does not inherit Box Duo jump permission", not navigate(docs, duo, docs_url, 807))
+        self.check("ordinary reference starts an allowed navigation", navigate(docs, docs_url, docs_url, 808))
+        self.check("ordinary reference accepts confirmed SAML redirect", navigate(docs, saml, docs_url, 808, redirected=True))
+        self.driver.call("navigation-completed", view=docs, url=saml, source=docs_url, nav_id=808)
+        self.check("ordinary reference still refuses unconfirmed third-party links", not navigate(docs, "https://outside.reference-fixture.test/", saml, 809, navigation_kind="link", user_initiated=True))
         session = redeem(locked)
         self.check("site-declared connector records App attempt progress", self.site_call("progress", session)[0] == 200)
         progressed = self.driver.call("tick", millis=6000)

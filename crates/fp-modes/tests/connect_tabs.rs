@@ -129,3 +129,35 @@ fn mac_default_signin_companions_never_consume_tabs_and_box_always_uses_app_host
     assert_eq!(tabs[0].start.as_str(), "https://duke.app.box.com/");
     assert!(tabs[0].owns(&url("https://duke.box.com/s/test")));
 }
+
+#[test]
+fn companion_scopes_restrict_duke_exceptions_to_box_and_exact_oj() {
+    let make = |entry: &str| Spec {
+        entry: entry.into(),
+        start: url(&format!("https://{}/", entry.trim_start_matches("*."))),
+    };
+    let generic = make("docs.python.org").sign_in_scope().unwrap();
+    let wildcard = make("*.oj.dukekunshan.edu.cn").sign_in_scope().unwrap();
+    let oj = make("oj.dukekunshan.edu.cn").sign_in_scope().unwrap();
+    let bx = make("duke.app.box.com").sign_in_scope().unwrap();
+    for raw in [
+        "https://shib.oit.duke.edu/idp",
+        "https://tenant.duosecurity.com/",
+    ] {
+        assert!(!generic.site().is_declared(&url(raw)));
+        assert!(!wildcard.site().is_declared(&url(raw)));
+        assert!(oj.site().is_declared(&url(raw)));
+        assert!(bx.site().is_declared(&url(raw)));
+    }
+    let auth = url("https://oj.dukekunshan.edu.cn:4431/auth");
+    assert!(oj.site().is_declared(&auth));
+    assert!(!wildcard.site().is_declared(&auth));
+    assert!(!bx.site().is_declared(&auth));
+    assert!(bx.site().is_exam(&url("https://duke.box.com/s/123")));
+    assert!(bx.site().is_exam(&url("https://duke.app.box.com/s/123")));
+    assert!(!make("duke.app.box.com").scoped_rule_allows(
+        &url("https://account.box.com/account"),
+        Some(&url("https://duke.app.box.com/")),
+        true
+    ));
+}

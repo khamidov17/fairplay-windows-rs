@@ -13,6 +13,65 @@ impl Spec {
     pub fn is_box(&self) -> bool {
         bx::is_box_page(self.start.as_str())
     }
+    pub fn sign_in_scope(&self) -> Option<scope::SignInScope> {
+        let entries = if self.is_box() {
+            bx::SIGN_IN_EXACT
+                .iter()
+                .chain(bx::ASSET_EXACT.iter())
+                .map(|host| (*host).to_owned())
+                .chain(
+                    bx::SIGN_IN_SUBDOMAINS_OF
+                        .iter()
+                        .chain(bx::TAB_ASSET_SUBDOMAINS_OF.iter())
+                        .map(|host| format!("*.{host}")),
+                )
+                .collect::<Vec<_>>()
+        } else if self.entry == duke::AUTH_HOST {
+            vec![duke::SSO_HOST.to_owned(), format!("*.{}", duke::DUO_SUFFIX)]
+        } else {
+            Vec::new()
+        };
+        let site_entries = if self.is_box() {
+            bx::APP_HOSTS
+                .iter()
+                .map(|host| (*host).to_owned())
+                .collect::<Vec<_>>()
+        } else {
+            vec![self.entry.clone()]
+        };
+        let mut site = scope::ExamSiteScope::new(self.start.clone(), &entries)?
+            .with_site_entries(&site_entries);
+        if self.is_box() {
+            site = site.with_duo_jumps_from_chain();
+        } else if self.entry == duke::AUTH_HOST {
+            let auth =
+                Url::parse(&format!("https://{}:{}/", duke::AUTH_HOST, duke::AUTH_PORT)).ok()?;
+            site = site.with_extra_https_origins(&[auth]);
+        }
+        Some(scope::SignInScope::new(site))
+    }
+    pub fn scoped_rule_allows(
+        &self,
+        target: &Url,
+        current: Option<&Url>,
+        main_frame: bool,
+    ) -> bool {
+        if self.entry == duke::AUTH_HOST
+            && target.host_str() == Some(duke::AUTH_HOST)
+            && target.port_or_known_default() != Some(443)
+        {
+            return duke::allows_chain(target.as_str());
+        }
+        if !self.is_box() {
+            return true;
+        }
+        bx::is_box_page(target.as_str())
+            || if main_frame {
+                bx::allows_top_level(target.as_str(), current.map(Url::as_str))
+            } else {
+                bx::allows_subresource(target.as_str())
+            }
+    }
     pub fn label(&self) -> String {
         if self.is_box() {
             "Box".into()

@@ -222,140 +222,175 @@ impl Pane {
         environment: &ICoreWebView2Environment,
         policy: Box<dyn PanePolicy>,
     ) -> Result<Rc<Pane>> {
-        let webview = unsafe { controller.CoreWebView2()? };
-        let profile = unsafe { webview.cast::<ICoreWebView2_13>()?.Profile()? };
-        let mut profile_name = PWSTR::null();
-        unsafe { profile.ProfileName(&mut profile_name)? };
-        let profile_name = take_pwstr(profile_name);
-        let pane = Rc::new(Pane {
-            id,
-            view: spec.view,
-            controller: RefCell::new(Some(controller.clone())),
-            close_result: Cell::new(None),
-            assets: RefCell::new(None),
-            #[cfg(test)]
-            profile,
-            profile_name,
-            data_cleared: Cell::new(false),
-            webview: RefCell::new(Some(webview.clone())),
-            policy: RefCell::new(policy),
-            main_uri: RefCell::new(None),
-            origins: RefCell::new(BTreeSet::new()),
-            script_pending: Cell::new(0),
-            scripts_ready: RefCell::new(None),
-            navigation_generation: Cell::new(0),
-            pending_navigation: RefCell::new(None),
-            pending_kind: Cell::new(NavKind::NewDocument),
-            parked: Cell::new(false),
-            parked_process_exited: Cell::new(false),
-            blank_pending: Cell::new(false),
-            blank_id: Cell::new(0),
-            sink,
-            self_ref: RefCell::new(Weak::new()),
-        });
-        *pane.self_ref.borrow_mut() = Rc::downgrade(&pane);
-        unsafe {
-            controller
-                .cast::<ICoreWebView2Controller4>()?
-                .SetAllowExternalDrop(false)?;
-            let settings = webview.Settings()?;
-            settings.SetAreDevToolsEnabled(false)?;
-            settings.SetAreDefaultContextMenusEnabled(false)?;
-            settings.SetAreHostObjectsAllowed(false)?;
-            settings.SetIsStatusBarEnabled(false)?;
-            settings.SetIsZoomControlEnabled(false)?;
-            settings.SetAreDefaultScriptDialogsEnabled(true)?;
-            settings.SetIsScriptEnabled(true)?;
-            settings.SetIsWebMessageEnabled(spec.messages)?;
-            settings
-                .cast::<ICoreWebView2Settings3>()?
-                .SetAreBrowserAcceleratorKeysEnabled(false)?;
-            let settings4 = settings.cast::<ICoreWebView2Settings4>()?;
-            settings4.SetIsPasswordAutosaveEnabled(false)?;
-            settings4.SetIsGeneralAutofillEnabled(false)?;
-            let settings7 = settings.cast::<ICoreWebView2Settings7>()?;
-            settings7.SetIsSwipeNavigationEnabled(false)?;
-            settings7.SetHiddenPdfToolbarItems(
-                COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT
-                    | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE
-                    | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE_AS,
-            )?;
-            let settings2 = settings.cast::<ICoreWebView2Settings2>()?;
-            let mut agent = PWSTR::null();
-            settings2.UserAgent(&mut agent)?;
-            let agent = take_pwstr(agent);
-            settings2.SetUserAgent(&HSTRING::from(format!(
-                "{agent} FairPlay/{} FairPlay-Windows",
-                fp_app::config::APP_VERSION
-            )))?;
-        }
-        pane.register(&webview, environment, spec.filter)?;
-        let mut scripts = crate::application::pane_document_scripts(
-            pane.policy.borrow().as_ref(),
-            spec.block_clipboard,
-        );
-        let asset_origin = pane.policy.borrow().asset_origin().map(str::to_owned);
-        if let Some(origin) = asset_origin {
-            let weak = Rc::downgrade(&pane);
-            let server = crate::asset_server::AssetServer::register(
-                &webview,
-                environment,
-                Rc::new(move |kind, detail| {
-                    if let Some(pane) = weak.upgrade() {
-                        pane.emit(PaneEvent::Asset {
-                            kind: kind.into(),
-                            detail: detail.into(),
-                        });
-                    }
-                }),
-            )?;
-            if let Some(script) = server.script(&origin) {
-                scripts.push(script);
-            }
-            *pane.assets.borrow_mut() = Some(server);
-        }
-        pane.script_pending.set(scripts.len());
-        for script in scripts {
-            let weak = Rc::downgrade(&pane);
+        let phase = Cell::new("core interface");
+        let created: Result<Rc<Pane>> = (|| {
+            let webview = unsafe { controller.CoreWebView2()? };
+            phase.set("profile interface");
+            let profile = unsafe { webview.cast::<ICoreWebView2_13>()?.Profile()? };
+            let mut profile_name = PWSTR::null();
+            unsafe { profile.ProfileName(&mut profile_name)? };
+            let profile_name = take_pwstr(profile_name);
+            let pane = Rc::new(Pane {
+                id,
+                view: spec.view,
+                controller: RefCell::new(Some(controller.clone())),
+                close_result: Cell::new(None),
+                assets: RefCell::new(None),
+                #[cfg(test)]
+                profile,
+                profile_name,
+                data_cleared: Cell::new(false),
+                webview: RefCell::new(Some(webview.clone())),
+                policy: RefCell::new(policy),
+                main_uri: RefCell::new(None),
+                origins: RefCell::new(BTreeSet::new()),
+                script_pending: Cell::new(0),
+                scripts_ready: RefCell::new(None),
+                navigation_generation: Cell::new(0),
+                pending_navigation: RefCell::new(None),
+                pending_kind: Cell::new(NavKind::NewDocument),
+                parked: Cell::new(false),
+                parked_process_exited: Cell::new(false),
+                blank_pending: Cell::new(false),
+                blank_id: Cell::new(0),
+                sink,
+                self_ref: RefCell::new(Weak::new()),
+            });
+            *pane.self_ref.borrow_mut() = Rc::downgrade(&pane);
             unsafe {
-                webview.AddScriptToExecuteOnDocumentCreated(
-                    &HSTRING::from(script),
-                    &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
-                        move |result, _| {
-                            let Some(pane) = weak.upgrade() else {
-                                return Ok(());
-                            };
-                            if result.is_err() {
-                                pane.pending_navigation.borrow_mut().take();
-                                let ready = pane.scripts_ready.borrow_mut().take();
-                                if let Some(ready) = ready {
-                                    ready(result);
-                                }
-                                pane.emit(PaneEvent::Failed);
-                                let _ = pane.close();
-                                return Ok(());
-                            }
-                            pane.script_pending
-                                .set(pane.script_pending.get().saturating_sub(1));
-                            if pane.script_pending.get() == 0 {
-                                let ready = pane.scripts_ready.borrow_mut().take();
-                                if let Some(ready) = ready {
-                                    ready(Ok(()));
-                                }
-                                let navigation = pane.pending_navigation.borrow_mut().take();
-                                if let Some(url) = navigation
-                                    && pane.navigate(&url).is_err()
-                                {
-                                    pane.emit(PaneEvent::Failed);
-                                }
-                            }
-                            Ok(())
-                        },
-                    )),
+                phase.set("external drop policy");
+                controller
+                    .cast::<ICoreWebView2Controller4>()?
+                    .SetAllowExternalDrop(false)?;
+                phase.set("browser settings");
+                let settings = webview.Settings()?;
+                settings.SetAreDevToolsEnabled(false)?;
+                settings.SetAreDefaultContextMenusEnabled(false)?;
+                settings.SetAreHostObjectsAllowed(false)?;
+                settings.SetIsStatusBarEnabled(false)?;
+                settings.SetIsZoomControlEnabled(false)?;
+                settings.SetAreDefaultScriptDialogsEnabled(true)?;
+                settings.SetIsScriptEnabled(true)?;
+                settings.SetIsWebMessageEnabled(spec.messages)?;
+                settings
+                    .cast::<ICoreWebView2Settings3>()?
+                    .SetAreBrowserAcceleratorKeysEnabled(false)?;
+                let settings4 = settings.cast::<ICoreWebView2Settings4>()?;
+                settings4.SetIsPasswordAutosaveEnabled(false)?;
+                settings4.SetIsGeneralAutofillEnabled(false)?;
+                let settings7 = settings.cast::<ICoreWebView2Settings7>()?;
+                settings7.SetIsSwipeNavigationEnabled(false)?;
+                settings7.SetHiddenPdfToolbarItems(
+                    COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT
+                        | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE
+                        | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE_AS,
                 )?;
+                let settings2 = settings.cast::<ICoreWebView2Settings2>()?;
+                let mut agent = PWSTR::null();
+                settings2.UserAgent(&mut agent)?;
+                let agent = take_pwstr(agent);
+                settings2.SetUserAgent(&HSTRING::from(format!(
+                    "{agent} FairPlay/{} FairPlay-Windows",
+                    fp_app::config::APP_VERSION
+                )))?;
             }
+            phase.set("event registration");
+            pane.register(&webview, environment, spec.filter)?;
+            phase.set("asset registration");
+            let mut scripts = crate::application::pane_document_scripts(
+                pane.policy.borrow().as_ref(),
+                spec.block_clipboard,
+            );
+            let asset_origin = pane.policy.borrow().asset_origin().map(str::to_owned);
+            if let Some(origin) = asset_origin {
+                let weak = Rc::downgrade(&pane);
+                let server = crate::asset_server::AssetServer::register(
+                    &webview,
+                    environment,
+                    Rc::new(move |kind, detail| {
+                        if let Some(pane) = weak.upgrade() {
+                            pane.emit(PaneEvent::Asset {
+                                kind: kind.into(),
+                                detail: detail.into(),
+                            });
+                        }
+                    }),
+                )?;
+                if let Some(script) = server.script(&origin) {
+                    scripts.push(script);
+                }
+                *pane.assets.borrow_mut() = Some(server);
+            }
+            phase.set("document script registration");
+            pane.script_pending.set(scripts.len());
+            for script in scripts {
+                let weak = Rc::downgrade(&pane);
+                unsafe {
+                    webview.AddScriptToExecuteOnDocumentCreated(
+                        &HSTRING::from(script),
+                        &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                            move |result, _| {
+                                let Some(pane) = weak.upgrade() else {
+                                    return Ok(());
+                                };
+                                if result.is_err() {
+                                    pane.pending_navigation.borrow_mut().take();
+                                    let ready = pane.scripts_ready.borrow_mut().take();
+                                    if let Some(ready) = ready {
+                                        ready(result);
+                                    }
+                                    pane.emit(PaneEvent::Failed);
+                                    let _ = pane.close();
+                                    return Ok(());
+                                }
+                                pane.script_pending
+                                    .set(pane.script_pending.get().saturating_sub(1));
+                                if pane.script_pending.get() == 0 {
+                                    let ready = pane.scripts_ready.borrow_mut().take();
+                                    if let Some(ready) = ready {
+                                        ready(Ok(()));
+                                    }
+                                    let navigation = pane.pending_navigation.borrow_mut().take();
+                                    if let Some(url) = navigation
+                                        && pane.navigate(&url).is_err()
+                                    {
+                                        pane.emit(PaneEvent::Failed);
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )),
+                    )?;
+                }
+            }
+            Ok(pane)
+        })();
+        if let Err(error) = &created {
+            crate::diagnostics::write(
+                "webview",
+                &format!(
+                    "Browser pane initialization failed: phase={} view={} pane={} HRESULT 0x{:08x}",
+                    phase.get(),
+                    spec.view,
+                    id,
+                    error.code().0 as u32
+                ),
+            );
         }
-        Ok(pane)
+        created
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diagnostic_state(&self) -> String {
+        format!(
+            "script_pending={} pending_navigation={} closed={:?} parked={} generation={} main_uri={}",
+            self.script_pending.get(),
+            self.pending_navigation.borrow().is_some(),
+            self.close_result.get().map(|result| result.is_ok()),
+            self.parked.get(),
+            self.navigation_generation.get(),
+            self.main_uri.borrow().is_some()
+        )
     }
 
     fn emit(&self, event: PaneEvent) {

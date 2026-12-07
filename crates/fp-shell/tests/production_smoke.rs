@@ -151,23 +151,76 @@ fn screen_selftest_refuses_the_default_desktop_before_reading_production_configu
 #[test]
 fn screen_selftest_renders_real_webview_on_hidden_desktop_and_cleans_its_profile() {
     let before = input_desktop_name();
+    let store = fp_windows::diagnostic_log::LogStore::new(
+        fp_app::win::data_dir()
+            .unwrap()
+            .join("logs")
+            .join("screen-check"),
+    );
+    let run = unsafe { windows::Win32::System::Com::CoCreateGuid() }.unwrap();
+    let marker = format!(
+        "screen-check fixture boundary {}",
+        format!("{run:?}").replace('-', " ")
+    );
+    assert_eq!(fp_core::diagnostics::redact(&marker), marker);
+    store
+        .append(&fp_core::diagnostics::line("check", &marker, false, 0).unwrap())
+        .unwrap();
     let (ok, detail) = fp_lockdown::win::exam_desktop::self_test(
         env!("CARGO_BIN_EXE_fairplay"),
         Duration::from_secs(45),
     );
-    let evidence = fp_app::win::data_dir()
-        .and_then(|directory| {
-            fp_windows::diagnostic_log::LogStore::new(directory.join("logs").join("screen-check"))
-                .recent(24)
-        })
-        .map(|lines| lines.join("\n"))
-        .unwrap_or_else(|error| format!("screen-check diagnostics unavailable: {error}"));
+    let lines = store
+        .recent(1000)
+        .unwrap_or_else(|error| vec![format!("screen-check diagnostics unavailable: {error}")]);
+    let evidence = lines
+        .iter()
+        .rev()
+        .take(24)
+        .rev()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(ok, "{detail}\n{evidence}");
     assert!(
-        evidence.contains("screen-check completed result=0"),
-        "screen-check did not retain its completion diagnostic: {evidence}"
+        screen_check_completed_after(&lines, &marker),
+        "screen-check did not retain this run's completion diagnostic: {evidence}"
     );
     assert_eq!(input_desktop_name(), before);
+}
+
+fn screen_check_completed_after(lines: &[String], marker: &str) -> bool {
+    lines
+        .iter()
+        .position(|line| line.ends_with(marker))
+        .is_some_and(|boundary| {
+            lines[boundary + 1..]
+                .iter()
+                .any(|line| line.ends_with("[check] screen-check completed result=0"))
+        })
+}
+
+#[test]
+fn screen_check_evidence_requires_completion_after_this_fixture_boundary() {
+    let marker = "screen-check fixture boundary current";
+    let completed = "stamp [check] screen-check completed result=0".to_owned();
+    let boundary = format!("stamp [check] {marker}");
+    assert!(!screen_check_completed_after(
+        std::slice::from_ref(&completed),
+        marker
+    ));
+    assert!(!screen_check_completed_after(
+        &[completed.clone(), boundary.clone()],
+        marker
+    ));
+    assert!(!screen_check_completed_after(
+        &[
+            boundary.clone(),
+            "stamp [check] screen-check completed result=20".into()
+        ],
+        marker
+    ));
+    assert!(screen_check_completed_after(&[boundary, completed], marker));
 }
 
 fn input_desktop_name() -> String {

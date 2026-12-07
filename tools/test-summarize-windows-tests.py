@@ -140,6 +140,22 @@ test result: FAILED. 0 passed; 1 failed
         self.assertIn("Timed out: profile wipe", capped)
         self.assertNotIn("browser progress", summary)
 
+    def test_first_pane_failure_survives_later_cleanup_diagnostics(self):
+        log = "Running tests/production_smoke.rs\n---- hidden_screen stdout ----\n"
+        log += "Browser pane initialization failed: phase=external drop policy HRESULT 0x80070578\n"
+        log += "Browser controller failed: phase=pane initialization HRESULT 0x80070578 parent_valid=true\n"
+        for index in range(12):
+            log += f"private profile cleanup failed stage={index}\n"
+        log += "thread panicked at production_smoke.rs:165:5:\nengine failed\n"
+        result = module.summarize(log)
+        native = [line for line in result.splitlines() if line.startswith("Native:")]
+        self.assertEqual(len(native), 4)
+        self.assertIn("HRESULT 0x80070578", native[0])
+        self.assertIn("parent_valid=true", native[1])
+        self.assertIn("stage=11", native[-1])
+        self.assertNotIn("stage=0", "\n".join(native))
+        self.assertTrue(all(len(line) <= 300 for line in native))
+
     def test_native_diagnostics_still_fit_full_coordinator_tail(self):
         log = ""
         for target in range(8):

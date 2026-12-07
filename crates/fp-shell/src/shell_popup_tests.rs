@@ -364,7 +364,10 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     );
     next.set(52);
     assert_eq!(
-        evaluate(&wipe_pane, "window.open('/wipe-child'); true"),
+        evaluate(
+            &wipe_pane,
+            "setTimeout(() => window.open('/wipe-child'), 0); true"
+        ),
         true
     );
     pump_until("deferred popup before all-data wipe", || {
@@ -534,7 +537,13 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
         ),
         true
     );
-    assert_eq!(evaluate(&parent_pane, "window.open('/child'); true"), true);
+    assert_eq!(
+        evaluate(
+            &parent_pane,
+            "setTimeout(() => window.open('/child'), 0); true"
+        ),
+        true
+    );
     pump_until("deferred child request", || {
         shell.pending_popups.borrow().contains_key(&42)
     });
@@ -561,7 +570,13 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     assert_eq!(evidence["stored"], "stored");
     assert_eq!(evidence["parent"], "Popup fixture");
     next.set(44);
-    assert_eq!(evaluate(&parent_pane, "window.open('/parked'); true"), true);
+    assert_eq!(
+        evaluate(
+            &parent_pane,
+            "setTimeout(() => window.open('/parked'), 0); true"
+        ),
+        true
+    );
     pump_until("deferred request before parking", || {
         shell.pending_popups.borrow().contains_key(&44)
     });
@@ -589,7 +604,10 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     );
     next.set(43);
     assert_eq!(
-        evaluate(&parent_pane, "window.open('/cancelled'); true"),
+        evaluate(
+            &parent_pane,
+            "setTimeout(() => window.open('/cancelled'), 0); true"
+        ),
         true
     );
     pump_until("second deferred request", || {
@@ -1584,6 +1602,7 @@ fn browser_fixture_state(shell: &Shell, view: u32) -> String {
     let native = context.map(|context| context.diagnostic());
     let view = shell.view_by_brain(view);
     let pane = view.as_ref().and_then(|view| view.main_pane());
+    let state = pane.as_ref().map(|pane| pane.diagnostic_state());
     let core = pane.as_ref().and_then(|pane| pane.core());
     let identity = core.as_ref().map(|core| unsafe {
         let mut url = windows::core::PWSTR::null();
@@ -1593,7 +1612,7 @@ fn browser_fixture_state(shell: &Shell, view: u32) -> String {
         (source, title)
     });
     format!(
-        "stage={} result={} pending={} view={} pane={} identity={identity:?} native={native:?}",
+        "stage={} result={} pending={} view={} pane={} state={state:?} identity={identity:?} native={native:?}",
         shell.stage.get(),
         shell.result.get(),
         shell.pending_controllers.get(),

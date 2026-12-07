@@ -960,6 +960,17 @@ fn reference_signin_never_treats_non_web_or_invalid_source_as_blank() {
             ),
             "{source}"
         );
+        if let Query::Navigation(mut info) = navigation {
+            info.kind = fp_core::connect::scope::NavigationKind::Other;
+            info.user_initiated = false;
+            assert!(
+                matches!(
+                    rig.app.query(reference, &Query::Navigation(info)),
+                    Answer::Nav(NavDecision::Block { .. })
+                ),
+                "{source}"
+            );
+        }
         assert_eq!(
             rig.app.query(
                 reference,
@@ -1095,4 +1106,377 @@ fn retained_exam_events_cannot_restore_connect_controls_after_signed_release() {
     assert!(rig.saw(
         |command| matches!(command, UiCommand::CloseView { view, wipe: true } if *view == main)
     ));
+}
+
+fn running_companion(entry: &str) -> (Rig, ViewId, ViewId) {
+    let (mut rig, main, _) = running(PAGE);
+    let allowed = vec![entry.to_owned()];
+    let clock = rig.clock.clone();
+    rig.net.when("/state", move |request| {
+        let now = clock.server_ms() / 1000;
+        let nonce = request_nonce(request);
+        let proof = sign(TEST_KEY.as_bytes(), &StateMessage {
+            attempt_id: ATTEMPT, state: ExamState::Started, reason: None,
+            deadline: NOW + 3600, server_time: now, nonce: &nonce, allowed: &allowed,
+        }.message());
+        reply(200, json!({"attempt_id":ATTEMPT,"nonce":nonce,"state":"started","deadline":NOW+3600,"server_time":now,"allowed":allowed,"proofs":[proof]}))
+    });
+    rig.advance(Duration::from_secs(6), 1);
+    let tab = reference_view(&rig, main);
+    rig.send(Event::ViewReady { view: tab });
+    (rig, main, tab)
+}
+
+fn companion_nav(
+    rig: &mut Rig,
+    view: ViewId,
+    id: u64,
+    target: &str,
+    source: &str,
+    kind: fp_core::connect::scope::NavigationKind,
+    request: (&str, bool),
+) -> bool {
+    let (method, redirected) = request;
+    matches!(
+        rig.app.query(
+            view,
+            &Query::Navigation(NavInfo {
+                kind,
+                view,
+                nav_id: id,
+                url: target.into(),
+                source: source.into(),
+                user_initiated: kind == fp_core::connect::scope::NavigationKind::Link,
+                redirected,
+                method: method.into(),
+                open_tabs: 2,
+            })
+        ),
+        Answer::Nav(NavDecision::Allow)
+    )
+}
+
+#[test]
+fn box_companion_duo_requires_a_chain_and_return_to_either_box_origin_clears_it() {
+    use fp_core::connect::scope::NavigationKind::*;
+    let (mut rig, _, tab) = running_companion("duke.box.com");
+    let bx = "https://duke.app.box.com/";
+    let idp = "https://shib.oit.duke.edu/idp";
+    let duo = "https://api-a.duosecurity.com/auth";
+    for source in [bx, idp] {
+        assert!(!companion_nav(
+            &mut rig,
+            tab,
+            500,
+            duo,
+            source,
+            Other,
+            ("GET", false)
+        ));
+    }
+    assert!(companion_nav(
+        &mut rig,
+        tab,
+        501,
+        idp,
+        bx,
+        Other,
+        ("GET", false)
+    ));
+    assert!(!companion_nav(
+        &mut rig,
+        tab,
+        502,
+        duo,
+        idp,
+        Other,
+        ("GET", false)
+    ));
+    assert!(companion_nav(
+        &mut rig,
+        tab,
+        503,
+        idp,
+        bx,
+        Form,
+        ("POST", false)
+    ));
+    assert!(companion_nav(
+        &mut rig,
+        tab,
+        504,
+        duo,
+        idp,
+        Other,
+        ("GET", false)
+    ));
+    assert_eq!(
+        rig.app.query(
+            tab,
+            &Query::Resource {
+                method: Some("GET".into()),
+                url: duo.into(),
+                source: idp.into(),
+                kind: ResourceKind::Document
+            }
+        ),
+        Answer::Allow(true)
+    );
+    for target in [idp, duo] {
+        rig.take();
+        assert_eq!(
+            rig.app.query(
+                tab,
+                &Query::NewWindow {
+                    url: target.into(),
+                    source: bx.into(),
+                    user_initiated: true
+                }
+            ),
+            Answer::NewWindow(NewWindowDecision::Refuse)
+        );
+        assert!(
+            !rig.take()
+                .iter()
+                .any(|c| matches!(c, UiCommand::Navigate { .. }))
+        );
+    }
+    let returned = "https://duke.box.com/s/123";
+    assert!(companion_nav(
+        &mut rig,
+        tab,
+        505,
+        returned,
+        duo,
+        Other,
+        ("GET", false)
+    ));
+    rig.send(Event::NavigationCompleted {
+        view: tab,
+        nav_id: 505,
+        ok: true,
+        url: returned.into(),
+        http_status: Some(200),
+    });
+    assert!(!companion_nav(
+        &mut rig,
+        tab,
+        506,
+        duo,
+        idp,
+        Other,
+        ("GET", false)
+    ));
+    assert!(!companion_nav(
+        &mut rig,
+        tab,
+        507,
+        "https://account.box.com/account",
+        returned,
+        Other,
+        ("GET", false)
+    ));
+}
+
+#[test]
+fn generic_companion_tracks_confirmed_redirects_and_never_borrows_other_tab_authority() {
+    use fp_core::connect::scope::NavigationKind::*;
+    let (mut rig, main, tab) = running_companion("docs.python.org");
+    let site = "https://docs.python.org/";
+    let idp = "https://unlisted-idp.example/saml";
+    assert!(!companion_nav(
+        &mut rig,
+        tab,
+        600,
+        "https://login.live.com/",
+        "https://accounts.google.com/",
+        Link,
+        ("GET", false)
+    ));
+    assert!(!companion_nav(
+        &mut rig,
+        tab,
+        601,
+        idp,
+        site,
+        Other,
+        ("GET", true)
+    ));
+    assert!(companion_nav(
+        &mut rig,
+        tab,
+        602,
+        site,
+        "",
+        Other,
+        ("GET", false)
+    ));
+    assert!(!companion_nav(
+        &mut rig,
+        tab,
+        602,
+        idp,
+        site,
+        Other,
+        ("GET", false)
+    ));
+    assert!(companion_nav(
+        &mut rig,
+        tab,
+        602,
+        idp,
+        site,
+        Other,
+        ("GET", true)
+    ));
+    assert_eq!(
+        rig.app.query(
+            tab,
+            &Query::Resource {
+                method: Some("GET".into()),
+                url: idp.into(),
+                source: site.into(),
+                kind: ResourceKind::Document
+            }
+        ),
+        Answer::Allow(true)
+    );
+    assert_eq!(
+        rig.app.query(
+            tab,
+            &Query::FrameNavigation {
+                url: idp.into(),
+                source: site.into()
+            }
+        ),
+        Answer::Allow(true)
+    );
+    assert!(!companion_nav(
+        &mut rig,
+        main,
+        603,
+        idp,
+        PAGE,
+        Other,
+        ("GET", false)
+    ));
+    assert!(companion_nav(
+        &mut rig,
+        tab,
+        604,
+        "https://accounts.google.com/",
+        idp,
+        Link,
+        ("GET", false)
+    ));
+    rig.send(Event::NavigationCompleted {
+        view: tab,
+        nav_id: 602,
+        ok: false,
+        url: idp.into(),
+        http_status: None,
+    });
+    assert!(!companion_nav(
+        &mut rig,
+        tab,
+        602,
+        "https://other-idp.example/",
+        site,
+        Other,
+        ("GET", true)
+    ));
+    assert!(companion_nav(
+        &mut rig,
+        tab,
+        605,
+        site,
+        idp,
+        Other,
+        ("GET", false)
+    ));
+    rig.send(Event::SourceChanged {
+        view: tab,
+        url: site.into(),
+    });
+    assert_eq!(
+        rig.app.query(
+            tab,
+            &Query::Resource {
+                method: Some("GET".into()),
+                url: idp.into(),
+                source: site.into(),
+                kind: ResourceKind::Document
+            }
+        ),
+        Answer::Allow(false)
+    );
+    rig.send(Event::NavigationCompleted {
+        view: tab,
+        nav_id: 605,
+        ok: true,
+        url: site.into(),
+        http_status: Some(200),
+    });
+    assert_eq!(
+        rig.app.query(
+            tab,
+            &Query::Resource {
+                method: Some("GET".into()),
+                url: idp.into(),
+                source: site.into(),
+                kind: ResourceKind::Document
+            }
+        ),
+        Answer::Allow(false)
+    );
+    rig.send(Event::ViewCloseRequested { view: tab });
+    assert!(!companion_nav(
+        &mut rig,
+        tab,
+        606,
+        site,
+        site,
+        Other,
+        ("GET", false)
+    ));
+}
+
+#[test]
+fn companion_block_notice_names_only_the_host_for_navigation_and_popup() {
+    let (mut rig, _, tab) = running_companion("docs.python.org");
+    let target = "https://blocked.example/private-answer?token=secret#student";
+    let source = "https://docs.python.org/";
+    let expected = "This website is not allowed during this exam: blocked.example";
+    let query = Query::Navigation(NavInfo {
+        kind: fp_core::connect::scope::NavigationKind::Other,
+        view: tab,
+        nav_id: 700,
+        url: target.into(),
+        source: source.into(),
+        user_initiated: false,
+        redirected: false,
+        method: "GET".into(),
+        open_tabs: 2,
+    });
+    assert_eq!(
+        rig.app.query(tab, &query),
+        Answer::Nav(NavDecision::Block {
+            notice: expected.into()
+        })
+    );
+    rig.take();
+    assert_eq!(
+        rig.app.query(
+            tab,
+            &Query::NewWindow {
+                url: target.into(),
+                source: source.into(),
+                user_initiated: true
+            }
+        ),
+        Answer::NewWindow(NewWindowDecision::Refuse)
+    );
+    rig.pump();
+    assert!(rig.saw(|c| matches!(c, UiCommand::Notice { text, error: true } if text == expected)));
+    assert!(!rig.saw(|c| matches!(c, UiCommand::Navigate { .. })));
 }

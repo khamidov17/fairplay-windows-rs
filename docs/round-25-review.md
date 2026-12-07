@@ -1,0 +1,51 @@
+# Round 25 independent review
+
+The startup CI report covers checkpoint `e8c0f2c`: release candidate `47771712573` succeeds and native validation `47771712487` fails, checked December 7 at 15:37:24 CST. It predates the round-24 hidden-screen diagnostic route and profile cleanup ordering changes. No current native repair is established.
+
+## Hidden-screen startup and diagnostics
+
+Read the self-test admission, isolated desktop launch, process containment, COM initialization, ephemeral profile, environment creation, rendering readiness, teardown, and diagnostic route. Read the C# self-test baseline without modifying it. The Rust check requires successful rendering and bounded lifecycle/profile cleanup before signalling readiness. The parent retains its job, confirms process shutdown, and never switches input to the test desktop. The child rejects invalid arguments, wrong desktop and nonpending signal before opening diagnostic storage. The logger remains separate from the normal App logger, bounded and protected. Its completion flush precedes SetEvent because the parent can terminate the job immediately afterward. No broad handle inheritance or weaker browser/cleanup acceptance was introduced.
+
+The existing report provides only Engine20, which covers multiple operations. It does not identify a failing HRESULT or stage. The new diagnostic route must execute on Windows before assigning a causal fix. In particular, absent local text-service initialization in the self-test is not proof that it causes the failure; no speculative text-services or Chromium flags were introduced.
+
+The smoke fixture's positive log assertion currently accepts any completion in the recent shared log tail. Actual self-test success still requires the live readiness signal, so stale logs do not turn a failed engine into a passing self-test. However, a historical success could conceal failure to persist this run's diagnostic completion. Fresh-run evidence correlation is a test improvement, not an established runtime bug.
+
+## Native university-browser context reentrancy
+
+`Context::environment` previously constructed the profile path inline in the COM creation call, keeping its immutable `RefCell<Profile>` borrow alive through that external call. A reentrant completion or message dispatch reaching profile release could conflict with that borrow. The path is now copied into an owned `HSTRING` before calling COM. This preserves the exact path and all creation/error/lifecycle behavior while removing the cross-COM borrow. This is a narrow lifetime correction, not a claimed explanation of the old Windows failure. Whole-workspace checks are performed by the coordinator; no separate Cargo invocation or Windows execution was performed by this workstream.
+
+No Git mutations, remote calls, prohibited-directory reads or source-sibling writes were performed.
+
+## Fresh diagnostic evidence regression
+
+The native screen-check fixture now writes a unique GUID-derived boundary through the existing protected diagnostic store before launching the child. The marker is split into short groups and explicitly checked against production redaction, preventing diagnostic sanitization from invalidating correlation. Success requires a completion line after that exact boundary; wall-clock ordering is not used. Reads remain capped by the store's 256-KiB file limit and 1,000-line limit, with only 24 recent lines included in failure messages. Missing/rotated-away evidence refuses the diagnostic assertion. A regression rejects a historical success, missing boundary and a failed completion, while accepting a fresh successful completion. This strengthens diagnostic evidence only; live readiness and native cleanup requirements remain unchanged. Windows execution is pending.
+
+## Packaging and cleanup reviews
+
+Reviewed the round-25 `build.ps1` correction mapping Cargo's `dev` profile to its actual `debug` output directory, preserving release and named dist paths. The test evaluates the actual production assignment and retains native argv boundary checks for all three profiles. The added real PowerShell child cases exercise ordinary exit with exact status and forced termination after a bounded timeout; retained handles, exit confirmation and finally cleanup are preserved. No blocker found. PowerShell execution remains required on Windows.
+
+Reviewed the shell owner's clear-only acceptance gate and six-case synchronous/asynchronous regression. A completion callback cannot authorize success before ClearBrowsingDataAll itself returns success. A failing request after a synchronous successful callback retains the ledger and completes false. Duplicate callbacks retain the first result. Completion still requires successful controller closure and the original deadline; cancellation/reentry cannot overwrite a settled result. Delete-mode behavior retains its separate accepted Delete and actual Deleted acknowledgement gates. Timeout diagnostics add bounded state fields without changing authority or deadlines. No blocker found; all native fixtures await Windows execution.
+
+## Signed reference scope and real-server driver review
+
+Reviewed the new explicit navigation query/completion commands in the feature-gated actual-App driver. Input parsing preserves view/navigation identity, source, method, redirect provenance and navigation kind; the query calls the actual App policy, while navigation completion remains an explicitly injected browser event. Existing snapshots identify storage and effects as simulated. The Python driver's reference identities remain numeric because they come from decoded command values, not JSON map keys.
+
+Reviewed the added real-server scenario: the signed attempt's allowed origins create the reference views; Box refuses a direct Duo jump, accepts the same-navigation IdP redirect, permits the subsequent opted-in chain jump, refuses account settings and retires chain authority after return. An ordinary reference has its own SAML redirect scope and does not inherit Box's chain exception. These assertions establish real-server signed configuration plus App state/policy behavior with simulated browser callbacks; they do not prove native WebView2 provenance or institutional SSO.
+
+Reviewed the core scope additions against read-only Swift `SignInScope.swift`. The optional Duo chain jump matches the source's kind, source-chain/form, different-target, sixteen-scope-origin cap, visited-host and redirect-host rules. The exception is off by default and opted into by Box reference construction. Explicit site aliases and extra HTTPS origins preserve scheme, credential and port restrictions. Swift does not apply `maxScopeHosts` globally to confirmed redirects or the strict form branch, so leaving those existing paths unchanged is source parity rather than a missing global-cap fix. No blocker found in the reviewed core or driver changes; execution evidence belongs to the coordinator.
+
+## Fresh round-24 Windows evidence
+
+The coordinator report advanced to `b8d8db1`: release candidate `47774477838` succeeds, native `47774477845` fails, checked December 7 at 15:57:56 CST. The new protected diagnostic route worked: hidden-screen creation now identifies HRESULT `0x80070578` (invalid window handle) for start-view pane creation. The aggregate error still covered controller request, callback status, visibility and all pane initialization, so it did not establish that the application had destroyed the parent HWND.
+
+Read the native window creation/lifetime, thread-local weak routing, pending-controller ownership, controller initialization and cleanup, message dispatch and desktop launcher. No confirmed early HWND destruction was found. No speculative show-window, desktop-switch, browser flag, drop-policy bypass or extended timeout was introduced.
+
+New bounded failure diagnostics distinguish controller request, callback completion, controller visibility and pane initialization. They retain parent IsWindow, owner thread/process, current thread and current desktop, without recording URLs or user content. Pane initialization reports its failing phase (core/profile interface, drop policy, browser settings, event registration, asset registration or script registration). Initial navigation now records its HRESULT instead of emitting only a generic App event. The test-only pane snapshot exposes script/pending/closed/parked/generation state for the persistent-navigation fixture. These are diagnostic changes pending current Windows execution, not a claimed Engine20 repair.
+
+Reviewed the coordinator's failure-digest retention change: it keeps the first native cause plus the last three native diagnostics within existing output bounds, preventing cleanup messages from evicting the initial HRESULT. The regression checks that exact case. Requested the new precise controller/pane/navigation markers be included in the digest.
+
+## Final observer-boundary and digest review
+
+Reviewed the fresh-CI observer regression replacement and tiny `app-health-rename-probe.rs`. The probe calls the same Rust `std::fs::rename` replacement boundary used by `fp-update::fsutil::write_atomic`, instead of substituting .NET File.Move. The negative control retains a reader without delete sharing and requires failure with both files unchanged. The positive control retains the actual production observer FileStream across replacement, verifies the replacement path contains new bytes and the original held handle still reads old bytes. File attributes, Rust/PowerShell versions, raw OS error and snapshot success are written in `finally` to the existing `app-health*` artifact path. No production sharing or atomic-write policy changed. No blocker found; the cause of the prior .NET access-denied result and current native probe outcome remain unproven.
+
+The final digest refinement retains the first **two** and last **two** native diagnostics, superseding the earlier first-one/last-three description. This preserves the pane initialization phase and controller HWND/thread context together before generic errors and cleanup noise. All three new controller/pane/navigation markers are included. Existing per-line and total-output bounds remain. No blocker found in this refinement.

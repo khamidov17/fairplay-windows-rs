@@ -1,5 +1,5 @@
 use super::*;
-use fp_core::connect::scope::NavigationKind;
+use fp_core::connect::scope::{NavigationAction, NavigationKind, SignInScope, Verdict};
 use fp_modes::connect_tabs::{self, Spec};
 use std::collections::BTreeSet;
 
@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 pub(super) struct Tabs {
     wanted: Vec<Spec>,
     views: BTreeMap<ViewId, Spec>,
+    scopes: BTreeMap<ViewId, SignInScope>,
     opened: BTreeSet<String>,
     titles: BTreeMap<ViewId, String>,
     active: Option<ViewId>,
@@ -115,6 +116,11 @@ impl App {
             return;
         };
         let view = self.open_view(ViewKind::ConnectExam, ProfileKind::SharedPrivate { owner });
+        let Some(scope) = spec.sign_in_scope() else {
+            self.close_view(view, false);
+            return;
+        };
+        self.connect.tabs.scopes.insert(view, scope);
         self.connect.tabs.views.insert(view, spec);
         self.connect.tabs.loading.insert(view);
         self.view_command(
@@ -158,6 +164,7 @@ impl App {
         if self.connect.tabs.views.remove(&view).is_none() {
             return;
         }
+        self.connect.tabs.scopes.remove(&view);
         self.connect.tabs.titles.remove(&view);
         self.connect.tabs.loading.remove(&view);
         self.close_view(view, false);
@@ -263,11 +270,30 @@ impl App {
                 self.connect.tabs.loading.insert(*view);
                 self.connect_toolbar(self.connect.status_text.clone());
             }
-            Event::NavigationCompleted { view, .. } => {
+            Event::NavigationCompleted {
+                view,
+                nav_id,
+                url,
+                ok,
+                ..
+            } => {
+                if let Some(scope) = self.connect.tabs.scopes.get_mut(view) {
+                    if *ok && let Some(url) = web_url(url) {
+                        scope.did_commit(&url, Some(*nav_id));
+                    }
+                    scope.did_end(*nav_id);
+                }
                 self.connect.tabs.loading.remove(view);
                 self.connect_toolbar(self.connect.status_text.clone());
             }
-            Event::SourceChanged { .. } => self.connect_toolbar(self.connect.status_text.clone()),
+            Event::SourceChanged { view, url } => {
+                if let Some(scope) = self.connect.tabs.scopes.get_mut(view)
+                    && let Some(url) = web_url(url)
+                {
+                    scope.did_commit(&url, None);
+                }
+                self.connect_toolbar(self.connect.status_text.clone());
+            }
             Event::Toolbar(ToolbarAction::Stop) if self.connect_owns_lock() => {
                 if let Some(view) = self.connect.tabs.active.or(self.connect.view) {
                     self.connect.tabs.loading.remove(&view);
@@ -361,6 +387,67 @@ impl App {
         }
         false
     }
+    fn connect_scoped_tab_frame(
+        &self,
+        view: ViewId,
+        spec: &Spec,
+        target: &Url,
+        source: Option<&Url>,
+    ) -> bool {
+        matches!(target.scheme(), "blob" | "data")
+            || matches!(target.as_str(), "about:blank" | "about:srcdoc")
+            || self.connect.tabs.scopes.get(&view).is_some_and(|scope| {
+                scope.response_allowed(target, None)
+                    && (scope.site().is_exam(target)
+                        || source.is_none_or(|source| {
+                            source.as_str() == "about:blank" || scope.response_allowed(source, None)
+                        }))
+            }) && spec.scoped_rule_allows(target, source, false)
+    }
+    fn connect_scoped_tab_navigation(
+        &mut self,
+        view: ViewId,
+        query: &Query,
+        target: &Url,
+        source: Option<&Url>,
+    ) -> bool {
+        let Some(scope) = self.connect.tabs.scopes.get_mut(&view) else {
+            return false;
+        };
+        let Query::Navigation(info) = query else {
+            return scope.site().is_exam(target);
+        };
+        if !scope.site().is_exam(target)
+            && source.is_some_and(|source| {
+                source.as_str() != "about:blank" && !scope.response_allowed(source, None)
+            })
+        {
+            return false;
+        }
+        let verdict = scope.decide(&NavigationAction {
+            url: target,
+            main_frame: true,
+            kind: info.kind,
+            navigation_id: info.redirected.then_some(info.nav_id),
+            source,
+            source_origin: source.map(Url::origin),
+            method: &info.method,
+        });
+        match verdict {
+            Verdict::Allow => {
+                if !info.redirected {
+                    scope.note_first_request(info.nav_id, target);
+                    scope.did_start(info.nav_id);
+                }
+                true
+            }
+            Verdict::AllowPending if info.redirected => {
+                scope.did_redirect(info.nav_id);
+                true
+            }
+            _ => false,
+        }
+    }
     pub(super) fn connect_tabs_query(&mut self, view: ViewId, query: &Query) -> Option<Answer> {
         if !self.connect_owns_lock()
             || !(self.connect.view == Some(view) || self.connect.tabs.views.contains_key(&view))
@@ -383,49 +470,58 @@ impl App {
         } else {
             None
         };
-        let (target, redirected, link, popup) =
-            match query {
-                Query::Navigation(info) => (
-                    web_url(&info.url),
-                    info.redirected,
-                    info.user_initiated
-                        && !info.redirected
-                        && info.kind == NavigationKind::Link
-                        && info.method.eq_ignore_ascii_case("GET"),
-                    false,
-                ),
-                Query::NewWindow {
-                    url,
-                    user_initiated,
-                    ..
-                } => (web_url(url), false, *user_initiated, true),
-                Query::FrameNavigation { url, .. } => {
-                    return tab.map(|spec| {
-                        Answer::Allow(Url::parse(url).is_ok_and(|target| {
-                            spec.allows_frame(&target, reference_current.as_ref())
-                        }))
-                    });
-                }
-                Query::Resource { url, kind, .. } => {
-                    return tab.map(|spec| {
-                        Answer::Allow(Url::parse(url).is_ok_and(|target| {
-                            if *kind == ResourceKind::Subresource {
-                                matches!(target.scheme(), "https" | "blob" | "data")
-                                    && target.username().is_empty()
-                                    && target.password().is_none()
-                            } else {
-                                spec.allows_frame(&target, reference_current.as_ref())
-                            }
-                        }))
-                    });
-                }
-                _ => return tab.map(|_| Answer::deny(query)),
-            };
+        let (target, link, popup) = match query {
+            Query::Navigation(info) => (
+                web_url(&info.url),
+                info.user_initiated
+                    && !info.redirected
+                    && info.kind == NavigationKind::Link
+                    && info.method.eq_ignore_ascii_case("GET"),
+                false,
+            ),
+            Query::NewWindow {
+                url,
+                user_initiated,
+                ..
+            } => (web_url(url), *user_initiated, true),
+            Query::FrameNavigation { url, .. } => {
+                return tab.map(|spec| {
+                    Answer::Allow(Url::parse(url).is_ok_and(|target| {
+                        self.connect_scoped_tab_frame(
+                            view,
+                            &spec,
+                            &target,
+                            reference_current.as_ref(),
+                        )
+                    }))
+                });
+            }
+            Query::Resource { url, kind, .. } => {
+                return tab.map(|spec| {
+                    Answer::Allow(Url::parse(url).is_ok_and(|target| {
+                        if *kind == ResourceKind::Subresource {
+                            matches!(target.scheme(), "https" | "blob" | "data")
+                                && target.username().is_empty()
+                                && target.password().is_none()
+                        } else {
+                            self.connect_scoped_tab_frame(
+                                view,
+                                &spec,
+                                &target,
+                                reference_current.as_ref(),
+                            )
+                        }
+                    }))
+                });
+            }
+            _ => return tab.map(|_| Answer::deny(query)),
+        };
         let Some(target) = target else {
             return Some(Answer::deny(query));
         };
         if let Some(spec) = &tab
-            && spec.allows_page(&target, reference_current.as_ref(), redirected)
+            && spec.scoped_rule_allows(&target, reference_current.as_ref(), true)
+            && self.connect_scoped_tab_navigation(view, query, &target, reference_current.as_ref())
         {
             self.connect_mark_loading(view);
             self.connect_toolbar(self.connect.status_text.clone());
@@ -456,6 +552,17 @@ impl App {
             self.connect_open_tab(owner, target, true);
             return Some(Answer::deny(query));
         }
-        tab.map(|_| Answer::deny(query))
+        if tab.is_some() {
+            let notice = target.host_str().map_or_else(
+                || "This website is not allowed during this exam.".to_owned(),
+                |host| format!("This website is not allowed during this exam: {host}"),
+            );
+            if popup {
+                self.notice(notice, true);
+                return Some(Answer::deny(query));
+            }
+            return Some(Answer::Nav(NavDecision::Block { notice }));
+        }
+        None
     }
 }

@@ -98,7 +98,7 @@ if ($ShellPackage -eq "fp-shell" -and $ShellBin -eq "fairplay" -and [string]::Is
 }
 $assetManifestHash = if ($AssetsDir) { Assert-AssetPack $AssetsDir } else { "" }
 
-$release = Join-Path (Join-Path $metadata.target_directory $Target) $(if ($BuildProfile -eq "release") { "release" } else { $BuildProfile })
+$release = Join-Path (Join-Path $metadata.target_directory $Target) $(if ($BuildProfile -eq "dev") { "debug" } else { $BuildProfile })
 $configured = $ShellPackage -eq "fp-shell" -and ($env:FAIRPLAY_BUILD_JSON -or $env:FAIRPLAY_APP_KEY)
 if ($SkipBuild -and $configured) { throw "Configured packages must rebuild the shell against the actual watchdog hash; omit -SkipBuild." }
 $oldVersion = $env:FAIRPLAY_VERSION

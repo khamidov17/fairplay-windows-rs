@@ -17,6 +17,7 @@ pub const SIGN_IN_DEFAULTS: &[&str] = &[
 ];
 pub const REDIRECT_ONLY: &[&str] = &["*.okta.com", "*.instructure.com"];
 pub const MAX_FORM_HOSTS: usize = 3;
+pub const MAX_SCOPE_HOSTS: usize = 16;
 
 pub fn is_duo_api_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
@@ -33,6 +34,9 @@ pub fn is_duo_api_host(host: &str) -> bool {
 pub struct ExamSiteScope {
     exam_url: Url,
     allowed: Vec<String>,
+    site_entries: Vec<String>,
+    duo_jumps_from_chain: bool,
+    extra_https_origins: Vec<url::Origin>,
 }
 
 impl ExamSiteScope {
@@ -41,7 +45,28 @@ impl ExamSiteScope {
         Some(Self {
             exam_url,
             allowed: allowed::parse(allowed),
+            site_entries: Vec::new(),
+            duo_jumps_from_chain: false,
+            extra_https_origins: Vec::new(),
         })
+    }
+    pub fn with_site_entries(mut self, entries: &[String]) -> Self {
+        self.site_entries = allowed::parse(entries);
+        self
+    }
+    pub fn with_extra_https_origins(mut self, urls: &[Url]) -> Self {
+        self.extra_https_origins = urls
+            .iter()
+            .filter(|url| {
+                url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+            })
+            .map(Url::origin)
+            .collect();
+        self
+    }
+    pub fn with_duo_jumps_from_chain(mut self) -> Self {
+        self.duo_jumps_from_chain = true;
+        self
     }
     pub fn update(&mut self, allowed: &[String]) {
         self.allowed = allowed::parse(allowed);
@@ -66,6 +91,9 @@ impl ExamSiteScope {
         }
     }
     pub fn is_exam(&self, url: &Url) -> bool {
+        if url.scheme() == "https" && allowed::frame_allowed(url, &self.site_entries) {
+            return true;
+        }
         if !self.scheme_ok(url)
             || url.scheme() != self.exam_url.scheme()
             || url.port_or_known_default() != self.exam_url.port_or_known_default()
@@ -98,7 +126,9 @@ impl ExamSiteScope {
     }
     pub fn is_declared(&self, url: &Url) -> bool {
         self.scheme_ok(url)
-            && (self.is_duo_frame(url) || allowed::frame_allowed(url, &self.entries()))
+            && (self.is_duo_frame(url)
+                || self.extra_https_origins.contains(&url.origin())
+                || allowed::frame_allowed(url, &self.entries()))
     }
     pub fn is_redirect_only(&self, url: &Url) -> bool {
         if self.is_duo_frame(url) {
@@ -252,6 +282,25 @@ impl SignInScope {
         let from_form = source.as_ref().is_some_and(|s| self.form_hosts.contains(s));
         let side_ok = self.in_scope(action.url)
             || (self.site.is_declared(action.url) && !self.site.is_redirect_only(action.url));
+        let jump_kind = matches!(action.kind, NavigationKind::Other | NavigationKind::Link)
+            || action.kind == NavigationKind::Form && action.method.eq_ignore_ascii_case("POST");
+        if jump_kind
+            && self.site.duo_jumps_from_chain
+            && self.site.is_duo_frame(action.url)
+            && (from_chain || from_form)
+            && self.scope.len() < MAX_SCOPE_HOSTS
+            && let Some(target) = target.as_ref()
+            && source.as_ref() != Some(target)
+        {
+            self.scope.insert(target.clone());
+            if !from_form {
+                self.redirect_hosts.insert(target.clone());
+            }
+            if let Some(host) = action.url.host_str() {
+                self.visited_hosts.insert(host.to_owned());
+            }
+            return Verdict::Allow;
+        }
         match action.kind {
             NavigationKind::Link => {
                 let allowed = if target.is_some() && target == source {

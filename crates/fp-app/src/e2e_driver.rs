@@ -1,7 +1,8 @@
-use crate::api::{Event, ToolbarAction, UiCommand};
+use crate::api::{Answer, Event, NavDecision, NavInfo, Query, ToolbarAction, UiCommand};
 use crate::config::AppConfig;
 use crate::ports::{LockHost, NetFailure};
 use crate::testkit::{MemState, MemStores, Rig};
+use fp_core::connect::scope::NavigationKind;
 use fp_core::http::{ApiRequest, ApiResponse, Method};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -90,6 +91,33 @@ fn field<'a>(value: &'a Value, name: &str) -> io::Result<&'a str> {
         .ok_or_else(|| io::Error::other("missing driver field"))
 }
 
+fn navigation_info(input: &Value) -> io::Result<NavInfo> {
+    let kind = match input["navigation_kind"].as_str().unwrap_or("other") {
+        "link" => NavigationKind::Link,
+        "form" => NavigationKind::Form,
+        "other" => NavigationKind::Other,
+        "reload" => NavigationKind::Reload,
+        "back-forward" => NavigationKind::BackForward,
+        _ => return Err(io::Error::other("invalid navigation kind")),
+    };
+    Ok(NavInfo {
+        kind,
+        view: input["view"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| io::Error::other("invalid navigation view"))?,
+        nav_id: input["nav_id"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other("invalid navigation identity"))?,
+        url: field(input, "url")?.to_owned(),
+        source: field(input, "source")?.to_owned(),
+        user_initiated: input["user_initiated"].as_bool().unwrap_or(false),
+        redirected: input["redirected"].as_bool().unwrap_or(false),
+        method: input["method"].as_str().unwrap_or("GET").to_owned(),
+        open_tabs: 1,
+    })
+}
+
 fn snapshot(rig: &mut Rig) -> Value {
     let mut commands = Vec::new();
     let mut messages = Vec::new();
@@ -149,6 +177,7 @@ pub fn run() -> io::Result<()> {
     let mut rig: Option<Rig> = None;
     while let Some(input) = read_json()? {
         let command = field(&input, "command")?;
+        let mut navigation_allowed = None;
         if command == "init" {
             let config = json!({"ServerUrl":LOGICAL_SERVER,"AppKey":field(&input,"key")?,"Pins":["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="],"RequireSignedVerdicts":true,"NativeExitPublicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","NativeLockSigningPublicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","WatchdogSha256":"0".repeat(64)}).to_string();
             let config = Arc::new(
@@ -197,6 +226,25 @@ pub fn run() -> io::Result<()> {
                         view,
                         source: source.to_owned(),
                         json: input["message"].to_string(),
+                    });
+                }
+                "navigation" => {
+                    let info = navigation_info(&input)?;
+                    let view = info.view;
+                    navigation_allowed = Some(matches!(
+                        rig.app.query(view, &Query::Navigation(info)),
+                        Answer::Nav(NavDecision::Allow)
+                    ));
+                    rig.pump();
+                }
+                "navigation-completed" => {
+                    let info = navigation_info(&input)?;
+                    rig.send(Event::NavigationCompleted {
+                        view: info.view,
+                        nav_id: info.nav_id,
+                        ok: input["ok"].as_bool().unwrap_or(true),
+                        url: info.url,
+                        http_status: Some(200),
                     });
                 }
                 "site-open" => rig.send(Event::Toolbar(ToolbarAction::Address(
@@ -286,7 +334,38 @@ pub fn run() -> io::Result<()> {
             }
             rig.ready_views();
         }
-        write_json(&snapshot(rig))?;
+        let mut result = snapshot(rig);
+        if let Some(allowed) = navigation_allowed {
+            result["navigation_allowed"] = json!(allowed);
+        }
+        write_json(&result)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_fixture_preserves_identity_source_method_and_provenance() {
+        let input = json!({"view":7,"nav_id":19,"url":"https://api-a.duosecurity.com/auth","source":"https://shib.oit.duke.edu/idp","navigation_kind":"form","method":"POST","redirected":true,"user_initiated":true});
+        let info = navigation_info(&input).unwrap();
+        assert_eq!((info.view, info.nav_id), (7, 19));
+        assert_eq!(info.source, "https://shib.oit.duke.edu/idp");
+        assert_eq!(info.url, "https://api-a.duosecurity.com/auth");
+        assert_eq!(info.kind, NavigationKind::Form);
+        assert_eq!(info.method, "POST");
+        assert!(info.redirected && info.user_initiated);
+        for (field, value) in [
+            ("view", json!(u64::MAX)),
+            ("nav_id", json!(-1)),
+            ("source", Value::Null),
+            ("navigation_kind", json!("invalid")),
+        ] {
+            let mut bad = input.clone();
+            bad[field] = value;
+            assert!(navigation_info(&bad).is_err());
+        }
+    }
 }

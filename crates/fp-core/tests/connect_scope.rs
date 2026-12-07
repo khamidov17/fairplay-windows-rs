@@ -528,3 +528,204 @@ fn explicitly_allowed_canvas_tenant_is_linkable_and_duo_is_api_only() {
         assert!(!is_duo_api_host(invalid));
     }
 }
+
+#[test]
+fn duo_chain_jumps_are_opt_in_require_recorded_chain_and_reset_on_site_return() {
+    for kind in [
+        NavigationKind::Other,
+        NavigationKind::Link,
+        NavigationKind::Form,
+    ] {
+        let mut s = SignInScope::new(
+            ExamSiteScope::new(u(EXAM), &list(&["idp.uni.example"]))
+                .unwrap()
+                .with_duo_jumps_from_chain(),
+        );
+        for from in [EXAM, SSO] {
+            assert!(matches!(
+                decide(&mut s, DUO, kind, Some(from), "POST", None, true),
+                Verdict::Block(_)
+            ));
+        }
+        assert_eq!(
+            decide(
+                &mut s,
+                SSO,
+                NavigationKind::Form,
+                Some(EXAM),
+                "POST",
+                None,
+                true
+            ),
+            Verdict::Allow
+        );
+        assert!(matches!(
+            decide(
+                &mut s,
+                DUO,
+                NavigationKind::Form,
+                Some(SSO),
+                "GET",
+                None,
+                true
+            ),
+            Verdict::Block(_)
+        ));
+        assert_eq!(
+            decide(&mut s, DUO, kind, Some(SSO), "POST", None, true),
+            Verdict::Allow
+        );
+        assert!(
+            s.hosts_for_wipe()
+                .contains(&"api-1a2b3c4d.duosecurity.com".to_owned())
+        );
+        s.did_commit(&u(EXAM), None);
+        assert!(matches!(
+            decide(&mut s, DUO, kind, Some(SSO), "POST", None, true),
+            Verdict::Block(_)
+        ));
+    }
+    let mut defaults = scope(&["idp.uni.example"]);
+    assert_eq!(
+        decide(
+            &mut defaults,
+            SSO,
+            NavigationKind::Form,
+            Some(EXAM),
+            "POST",
+            None,
+            true
+        ),
+        Verdict::Allow
+    );
+    assert!(matches!(
+        decide(
+            &mut defaults,
+            DUO,
+            NavigationKind::Other,
+            Some(SSO),
+            "GET",
+            None,
+            true
+        ),
+        Verdict::Block(_)
+    ));
+}
+
+#[test]
+fn opted_in_duo_jumps_are_bounded_and_do_not_admit_other_tenants_or_popups() {
+    let mut s = SignInScope::new(
+        ExamSiteScope::new(u(EXAM), &list(&["idp.uni.example"]))
+            .unwrap()
+            .with_duo_jumps_from_chain(),
+    );
+    assert_eq!(
+        decide(
+            &mut s,
+            SSO,
+            NavigationKind::Form,
+            Some(EXAM),
+            "POST",
+            None,
+            true
+        ),
+        Verdict::Allow
+    );
+    for target in [
+        "http://api-a.duosecurity.com/",
+        "https://api-a.duosecurity.com:8443/",
+        "https://user@api-a.duosecurity.com/",
+        "https://evil.duosecurity.com/",
+        "https://api-a.duosecurity.com.evil.test/",
+        "https://tenant.okta.com/",
+    ] {
+        assert!(
+            matches!(
+                decide(
+                    &mut s,
+                    target,
+                    NavigationKind::Other,
+                    Some(SSO),
+                    "GET",
+                    None,
+                    true
+                ),
+                Verdict::Block(_)
+            ),
+            "{target}"
+        );
+    }
+    for kind in [
+        NavigationKind::Reload,
+        NavigationKind::BackForward,
+        NavigationKind::WindowOpen,
+    ] {
+        assert!(matches!(
+            decide(&mut s, DUO, kind, Some(SSO), "GET", None, true),
+            Verdict::Block(_)
+        ));
+    }
+    for i in 0..MAX_SCOPE_HOSTS - 1 {
+        let target = format!("https://api-{i}.duosecurity.com/");
+        assert_eq!(
+            decide(
+                &mut s,
+                &target,
+                NavigationKind::Other,
+                Some(SSO),
+                "GET",
+                None,
+                true
+            ),
+            Verdict::Allow
+        );
+    }
+    assert!(matches!(
+        decide(
+            &mut s,
+            DUO,
+            NavigationKind::Other,
+            Some(SSO),
+            "GET",
+            None,
+            true
+        ),
+        Verdict::Block(_)
+    ));
+}
+
+#[test]
+fn companion_site_aliases_and_extra_https_origins_are_explicit_and_credential_free() {
+    let site = ExamSiteScope::new(u(EXAM), &[])
+        .unwrap()
+        .with_site_entries(&list(&["*.reference.example", "alternate.example"]))
+        .with_extra_https_origins(&[
+            u("https://auth.example:4431/"),
+            u("http://wrong.example:4431/"),
+            u("https://user@wrong.example:4431/"),
+        ]);
+    assert!(site.is_exam(&u("https://a.reference.example/page")));
+    assert!(site.is_exam(&u("https://alternate.example/page")));
+    for raw in [
+        "http://alternate.example/",
+        "https://alternate.example:8443/",
+        "https://user@alternate.example/",
+        "https://alternate.example.evil.test/",
+    ] {
+        assert!(!site.is_exam(&u(raw)), "{raw}");
+    }
+    assert!(site.is_declared(&u("https://auth.example:4431/login")));
+    for raw in [
+        "https://auth.example:4432/",
+        "https://wrong.example:4431/",
+        "https://user@auth.example:4431/",
+        "http://auth.example:4431/",
+    ] {
+        assert!(!site.is_declared(&u(raw)), "{raw}");
+    }
+    assert!(
+        !scope(&[])
+            .site()
+            .is_declared(&u("https://auth.example:4431/"))
+    );
+}
