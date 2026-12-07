@@ -347,9 +347,12 @@ pub fn begin_rollback(layout: &Layout, launcher: &dyn Launcher, own_pid: u32) ->
 }
 
 pub fn begin_recovery(layout: &Layout, launcher: &dyn Launcher, own_pid: u32) -> Result<()> {
-    if !Journal::load(layout)?
-        .is_some_and(|journal| matches!(journal.state, State::Swapping | State::RollingBack))
-    {
+    if !Journal::load(layout)?.is_some_and(|journal| {
+        matches!(
+            journal.state,
+            State::Staged | State::Swapping | State::RollingBack
+        )
+    }) {
         return Err(UpdateError::Journal("no interrupted update to recover"));
     }
     MarkerActivity {
@@ -414,8 +417,7 @@ pub fn startup_check(layout: &Layout, running_version: &str, now: u64) -> Startu
     match journal.state {
         State::Confirmed | State::RolledBack => StartupAction::Proceed,
         State::Staged | State::Swapping | State::RollingBack if fresh => StartupAction::UpdaterBusy,
-        State::Staged => StartupAction::Proceed,
-        State::Swapping | State::RollingBack => {
+        State::Staged | State::Swapping | State::RollingBack => {
             #[cfg(windows)]
             let Ok(_gate) = fp_windows::lock_marker::OperationGuard::acquire(&layout.data_dir())
             else {
@@ -908,7 +910,10 @@ pub fn run_recovery(
     let Some(journal) = Journal::load(layout)? else {
         return Ok(Outcome::Nothing);
     };
-    if !matches!(journal.state, State::Swapping | State::RollingBack) {
+    if !matches!(
+        journal.state,
+        State::Staged | State::Swapping | State::RollingBack
+    ) {
         return Ok(Outcome::Nothing);
     }
     if wait_pid != 0 && !services.waiter.wait_exit(wait_pid, PARENT_EXIT_TIMEOUT) {
@@ -918,6 +923,29 @@ pub fn run_recovery(
     let exclusion = services.launcher.exclude_app()?;
     if services.activity.context().may_install().is_err() {
         return Ok(Outcome::RefusedLocked);
+    }
+    let current =
+        Journal::load(layout)?.ok_or(UpdateError::Journal("recovery journal disappeared"))?;
+    if current.from != journal.from
+        || current.to != journal.to
+        || !matches!(
+            current.state,
+            State::Staged | State::Swapping | State::RollingBack
+        )
+    {
+        return Err(UpdateError::Journal("recovery journal authority changed"));
+    }
+    if current.state == State::Staged {
+        if now().saturating_sub(current.updated) < BUSY_SECONDS {
+            return Err(UpdateError::Journal("staged update is still busy"));
+        }
+        if !update_directory_present(layout, &layout.current())?
+            || !crate::fsutil::single_file_present(&layout.main_exe())?
+        {
+            return Err(UpdateError::Journal(
+                "staged recovery has no current application",
+            ));
+        }
     }
     recover_interrupted(layout, now())?;
     let recovered =
@@ -1543,6 +1571,91 @@ mod tests {
         assert_eq!(read(fx.layout.main_exe()), "old shell");
         assert!(Journal::load(&fx.layout).unwrap().is_none());
         assert_eq!(launcher.started.borrow()[0].1, ["--after-recovery"]);
+    }
+
+    #[test]
+    fn stale_staged_recovery_relaunches_current_and_allows_a_later_update() {
+        let fx = fixture();
+        let journal = Journal::at(State::Staged, "1.0.0", "1.1.0", 1);
+        journal.write(&fx.layout).unwrap();
+        let manifest = fs::read(fx.layout.staged("1.1.0").join("manifest.json")).unwrap();
+        let launcher = FakeLauncher::new(&fx.layout, Behavior::Silent);
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 1000),
+            StartupAction::RecoveryRequired
+        );
+        begin_recovery(&fx.layout, &launcher, 42).unwrap();
+        assert_eq!(
+            launcher.helpers.borrow()[0],
+            ["--recover-update", "--wait-pid", "42"]
+        );
+        launcher.refuse_exclusion.set(true);
+        assert!(
+            run_recovery(&fx.layout, &services(&launcher, &Gone, &Free), 42, &|| 1000).is_err()
+        );
+        assert_eq!(Journal::load(&fx.layout).unwrap(), Some(journal));
+        launcher.refuse_exclusion.set(false);
+        assert_eq!(
+            run_recovery(&fx.layout, &services(&launcher, &Gone, &Free), 42, &|| 1000).unwrap(),
+            Outcome::Nothing
+        );
+        assert!(Journal::load(&fx.layout).unwrap().is_none());
+        assert_eq!(read(fx.layout.main_exe()), "old shell");
+        assert_eq!(
+            fs::read(fx.layout.staged("1.1.0").join("manifest.json")).unwrap(),
+            manifest
+        );
+        assert_eq!(launcher.started.borrow()[0].1, ["--after-recovery"]);
+        assert_eq!(
+            startup_check(&fx.layout, "1.0.0", 1001),
+            StartupAction::Proceed
+        );
+        begin_apply(&fx.layout, "1.1.0", "1.0.0", &Free, &launcher, 42, 1001).unwrap();
+    }
+
+    #[test]
+    fn staged_recovery_rechecks_freshness_after_waiting_and_preserves_missing_current() {
+        struct RefreshDuringWait<'a>(&'a Layout);
+        impl ParentWaiter for RefreshDuringWait<'_> {
+            fn wait_exit(&self, _: u32, _: Duration) -> bool {
+                Journal::at(State::Staged, "1.0.0", "1.1.0", 1000)
+                    .write(self.0)
+                    .unwrap();
+                true
+            }
+        }
+        let fx = fixture();
+        let launcher = FakeLauncher::new(&fx.layout, Behavior::Silent);
+        for updated in [900, 1000, 2000] {
+            let journal = Journal::at(State::Staged, "1.0.0", "1.1.0", updated);
+            journal.write(&fx.layout).unwrap();
+            assert!(
+                run_recovery(&fx.layout, &services(&launcher, &Gone, &Free), 42, &|| 1000).is_err()
+            );
+            assert_eq!(Journal::load(&fx.layout).unwrap(), Some(journal));
+        }
+        Journal::at(State::Staged, "1.0.0", "1.1.0", 1)
+            .write(&fx.layout)
+            .unwrap();
+        assert!(
+            run_recovery(
+                &fx.layout,
+                &services(&launcher, &RefreshDuringWait(&fx.layout), &Free),
+                42,
+                &|| 1000,
+            )
+            .is_err()
+        );
+        assert_eq!(Journal::load(&fx.layout).unwrap().unwrap().updated, 1000);
+        let stale = Journal::at(State::Staged, "1.0.0", "1.1.0", 1);
+        stale.write(&fx.layout).unwrap();
+        fs::remove_file(fx.layout.main_exe()).unwrap();
+        assert!(
+            run_recovery(&fx.layout, &services(&launcher, &Gone, &Free), 42, &|| 1000).is_err()
+        );
+        assert_eq!(Journal::load(&fx.layout).unwrap(), Some(stale));
+        assert!(launcher.started.borrow().is_empty());
+        assert!(fx.layout.staged("1.1.0").join("manifest.json").exists());
     }
 
     #[test]
@@ -2262,7 +2375,7 @@ mod tests {
         );
         assert_eq!(
             startup_check(&fx.layout, "1.0.0", 5000),
-            StartupAction::Proceed
+            StartupAction::RecoveryRequired
         );
     }
 

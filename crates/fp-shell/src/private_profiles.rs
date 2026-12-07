@@ -269,7 +269,7 @@ impl Deletion {
     }
 
     fn request_delete(&self) {
-        if self.result.get().is_some() || self.delete_requested.replace(true) {
+        if self.poll() || self.delete_requested.replace(true) {
             return;
         }
         let profile = self.profile.borrow().clone();
@@ -290,7 +290,7 @@ impl Deletion {
     }
 
     fn acknowledge(&self) {
-        if self.result.get().is_some() || !self.delete_requested.get() {
+        if self.result.get().is_some() || !self.delete_requested.get() || self.poll() {
             return;
         }
         let retired = self.ledger.retire(&self.name);
@@ -548,6 +548,49 @@ mod tests {
         drop(deletion);
         drop(ledger);
         root.cleanup(true).unwrap();
+    }
+
+    #[test]
+    fn expired_callbacks_before_poll_preserve_evidence_and_do_not_start_deletion() {
+        for requested in [false, true] {
+            let mut root = crate::profile::Profile::new().unwrap();
+            let ledger = Ledger::open(root.path().to_owned()).unwrap();
+            ledger.add(NAME).unwrap();
+            let calls = Rc::new(Cell::new(0));
+            let done = calls.clone();
+            let deletion = Deletion {
+                profile: RefCell::new(None),
+                token: Cell::new(0),
+                name: NAME.into(),
+                ledger: ledger.clone(),
+                completion: RefCell::new(Some(Box::new(move |ok| {
+                    assert!(!ok);
+                    done.set(done.get() + 1);
+                }))),
+                result: Cell::new(None),
+                delete_requested: Cell::new(requested),
+                deadline: Instant::now(),
+            };
+            if requested {
+                deletion.acknowledge();
+            } else {
+                deletion.request_delete();
+            }
+            assert_eq!(deletion.result.get(), Some(false));
+            assert_eq!(deletion.delete_requested.get(), requested);
+            assert_eq!(ledger.names(), [NAME]);
+            assert_eq!(
+                Ledger::open(root.path().to_owned()).unwrap().names(),
+                [NAME]
+            );
+            deletion.request_delete();
+            deletion.acknowledge();
+            assert!(deletion.poll());
+            drop(deletion);
+            assert_eq!(calls.get(), 1);
+            drop(ledger);
+            root.cleanup(true).unwrap();
+        }
     }
 
     #[test]

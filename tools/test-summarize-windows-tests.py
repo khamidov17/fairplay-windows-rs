@@ -41,8 +41,8 @@ test result: FAILED. 0 passed; 1 failed
         log += "Running tests/process.rs (fp_watchdog.exe)\n"
         log += "---- watchdog failure stdout ----\nwatchdog panic\n"
         result = module.summarize(log)
-        self.assertIn("fp_update.exe)\n---- update failure stdout ----\nupdate panic", result)
-        self.assertIn("fp_watchdog.exe)\n---- watchdog failure stdout ----\nwatchdog panic", result)
+        self.assertIn("---- update failure stdout ---- | Running tests/windows.rs (fp_update.exe)\nupdate panic", result)
+        self.assertIn("---- watchdog failure stdout ---- | Running tests/process.rs (fp_watchdog.exe)\nwatchdog panic", result)
         self.assertLessEqual(len(result.splitlines()), 210)
 
     def test_many_targets_and_crashes_fit_coordinator_tail(self):
@@ -106,6 +106,28 @@ test result: FAILED. 0 passed; 1 failed
 
     def test_missing_diagnostics_do_not_claim_success(self):
         self.assertIn("consult the Cargo exit status", module.summarize("running 0 tests"))
+
+    def test_full_digest_survives_coordinator_tail_after_job_cleanup(self):
+        log = ""
+        for target in range(8):
+            log += f"Running target-{target}\n"
+            for case in range(7):
+                log += f"---- case-{target}-{case} stdout ----\nthread panicked at file.rs:{case}\noriginal failure\n"
+            log += "error: test failed\n"
+        result = module.summarize(log)
+        tail = (result + "post job cleanup\n" * 50).splitlines()[-200:]
+        self.assertEqual(sum("---- case-" in line for line in tail), 56)
+        self.assertIn("Windows test failure digest (full evidence: windows-tests.log)", tail)
+
+    def test_long_panic_context_does_not_hide_native_readiness_in_capped_lines(self):
+        name = "development_device_preview_proves_native_guards_runs_ten_seconds_and_cleans_up"
+        log = f"Running tests/windows_smoke.rs\n---- {name} stdout ----\n"
+        log += f"thread '{name}' (6200) panicked at crates\\fp-shell\\tests\\windows_smoke.rs:193:5:\n"
+        log += 'child status: ExitStatus(1)\nstdout:\nstderr:\nDevelopment preview native probe readiness/health failed: Some("ready=false elapsed=10000 keyboard=true mouse=false")\n'
+        summary = module.summarize(log)
+        capped = "\n".join(("x" * 100 + line)[:400] for line in summary.splitlines())
+        self.assertIn('ready=false elapsed=10000 keyboard=true mouse=false', capped)
+        self.assertIn('windows_smoke.rs:193:5', summary)
 
 
 if __name__ == "__main__":

@@ -369,6 +369,7 @@ impl App {
                     );
                 }
                 self.log("update", format!("{version} confirmed healthy"));
+                self.schedule_update_check(true);
             }
             Err(error) => self.log("update", format!("could not confirm {version}: {error}")),
         }
@@ -417,6 +418,7 @@ impl App {
         UpdateContext {
             installed: true,
             locked: self.lock_held()
+                || self.first_start_pending()
                 || self.srv.marker_recovery_pending
                 || self.oj_active()
                 || self.connect_busy()
@@ -426,8 +428,12 @@ impl App {
         }
     }
 
+    fn first_start_pending(&self) -> bool {
+        self.startup.first_start.is_some() && !self.startup.confirmed
+    }
+
     fn schedule_update_check(&mut self, first: bool) {
-        if self.p.update.is_none() {
+        if self.p.update.is_none() || self.first_start_pending() {
             return;
         }
         let random = unit_random();
@@ -446,7 +452,7 @@ impl App {
 
     /// The background check. Nothing is asked or downloaded while a lock, an exam or a device preview runs.
     pub(crate) fn update_check(&mut self) {
-        if self.startup_update_pending() {
+        if self.startup_update_pending() || self.first_start_pending() {
             return;
         }
         let Some(update) = self.p.update.clone() else {
@@ -751,7 +757,7 @@ impl App {
     /// Apply the staged build, or look for one first (the page's `install_update`). Refused while any lock,
     /// bound exam or device preview exists, and checked again right before the helper starts.
     pub(crate) fn update_install_now(&mut self) {
-        if self.startup_update_pending() {
+        if self.startup_update_pending() || self.first_start_pending() {
             return;
         }
         let Some(update) = self.p.update.clone() else {

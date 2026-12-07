@@ -283,6 +283,37 @@ fn exit_code_of(handle: HANDLE) -> i32 {
     }
 }
 
+fn failed_start_outcome(handle: HANDLE, timeout: Duration, log: &dyn Fn(&str)) -> HostOutcome {
+    if unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0 {
+        if unsafe { TerminateProcess(handle, 1) } == 0 {
+            log(&format!(
+                "startup child termination failed (err {})",
+                unsafe { GetLastError() }
+            ));
+        }
+        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+        let waited = unsafe { WaitForSingleObject(handle, millis) };
+        if waited != WAIT_OBJECT_0 {
+            let error = if waited == windows_sys::Win32::Foundation::WAIT_FAILED {
+                Some(unsafe { GetLastError() })
+            } else {
+                None
+            };
+            log(&format!(
+                "startup child exit unconfirmed (wait {waited}, error {error:?}); normal desktop fallback refused"
+            ));
+            return HostOutcome {
+                result: HostResult::Finished,
+                exit_code: 1,
+            };
+        }
+    }
+    HostOutcome {
+        result: HostResult::Unavailable,
+        exit_code: 0,
+    }
+}
+
 fn start_on_desktop(exe_path: &str, args: &[String], desktop: &str) -> Result<StartedProcess, u32> {
     start_on_desktop_mode(exe_path, args, desktop, false)
 }
@@ -699,15 +730,9 @@ pub fn run_host(config: &HostConfig) -> HostOutcome {
                 "timed out".to_owned()
             };
             log(&format!(
-                "exam desktop start failed: {why}; falling back to normal desktop"
+                "exam desktop start failed: {why}; checking child exit before fallback"
             ));
-            if other.is_none() {
-                unsafe {
-                    TerminateProcess(child.handle.raw(), 1);
-                    WaitForSingleObject(child.handle.raw(), 3000);
-                }
-            }
-            return unavailable;
+            return failed_start_outcome(child.handle.raw(), Duration::from_secs(3), &**log);
         }
     }
 
@@ -965,6 +990,45 @@ mod tests {
     #[test]
     fn screen_timeout_terminates_its_actual_process_and_descendant() {
         assert_screen_stop_cleans_tree(false);
+    }
+
+    #[test]
+    fn startup_fallback_requires_actual_child_exit() {
+        let pid = unsafe { GetCurrentProcessId() };
+        let unkillable = Handle::new(unsafe { OpenProcess(SYNCHRONIZE, 0, pid) }).unwrap();
+        let denied = failed_start_outcome(unkillable.raw(), Duration::from_millis(1), &|_| {});
+        assert_eq!(denied.result, HostResult::Finished);
+        assert_ne!(denied.exit_code, 0);
+        assert_eq!(
+            unsafe { WaitForSingleObject(unkillable.raw(), 0) },
+            windows_sys::Win32::Foundation::WAIT_TIMEOUT
+        );
+        let invalid = failed_start_outcome(null_mut(), Duration::from_millis(1), &|_| {});
+        assert_eq!(invalid.result, HostResult::Finished);
+        assert_ne!(invalid.exit_code, 0);
+
+        let exe = std::env::current_exe().unwrap();
+        let args = [
+            "--exact",
+            "win::exam_desktop::tests::screen_process_leaf_fixture",
+            "--nocapture",
+        ]
+        .map(str::to_owned);
+        let child = start_on_desktop_mode(
+            exe.to_str().unwrap(),
+            &args,
+            &current_thread_desktop_name(),
+            true,
+        )
+        .unwrap();
+        let stopped = failed_start_outcome(child.handle.raw(), Duration::from_secs(3), &|_| {});
+        assert_eq!(stopped.result, HostResult::Unavailable);
+        assert_eq!(
+            unsafe { WaitForSingleObject(child.handle.raw(), 0) },
+            WAIT_OBJECT_0
+        );
+        let repeated = failed_start_outcome(child.handle.raw(), Duration::ZERO, &|_| {});
+        assert_eq!(repeated.result, HostResult::Unavailable);
     }
 
     #[test]

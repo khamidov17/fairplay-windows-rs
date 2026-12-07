@@ -49,7 +49,11 @@ def summarize(log):
             if detail == "stack backtrace:":
                 break
             useful.append(detail)
-        output.extend([target[:1000], title[:1000], " | ".join(useful)[:1000]])
+        context = []
+        if useful and "panicked at" in useful[0]:
+            context.append(useful.pop(0)[:400])
+        header = " | ".join([title[:297], *context, target[:297]])[:1000]
+        output.extend([header, " | ".join(useful)[:1000]])
     if len(failures) > len(selected):
         output.append(f"{len(failures) - len(selected)} additional failures are in the full log.")
     for target, error in dict.fromkeys(errors[-12:]):

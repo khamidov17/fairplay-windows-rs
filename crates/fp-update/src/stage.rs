@@ -35,6 +35,25 @@ fn downloads_dir(layout: &Layout) -> std::path::PathBuf {
     layout.staging().join("downloads")
 }
 
+fn require_completed_recovery(layout: &Layout) -> Result<()> {
+    if crate::setup_transaction::pending(layout) {
+        return Err(UpdateError::Journal(
+            "setup requires recovery before staging",
+        ));
+    }
+    if crate::apply::Journal::load(layout)?.is_some_and(|journal| {
+        !matches!(
+            journal.state,
+            crate::apply::State::Confirmed | crate::apply::State::RolledBack
+        )
+    }) {
+        return Err(UpdateError::Journal(
+            "update requires recovery before staging",
+        ));
+    }
+    Ok(())
+}
+
 /// Download `found` (resuming an earlier partial download), verify size and SHA-256, unpack it into
 /// `staging\<version>\app` and write `staging\<version>\manifest.json`. The package file is deleted afterwards.
 /// `options.keep_going` must turn false as soon as an exam starts: the download is then cancelled and nothing is staged.
@@ -57,6 +76,7 @@ pub fn download_and_stage(
             "package name does not match the version",
         ));
     }
+    require_completed_recovery(layout)?;
     let downloads = downloads_dir(layout);
     crate::apply::update_directory_present(layout, &downloads)?;
     dirs.create_private(&layout.staging())?;
@@ -118,6 +138,7 @@ pub fn download_and_stage(
     if !(options.keep_going)() {
         return Err(UpdateError::Cancelled);
     }
+    require_completed_recovery(layout)?;
     let version_dir = layout.staged(&found.version);
     remove_dir_all_if_exists(&version_dir)?;
     let app = version_dir.join("app");
@@ -213,6 +234,117 @@ mod tests {
                 .exists()
         );
         crate::extract::verify_tree(&l.staged("1.1.0").join("app"), &s.manifest).unwrap();
+    }
+
+    #[test]
+    fn pending_or_unreadable_recovery_preserves_staging_before_any_download() {
+        use crate::apply::{Journal, State};
+        for state in [
+            State::Staged,
+            State::Swapping,
+            State::Swapped,
+            State::RollingBack,
+        ] {
+            let t = TempDir::new("staging-pending-update");
+            let layout = test_layout(t.path());
+            fs::create_dir_all(layout.staged("1.1.0")).unwrap();
+            let evidence = layout.staged("1.1.0").join("manifest.json");
+            fs::write(&evidence, b"recovery evidence").unwrap();
+            Journal {
+                state,
+                from: "1.0.0".into(),
+                to: "1.1.0".into(),
+                starts: 1,
+                updated: 1,
+                reason: None,
+            }
+            .write(&layout)
+            .unwrap();
+            let journal = fs::read(layout.journal()).unwrap();
+            let pkg = standard("1.2.0");
+            let source = MockSource::new(pkg.clone());
+            assert!(matches!(
+                run(&layout, &found(&pkg, "1.2.0"), &source, &|| true),
+                Err(UpdateError::Journal(_))
+            ));
+            assert!(source.requests.borrow().is_empty());
+            assert_eq!(fs::read(&evidence).unwrap(), b"recovery evidence");
+            assert_eq!(fs::read(layout.journal()).unwrap(), journal);
+            fs::write(layout.journal(), b"corrupt").unwrap();
+            assert!(run(&layout, &found(&pkg, "1.2.0"), &source, &|| true).is_err());
+            assert_eq!(fs::read(&evidence).unwrap(), b"recovery evidence");
+            assert!(source.requests.borrow().is_empty());
+            fs::remove_file(layout.journal()).unwrap();
+            fs::write(layout.root().join("setup-transaction.json"), b"pending").unwrap();
+            assert!(matches!(
+                run(&layout, &found(&pkg, "1.2.0"), &source, &|| true),
+                Err(UpdateError::Journal(_))
+            ));
+            assert_eq!(fs::read(&evidence).unwrap(), b"recovery evidence");
+            assert!(source.requests.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn completed_update_journals_allow_staging_the_next_version() {
+        use crate::apply::{Journal, State};
+        for state in [State::Confirmed, State::RolledBack] {
+            let t = TempDir::new("staging-completed-update");
+            let layout = test_layout(t.path());
+            Journal {
+                state,
+                from: "1.0.0".into(),
+                to: "1.1.0".into(),
+                starts: 1,
+                updated: 1,
+                reason: None,
+            }
+            .write(&layout)
+            .unwrap();
+            let journal = fs::read(layout.journal()).unwrap();
+            let pkg = standard("1.2.0");
+            let source = MockSource::new(pkg.clone());
+            assert_eq!(
+                run(&layout, &found(&pkg, "1.2.0"), &source, &|| true)
+                    .unwrap()
+                    .version,
+                "1.2.0"
+            );
+            assert_eq!(fs::read(layout.journal()).unwrap(), journal);
+        }
+    }
+
+    #[test]
+    fn recovery_started_during_download_prevents_extraction() {
+        let t = TempDir::new("staging-late-recovery");
+        let layout = test_layout(t.path());
+        let pkg = standard("1.1.0");
+        let source = MockSource::new(pkg.clone());
+        let evidence = layout.staged("1.1.0").join("manifest.json");
+        let mut progress = |_: u64, _: u64| {
+            fs::write(layout.root().join("setup-transaction.json"), b"pending").unwrap();
+            fs::create_dir_all(evidence.parent().unwrap()).unwrap();
+            fs::write(&evidence, b"recovery evidence").unwrap();
+        };
+        let mut options = Options {
+            sleeper: &NoSleep,
+            keep_going: &|| true,
+            progress: &mut progress,
+        };
+        assert!(matches!(
+            download_and_stage(
+                &layout,
+                &found(&pkg, "1.1.0"),
+                "1.0.0",
+                &source,
+                &PlainDirs,
+                &mut options,
+            ),
+            Err(UpdateError::Journal(_))
+        ));
+        assert!(!source.requests.borrow().is_empty());
+        assert_eq!(fs::read(evidence).unwrap(), b"recovery evidence");
+        assert!(!layout.staged("1.1.0").join("app").exists());
     }
 
     #[test]

@@ -2,6 +2,33 @@
 
 STATUS: IN PROGRESS
 
+## Round 19 checkpoint
+
+Inherited round-18 changes were preserved and externally checkpointed by the coordinator as `962815c`. Four available runtime slots covered updater, shell/App, independent recovery review and coordinator integration/validation. This team made no Git mutations, pushes, remote-service calls or source-sibling writes.
+
+The startup report was still in progress. During the round `ci/LAST-RUN.md` advanced to **completed failures at `eee41fb`: native validation `47688775361` and release candidate `47688775354`**. Setup error 5 is now isolated to **SetSecurityInfo while setting the protected directory DACL**. Native profile tests report sharing error 32 on child-directory rename and ledger replacement; browser startup/navigation smoke tests also fail. The supplied tail omitted some earlier failures, so the failure digest now uses two lines per case and replays after artifact logging. The final reread advanced again to **round-18 checkpoint `962815c`: native `47762644229`, package `47762644234`, both failed**. It repeats the ACL and profile-sharing failures and retains an independent preview readiness failure whose hook fields were truncated. Panic context now goes on the digest header so capped detail lines retain the actual native flags. No round-19 Windows success is claimed.
+
+Implemented and independently reviewed:
+
+- Protection handles now request READ_CONTROL alongside WRITE_DAC. Current-user/SYSTEM ACLs, deny-delete sharing and reparse checks remain intact. A native regression reads security through that exact handle and checks rename refusal/effective ACL. This is a candidate installer repair pending Windows execution.
+- Profile directory guards allow write sharing while retaining delete denial; ordinary file handles retain their prior sharing. This addresses the source-level conflict matching the two native sharing failures. Existing regressions require legitimate child/ledger operations and blocked ancestor/root rename. Browser smoke resolution still needs Windows evidence.
+- Private-profile Delete and Deleted callbacks enforce the existing deadline before requesting deletion or retiring durable evidence, even when callbacks arrive before the next poll.
+- New update work waits for first-start health confirmation. Staging refuses pending/corrupt recovery journals before cleanup/network and rechecks before extraction. Independent review caught and corrected a resulting stale-Staged retry dead-end: abandoned staging now routes through guarded recovery, rereads authority/freshness after the parent wait, preserves payloads and relaunches the current app only after guards drop. Fresh/future/replaced authority and missing current executables are refused.
+- Desktop readiness failure permits normal-desktop fallback only after the startup child has confirmed exit. Failed termination or wait no longer authorizes a second app startup.
+
+Final validation: **1,454 native workspace tests pass, zero failed/ignored; Windows all-target check, host and Windows all-target Clippy with the optional App driver and warnings denied, formatting and diff checks pass.** The late recovery/App focused suite passes 489 tests. Exact evidence and limits: `docs/validation-round-19.md`. Python checks pass **71 cases**. Copied-real-server HTTP/verified HTTPS suites pass **731 assertions** (493 coordinator/managed and 119 actual-App per transport); OS/browser/storage effects are simulated. All **943 inventoried source paths** match initial/final hashes. Disk stayed above 2 GiB, roughly 9.5 GiB at the final check.
+
+The supplied release-candidate log reports Setup **13,308,013 bytes**, ZIP **10,785,337 bytes** and update package **13,422,746 bytes**, all strictly below 20,000,000 bytes at `eee41fb`. These are coordinator-supplied checkpoint measurements, not measurements of the current changed tree. Comparable production host RAM remains unproven.
+
+Component acceptance (not whole-app parity):
+
+- [x] First-start staging protection and abandoned-stage recovery/retry implemented with portable regressions and independent review; final validation recorded below/in the validation document.
+- [x] Failure digest preserves 56 cases plus 50 cleanup lines in a 200-line tail; twelve Python regressions pass, including readiness details under the coordinator's 400-character line cap.
+- [x] Under-20,000,000-byte configured checkpoint downloads reported by supplied Windows release-candidate evidence at `eee41fb`; current rebuild remains required.
+- [ ] Execute ACL access/inheritance, profile sharing/deadline and startup-child termination regressions on Windows; verify installer and browser failures actually clear.
+- [ ] Validate actual App first-start/health/recovery/rollback, physical lockdown/restoration/device behavior, crash/relaunch, C# migration and institutional SSO/clipboard/Exit UX.
+- [ ] Obtain fresh green workspace/package CI and comparable production RAM measurements. STATUS remains IN PROGRESS.
+
 ## Round 18 checkpoint
 
 Inherited round-17 edits were preserved and externally checkpointed by the coordinator as `eee41fb`. Four available runtime slots covered installer and recovery fixes, shell lifecycle, independent review and integration/server validation, with follow-up reviews between slices. This team made no Git mutations, remote-service calls or source-sibling writes.
@@ -413,13 +440,13 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md` and all supplied native failure diagnostics. Round-18 handoff most recently reports **in-progress `47688775361` at `eee41fb`**; the last completed failure was package `47687770906` at `7afc9af` with `setup protect installation root` error 5. Require both a current workspace and package result; cross-compilation is not native acceptance.
-2. Preserve round-18 changes; read `docs/validation-round-18.md` and `docs/round-18-{update,shell,review}.md`. Coordinator owns commits/pushes. Check disk/source hashes and use the four available runtime slots with distinct ownership and independent review.
-3. Use inherited precise root-presence/directory-operation diagnostics and retained setup logs to identify the error-5 call. Do not relax ACL, sharing, identity or reparse defenses without evidence. Execute real DACL readback, directory lifecycle and corrected setup fixtures.
-4. Exercise the new updater mutation guard lifetimes on Windows with the actual App: initial startup recovery must acquire its operation gate after helper release; live apps must block apply/manual rollback/recovery; unconfirmed child termination must preserve files/journal; healthy apps entering exams must remain running. The probe alone does not exercise actual WinLock startup.
-5. Validate watchdog relaunch before report waits and desktop adoption on Windows. Newly persisted crash notices belong to App after successful relaunch; no/failed relaunch retains fallback delivery. Physical restoration duration and at-least-once reporting remain native gates.
-6. Run the failed-device-dialog, private-profile acknowledgement and HRESULT diagnostics; inspect clear/Delete/Deleted/ledger, preview-hook and selftest failure phases. Do not infer a COM lifetime cause or weaken strict acknowledgements/zero-only selftest gates.
-7. Complete physical lockdown/restoration/device, cross-process crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Remeasure corrected downloads and comparable production host RAM.
+1. Read `ci/LAST-RUN.md` again. Round-19 latest supplied results are completed failures at `962815c`: native `47762644229`, package `47762644234`. Require a new run covering round-19 changes before claiming native repairs or CI green.
+2. Preserve this checkpoint and read `docs/validation-round-19.md` plus `docs/round-19-{update,shell,review}.md`. Coordinator owns commits/pushes. Check disk and source hashes; use the four available runtime slots with separate ownership and independent review.
+3. Confirm protection-handle READ_CONTROL resolves the exact SetSecurityInfo error 5 without changing the actual protected/inherited DACL. Run directory/setup/install/update acceptance. If it still fails, use native evidence rather than loosening ACLs or sharing.
+4. Confirm directory write sharing resolves profile child rename/ledger error 32 and inspect downstream browser smoke tests. The final replayed digest should retain early failures previously cut from the coordinator tail. Preview readiness is independent of profile sharing; obtain full keyboard/mouse/elapsed diagnostics from the improved digest or raw artifact before diagnosing it. Preserve profile deletion deadline, durable acknowledgement and zero-only selftest gates.
+5. Exercise actual App first-start confirmation and abandoned-Staged recovery under native helper/operation/single-instance guards. Confirm fresh journals cannot be cleared, new stages wait for health, and unconfirmed process termination preserves recovery evidence.
+6. Execute hidden-child failure fallback, watchdog relaunch/desktop adoption and restoration on Windows. No normal fallback may begin while the original hidden child might still be alive.
+7. Complete physical lockdown/restoration/device, cross-process crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Supplied checkpoint download sizes meet the budget; remeasure the final app and collect comparable production host RAM.
 8. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and fresh Windows CI pass.
 
-Suggested checkpoint groups: updater termination/scoped mutation guards and uninstall reporting; watchdog relaunch/report ownership; shell failure-path gating/profile diagnostics; native ACL acceptance; validation/handoff records.
+Suggested checkpoint groups: native directory access/sharing repairs; profile deadline and desktop termination authority; first-start/staging and abandoned-stage recovery; compact final CI failure replay; validation/handoff records.

@@ -24,7 +24,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, WRITE_DAC,
+    FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -89,7 +89,9 @@ fn hold_plain(path: &Path, protect: bool) -> io::Result<File> {
     let handle = OpenOptions::new()
         .read(true)
         .access_mode(
-            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | if protect { WRITE_DAC } else { 0 },
+            FILE_LIST_DIRECTORY
+                | FILE_READ_ATTRIBUTES
+                | if protect { READ_CONTROL | WRITE_DAC } else { 0 },
         )
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -352,6 +354,45 @@ mod tests {
         let mut expected_sids = vec![user_sid_string().unwrap(), "S-1-5-18".to_owned()];
         expected_sids.sort();
         assert_eq!(actual_sids, expected_sids);
+    }
+
+    #[test]
+    fn protection_handle_can_read_existing_directory_security() {
+        use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+
+        let base = crate::testutil::TempDir::new("directory-protection-access");
+        let root = base.path().join("install");
+        fs::create_dir(&root).unwrap();
+        let handle = hold_plain(&root, true).unwrap();
+        let mut descriptor = null_mut();
+        let mut dacl = null_mut();
+        assert_eq!(
+            unsafe {
+                GetSecurityInfo(
+                    handle.as_raw_handle(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    &mut dacl,
+                    null_mut(),
+                    &mut descriptor,
+                )
+            },
+            0,
+            "protection handle must read the existing descriptor"
+        );
+        let _descriptor = LocalAllocation(descriptor);
+        assert!(!descriptor.is_null() && !dacl.is_null());
+        assert!(fs::rename(&root, base.path().join("moved")).is_err());
+        drop(handle);
+        ProtectedDirs.create_private(&root).unwrap();
+        assert_private_acl(
+            &root,
+            true,
+            windows_sys::Win32::Security::CONTAINER_INHERIT_ACE
+                | windows_sys::Win32::Security::OBJECT_INHERIT_ACE,
+        );
     }
 
     #[test]

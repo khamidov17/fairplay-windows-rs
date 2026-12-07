@@ -287,6 +287,63 @@ fn the_first_start_confirms_after_the_first_screen_stays_up() {
 }
 
 #[test]
+fn first_start_defers_all_update_work_until_health_confirmation() {
+    let layout = temp_layout();
+    let (mut rig, calls) = rig_with_update(&layout, Some("9.0.0"));
+    write_journal(&layout, State::Swapped, 0, now_secs(&rig));
+    std::fs::create_dir_all(layout.previous()).unwrap();
+    std::fs::write(layout.previous().join("rollback-evidence"), b"previous").unwrap();
+    rig.app.start();
+    rig.pump();
+    rig.app.update_check();
+    rig.app.update_install_now();
+    rig.app.update_install_from_page();
+    rig.pump();
+    rig.advance(Duration::from_secs(31), 1);
+    assert!(calls.lock().unwrap().staged.is_empty());
+    assert!(calls.lock().unwrap().downloads.is_empty());
+    assert!(calls.lock().unwrap().applied.is_empty());
+    assert_eq!(Journal::read(&layout).unwrap().state, State::Swapped);
+    assert_eq!(
+        std::fs::read(layout.previous().join("rollback-evidence")).unwrap(),
+        b"previous"
+    );
+    rig.send(Event::StartPageReady);
+    rig.advance(Duration::from_secs(1), 3);
+    assert_eq!(Journal::read(&layout).unwrap().state, State::Confirmed);
+    assert!(calls.lock().unwrap().staged.is_empty());
+    rig.advance(Duration::from_secs(31), 1);
+    assert_eq!(calls.lock().unwrap().staged.len(), 1);
+    assert!(calls.lock().unwrap().downloads.is_empty());
+    rig.answer("now");
+    assert_eq!(calls.lock().unwrap().downloads, ["9.0.0"]);
+    assert_eq!(calls.lock().unwrap().applied, ["9.0.0"]);
+}
+
+#[test]
+fn failed_first_start_keeps_new_update_work_blocked() {
+    let layout = temp_layout();
+    let (mut rig, calls) = rig_with_update(&layout, Some("9.0.0"));
+    write_journal(&layout, State::Swapped, 0, now_secs(&rig));
+    rig.app.start();
+    rig.pump();
+    rig.send(Event::StartPageReady);
+    rig.send(Event::ProcessFailed {
+        view: 1,
+        kind: ProcessFailure::Crashed,
+    });
+    rig.advance(Duration::from_secs(31), 1);
+    rig.app.update_check();
+    rig.app.update_install_now();
+    rig.app.update_install_from_page();
+    rig.pump();
+    assert!(calls.lock().unwrap().staged.is_empty());
+    assert!(calls.lock().unwrap().downloads.is_empty());
+    assert!(calls.lock().unwrap().applied.is_empty());
+    assert_eq!(Journal::read(&layout).unwrap().state, State::Swapped);
+}
+
+#[test]
 fn creating_a_controller_without_loading_a_screen_never_confirms_health() {
     let layout = temp_layout();
     let (mut rig, _) = rig_with_update(&layout, None);
@@ -317,16 +374,20 @@ fn a_failed_first_screen_is_never_confirmed() {
 
 #[test]
 fn a_working_updater_delays_the_start_until_it_is_done() {
-    let layout = temp_layout();
-    let (mut rig, _) = rig_with_update(&layout, None);
-    write_journal(&layout, State::Swapping, 0, now_secs(&rig));
-    rig.app.start();
-    rig.pump();
-    assert_eq!(rig.lock.count("recover_on_start"), 0);
-    assert!(rig.saw(|c| matches!(c, UiCommand::Notice { .. })));
-    write_journal(&layout, State::Confirmed, 0, now_secs(&rig));
-    rig.advance(Duration::from_secs(6), 1);
-    assert_eq!(rig.lock.count("recover_on_start"), 1);
+    for state in [State::Staged, State::Swapping] {
+        let layout = temp_layout();
+        let (mut rig, calls) = rig_with_update(&layout, None);
+        write_journal(&layout, state, 0, now_secs(&rig));
+        rig.app.start();
+        rig.pump();
+        assert_eq!(rig.lock.count("recover_on_start"), 0);
+        assert_eq!(calls.lock().unwrap().recoveries, 0);
+        assert!(rig.saw(|c| matches!(c, UiCommand::Notice { .. })));
+        assert!(!rig.saw(|c| matches!(c, UiCommand::ShowStart { .. } | UiCommand::Quit { .. })));
+        write_journal(&layout, State::Confirmed, 0, now_secs(&rig));
+        rig.advance(Duration::from_secs(6), 1);
+        assert_eq!(rig.lock.count("recover_on_start"), 1);
+    }
 }
 
 #[test]
@@ -532,6 +593,34 @@ fn failed_interrupted_update_helper_retries_without_recovering_active_state_agai
     calls.lock().unwrap().refuse_recovery = false;
     rig.advance(Duration::from_secs(6), 1);
     assert!(rig.saw(|c| matches!(c, UiCommand::Quit { code: 0 })));
+}
+
+#[test]
+fn abandoned_staging_requires_recovery_and_retries_a_failed_helper() {
+    let layout = temp_layout();
+    let (mut rig, calls) = rig_with_update(&layout, Some("9.0.0"));
+    write_journal(&layout, State::Staged, 0, 0);
+    calls.lock().unwrap().refuse_recovery = true;
+    rig.app.start();
+    rig.pump();
+    assert_eq!(rig.lock.count("recover_on_start"), 1);
+    assert_eq!(calls.lock().unwrap().recoveries, 1);
+    assert!(!rig.app.update_exam_allowed());
+    rig.app.update_check();
+    rig.app.update_install_now();
+    rig.app.update_install_from_page();
+    rig.pump();
+    assert!(calls.lock().unwrap().staged.is_empty());
+    assert!(calls.lock().unwrap().downloads.is_empty());
+    assert!(calls.lock().unwrap().applied.is_empty());
+    assert_eq!(Journal::read(&layout).unwrap().state, State::Staged);
+    assert!(!rig.saw(|command| matches!(command, UiCommand::Quit { .. })));
+    calls.lock().unwrap().refuse_recovery = false;
+    rig.advance(Duration::from_secs(6), 1);
+    assert_eq!(calls.lock().unwrap().recoveries, 2);
+    assert_eq!(calls.lock().unwrap().rollbacks, 0);
+    assert_eq!(rig.lock.count("recover_on_start"), 1);
+    assert!(rig.saw(|command| matches!(command, UiCommand::Quit { code: 0 })));
 }
 
 #[test]

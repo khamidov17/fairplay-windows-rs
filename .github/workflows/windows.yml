@@ -169,3 +169,11 @@ jobs:
           path: out/development/
           if-no-files-found: error
           retention-days: 14
+      - name: Repeat test failure digest after artifact logs
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath out/validation/windows-test-failures.txt) {
+            Get-Content -LiteralPath out/validation/windows-test-failures.txt
+            exit 1
+          }
