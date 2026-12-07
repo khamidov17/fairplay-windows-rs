@@ -156,6 +156,20 @@ test result: FAILED. 0 passed; 1 failed
         self.assertNotIn("stage=0", "\n".join(native))
         self.assertTrue(all(len(line) <= 300 for line in native))
 
+    def test_navigation_handler_failure_survives_verbose_timeout_and_cleanup(self):
+        log = "Running tests/browser.rs\n---- persistent_navigation stdout ----\n"
+        log += "browser progress\n" * 100
+        log += "Browser navigation-start handler failed: view=1 pane=2 HRESULT 0x80004005\n"
+        for index in range(12):
+            log += f"private profile cleanup failed stage={index}\n"
+        log += "thread panicked at shell_popup_tests.rs:51:9:\nTimed out: persistent browser navigation\n"
+        result = module.summarize(log)
+        native = [line for line in result.splitlines() if line.startswith("Native:")]
+        self.assertIn("Browser navigation-start handler failed: view=1 pane=2 HRESULT 0x80004005", native[0])
+        self.assertIn("Timed out: persistent browser navigation", result)
+        self.assertNotIn("browser progress", result)
+        self.assertTrue(all(len(line) <= 300 for line in native))
+
     def test_native_diagnostics_still_fit_full_coordinator_tail(self):
         log = ""
         for target in range(8):

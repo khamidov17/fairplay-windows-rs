@@ -76,3 +76,14 @@ function Wait-AppHealthProcessExit($process, [int]$timeoutMs) {
 function Assert-AppHealthCleanupAuthority([bool]$setupExited, [bool]$appExited) {
     if (-not $setupExited -or -not $appExited) { throw "Refusing uninstall while an owned process termination is unconfirmed." }
 }
+
+function Test-AppHealthChildObservation($row, $process, [int]$parentPid, [datetime]$parentStarted, [string]$image) {
+    if ($row.CreationDate -isnot [datetime] -or $process.StartTime -isnot [datetime]) { return $false }
+    if ($row.ProcessId -ne $process.Id -or $row.ParentProcessId -ne $parentPid -or
+        $row.ExecutablePath -ine $image -or $process.Path -ine $image -or
+        $row.CommandLine -notmatch '(?:^|\s)--exam-desktop(?:\s|=|$)') { return $false }
+    $observed = $row.CreationDate.ToUniversalTime().Ticks
+    $opened = $process.StartTime.ToUniversalTime().Ticks
+    return $opened -ge $parentStarted.ToUniversalTime().Ticks -and
+        ($observed - ($observed % 10)) -eq ($opened - ($opened % 10))
+}

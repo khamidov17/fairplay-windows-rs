@@ -47,18 +47,36 @@ function Invoke-AppHealthSetup([string[]]$flags) {
     } finally { $process.Dispose() }
 }
 function Observe-AppHealthChildren {
-    foreach ($row in @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($supervisor.Id)")) {
-        if ($row.ExecutablePath -and $row.ExecutablePath -ieq $script:installedExe -and
-            $row.CommandLine -match '(?:^|\s)--exam-desktop(?:\s|=|$)' -and -not $children.ContainsKey([int]$row.ProcessId)) {
-            try {
-                $child = Get-Process -Id $row.ProcessId -ErrorAction Stop
-                $null = $child.Handle
-                if ($child.Path -ieq $script:installedExe -and $child.StartTime.ToUniversalTime() -ge $supervisor.StartTime.ToUniversalTime()) {
-                    $children[[int]$row.ProcessId] = $child
-                    $processEvidence.Add([ordered]@{ pid = $child.Id; parent_pid = $supervisor.Id; path = $child.Path; started_utc = $child.StartTime.ToUniversalTime().ToString("o"); command_line = $row.CommandLine })
-                } else { $child.Dispose() }
-            } catch [Microsoft.PowerShell.Commands.ProcessCommandException] {}
+    try {
+        foreach ($row in @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($supervisor.Id)")) {
+            if (-not $row.ExecutablePath -or -not $row.CommandLine -or $row.CreationDate -isnot [datetime]) {
+                throw "A supervisor child observation is incomplete; preserving installation."
+            }
+            if ($children.ContainsKey([int]$row.ProcessId)) {
+                if (-not (Test-AppHealthChildObservation $row $children[[int]$row.ProcessId] $supervisor.Id $supervisor.StartTime $script:installedExe)) {
+                    throw "A tracked child PID now describes a different process; preserving installation."
+                }
+                continue
+            }
+            if ($row.ExecutablePath -and $row.ExecutablePath -ieq $script:installedExe -and
+                $row.CommandLine -match '(?:^|\s)--exam-desktop(?:\s|=|$)') {
+                $child = $null
+                try {
+                    $child = Get-Process -Id $row.ProcessId -ErrorAction Stop
+                    $null = $child.Handle
+                    if (Test-AppHealthChildObservation $row $child $supervisor.Id $supervisor.StartTime $script:installedExe) {
+                        $processEvidence.Add([ordered]@{ pid = $child.Id; parent_pid = $supervisor.Id; path = $child.Path; started_utc = $child.StartTime.ToUniversalTime().ToString("o"); command_line = $row.CommandLine })
+                        $children[[int]$row.ProcessId] = $child
+                        $child = $null
+                    } else { throw "Observed exam child could not be bound to its opened process identity." }
+                } finally {
+                    if ($child) { $child.Dispose() }
+                }
+            }
         }
+    } catch {
+        $script:processCleanupConfirmed = $false
+        throw
     }
 }
 

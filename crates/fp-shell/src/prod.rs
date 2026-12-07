@@ -287,7 +287,17 @@ fn execute_mode(
             .unwrap_or_else(|e| e.into_inner())
             .push_back(raw);
     }
-    let shell = Shell::create(brain, mode, links, !isolated)?;
+    let shell = Shell::create(brain, mode, links, !isolated || self_test)?;
+    if self_test {
+        crate::diagnostics::write(
+            "check",
+            &format!(
+                "screen-check window visible={} desktop={}",
+                unsafe { IsWindowVisible(shell.hwnd).as_bool() },
+                fp_lockdown::win::exam_desktop::current_thread_desktop_name()
+            ),
+        );
+    }
     let platform = if let Some(config) = config {
         shell
             .install_application(config, native_relock)

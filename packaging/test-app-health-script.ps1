@@ -34,6 +34,101 @@ foreach ($BuildProfile in @("release", "dist", "dev")) {
         throw "Packaging changed native argument boundaries for $BuildProfile."
     }
 }
+$identityTime = [datetime]::new(2026, 12, 7, 0, 0, 1, [DateTimeKind]::Utc).AddTicks(1234560)
+$identityParentTime = $identityTime.AddSeconds(-1)
+$identityImage = "C:\fixture\FairPlay.Shell.exe"
+$identityRow = [pscustomobject]@{ ProcessId = 123; ParentProcessId = 122; ExecutablePath = $identityImage; CommandLine = '"C:\fixture\FairPlay.Shell.exe" --exam-desktop=fixture'; CreationDate = $identityTime }
+$identityProcess = [pscustomobject]@{ Id = 123; Path = $identityImage; StartTime = $identityTime.AddTicks(9) }
+if (-not (Test-AppHealthChildObservation $identityRow $identityProcess 122 $identityParentTime $identityImage)) {
+    throw "Matching CIM and held-process identity rejected at CIM microsecond precision."
+}
+foreach ($case in @(
+    @{ target = $identityRow; key = "ProcessId"; value = 124 },
+    @{ target = $identityRow; key = "ParentProcessId"; value = 121 },
+    @{ target = $identityRow; key = "ExecutablePath"; value = "C:\other.exe" },
+    @{ target = $identityRow; key = "CommandLine"; value = '"C:\fixture\FairPlay.Shell.exe" --exam-desktop-spoof' },
+    @{ target = $identityRow; key = "CreationDate"; value = $null },
+    @{ target = $identityRow; key = "CreationDate"; value = $identityTime.AddTicks(-10) },
+    @{ target = $identityProcess; key = "Path"; value = "C:\other.exe" },
+    @{ target = $identityProcess; key = "StartTime"; value = $identityTime.AddTicks(10) }
+)) {
+    $original = $case.target.($case.key)
+    $case.target.($case.key) = $case.value
+    try {
+        if (Test-AppHealthChildObservation $identityRow $identityProcess 122 $identityParentTime $identityImage) {
+            throw "Mismatched child observation accepted: $($case.key)."
+        }
+    } finally { $case.target.($case.key) = $original }
+}
+if (Test-AppHealthChildObservation $identityRow $identityProcess 122 $identityTime.AddSeconds(1) $identityImage) {
+    throw "Process created before its supervisor was accepted."
+}
+& {
+    $tokens = $null
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "test-app-health.ps1"), [ref]$tokens, [ref]$errors)
+    if ($errors.Count -gt 0) { throw "Installed App health script does not parse." }
+    $observers = @($ast.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq "Observe-AppHealthChildren"
+    }, $true))
+    if ($observers.Count -ne 1) { throw "Expected one production App child observer." }
+    . ([scriptblock]::Create($observers[0].Extent.Text))
+    function Get-CimInstance {
+        param($ClassName, $Filter)
+        if ($fixtureEnumerationFailure) { throw "Injected child enumeration failure." }
+        return $fixtureRows
+    }
+    function Get-Process {
+        param($Id, $ErrorAction)
+        if ($fixtureOpenFailure) { throw "Injected process observation failure." }
+        return $fixtureChild
+    }
+    $script:installedExe = $identityImage
+    $supervisor = [pscustomobject]@{ Id = 122; StartTime = $identityParentTime }
+    foreach ($scenario in @("matched", "changed-creation", "open-failure", "enumeration-failure", "incomplete-row", "tracked-match", "tracked-reused")) {
+        $children = @{}
+        $processEvidence = [Collections.Generic.List[object]]::new()
+        $script:processCleanupConfirmed = $true
+        $fixtureRows = @($identityRow)
+        if ($scenario -eq "incomplete-row") {
+            $fixtureRows = @([pscustomobject]@{ ExecutablePath = $null; CommandLine = $null; CreationDate = $null })
+        }
+        $fixtureOpenFailure = $scenario -in @("open-failure", "tracked-match", "tracked-reused")
+        $fixtureEnumerationFailure = $scenario -eq "enumeration-failure"
+        $fixtureChild = [pscustomobject]@{ Id = 123; Path = $identityImage; StartTime = $identityTime; Handle = 123; disposed = 0 }
+        $fixtureChild | Add-Member ScriptMethod Dispose { $this.disposed += 1 }
+        if ($scenario -eq "changed-creation") { $fixtureChild.StartTime = $identityTime.AddSeconds(1) }
+        if ($scenario -in @("tracked-match", "tracked-reused")) {
+            if ($scenario -eq "tracked-reused") { $fixtureChild.StartTime = $identityTime.AddTicks(-10) }
+            $children[123] = $fixtureChild
+        }
+        $refused = $false
+        try { Observe-AppHealthChildren } catch { $refused = $true }
+        if ($scenario -in @("matched", "tracked-match")) {
+            $expectedEvidence = if ($scenario -eq "matched") { 1 } else { 0 }
+            if ($refused -or -not $script:processCleanupConfirmed -or $children.Count -ne 1 -or
+                $processEvidence.Count -ne $expectedEvidence -or $fixtureChild.disposed -ne 0) {
+                throw "Matched child observation lost its retained process handle."
+            }
+            $fixtureChild.Dispose()
+        } else {
+            $expectedDisposals = if ($fixtureOpenFailure -or $fixtureEnumerationFailure -or $scenario -eq "incomplete-row") { 0 } else { 1 }
+            $expectedChildren = if ($scenario -eq "tracked-reused") { 1 } else { 0 }
+            if (-not $refused -or $script:processCleanupConfirmed -or $children.Count -ne $expectedChildren -or
+                $processEvidence.Count -ne 0 -or $fixtureChild.disposed -ne $expectedDisposals) {
+                throw "Uncertain child observation gained cleanup authority: $scenario."
+            }
+            $fixtureRows = @()
+            $fixtureEnumerationFailure = $false
+            Observe-AppHealthChildren
+            $uninstallRefused = $false
+            try { Assert-AppHealthCleanupAuthority $true $script:processCleanupConfirmed } catch { $uninstallRefused = $true }
+            if (-not $uninstallRefused) { throw "A later empty observation erased earlier child uncertainty." }
+            if ($scenario -eq "tracked-reused") { $fixtureChild.Dispose() }
+        }
+    }
+}
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ("fairplay-health-authority-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {

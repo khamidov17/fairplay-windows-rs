@@ -358,7 +358,10 @@ impl Deletion {
             return;
         }
         let close = self.close_controller.borrow_mut().take();
-        let closed = close.is_some_and(|close| close().is_ok());
+        let Some(close) = close else {
+            return;
+        };
+        let closed = close().is_ok();
         self.close_confirmed.set(closed);
         self.finish(closed && Instant::now() < self.deadline);
     }
@@ -592,6 +595,73 @@ mod tests {
                 Ledger::open(root.path().to_owned()).unwrap().names(),
                 [NAME]
             );
+            drop(deletion);
+            drop(ledger);
+            root.cleanup(true).unwrap();
+        }
+    }
+
+    #[test]
+    fn clear_only_reentrant_completion_waits_for_close_and_preserves_cancellation() {
+        for outcome in [0, 1, 2] {
+            let mut root = crate::profile::Profile::new().unwrap();
+            let ledger = Ledger::open(root.path().to_owned()).unwrap();
+            ledger.add(NAME).unwrap();
+            let calls = Rc::new(Cell::new(0));
+            let observed = calls.clone();
+            let closes = Rc::new(Cell::new(0));
+            let closed_count = closes.clone();
+            let deletion = Rc::new(Deletion {
+                profile: RefCell::new(None),
+                token: Cell::new(0),
+                name: NAME.into(),
+                ledger: ledger.clone(),
+                completion: RefCell::new(Some(Box::new(move |ok| {
+                    observed.set(observed.get() + 1);
+                    assert_eq!(ok, outcome == 0);
+                }))),
+                result: Cell::new(None),
+                delete_requested: Cell::new(false),
+                delete_accepted: Cell::new(false),
+                clear_only: true,
+                clear_accepted: Cell::new(true),
+                clear_acknowledged: Cell::new(None),
+                close_controller: RefCell::new(None),
+                close_confirmed: Cell::new(false),
+                deletion_acknowledged: Cell::new(false),
+                deadline: Instant::now() + Duration::from_secs(10),
+            });
+            let weak = Rc::downgrade(&deletion);
+            *deletion.close_controller.borrow_mut() = Some(Box::new(move || {
+                closed_count.set(closed_count.get() + 1);
+                let deletion = weak.upgrade().unwrap();
+                deletion.complete_clear(true);
+                deletion.complete_clear(false);
+                assert!(!deletion.finished());
+                assert_eq!(deletion.ledger.names(), [NAME]);
+                if outcome == 2 {
+                    deletion.finish(false);
+                }
+                if outcome == 1 {
+                    Err(windows::Win32::Foundation::E_FAIL.into())
+                } else {
+                    Ok(())
+                }
+            }));
+            deletion.complete_clear(true);
+            assert_eq!(deletion.result.get(), Some(outcome == 0));
+            assert_eq!(calls.get(), 1);
+            assert_eq!(closes.get(), 1);
+            assert_eq!(ledger.names(), [NAME]);
+            assert_eq!(
+                Ledger::open(root.path().to_owned()).unwrap().names(),
+                [NAME]
+            );
+            deletion.complete_clear(true);
+            deletion.complete_clear(false);
+            assert_eq!(calls.get(), 1);
+            assert_eq!(closes.get(), 1);
+            assert!(!deletion.delete_requested.get());
             drop(deletion);
             drop(ledger);
             root.cleanup(true).unwrap();

@@ -36,6 +36,11 @@ pub struct StartPageReadiness {
 }
 
 impl StartPageReadiness {
+    #[cfg(all(test, windows))]
+    pub(crate) fn reported(&self) -> bool {
+        self.reported
+    }
+
     pub fn script_ready(&mut self, source: &str) -> bool {
         if source == "about:blank" {
             self.ready = true;

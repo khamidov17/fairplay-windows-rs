@@ -186,6 +186,17 @@ fn screen_selftest_renders_real_webview_on_hidden_desktop_and_cleans_its_profile
         screen_check_completed_after(&lines, &marker),
         "screen-check did not retain this run's completion diagnostic: {evidence}"
     );
+    assert!(
+        lines
+            .iter()
+            .position(|line| line.ends_with(&marker))
+            .is_some_and(|boundary| {
+                lines[boundary + 1..].iter().any(|line| {
+                    line.ends_with("[check] screen-check window visible=true desktop=FairPlayCheck")
+                })
+            }),
+        "screen-check did not show its native window on the isolated desktop: {evidence}"
+    );
     assert_eq!(input_desktop_name(), before);
 }
 

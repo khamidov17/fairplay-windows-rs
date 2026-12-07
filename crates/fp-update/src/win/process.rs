@@ -452,24 +452,73 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "subprocess fixture invoked by failed_update_termination_covers_the_app_host_and_its_descendants"]
+    fn update_tree_host_child() {
+        let mut leaf = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "win::process::tests::update_tree_leaf_child",
+                "--nocapture",
+            ])
+            .spawn()
+            .expect("create native updater descendant fixture");
+        let started = std::time::Instant::now();
+        let outcome = crate::child_wait::wait(
+            &mut leaf,
+            Duration::from_secs(30),
+            || started.elapsed(),
+            std::thread::sleep,
+        );
+        assert_ne!(outcome, crate::child_wait::Outcome::Unconfirmed);
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture invoked by update_tree_host_child"]
+    fn update_tree_leaf_child() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
     fn failed_update_termination_covers_the_app_host_and_its_descendants() {
         let mut child = spawn_default(
-            &cmd(),
-            &["/C", "ping -n 30 127.0.0.1 >nul"],
+            &std::env::current_exe().unwrap(),
+            &[
+                "--ignored",
+                "--exact",
+                "win::process::tests::update_tree_host_child",
+                "--nocapture",
+            ],
             CREATE_NO_WINDOW,
             true,
         )
         .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while active_processes(child.1.as_ref().unwrap()).unwrap() < 2
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let descendants = active_processes(child.1.as_ref().unwrap()).unwrap();
-        assert!(child.kill());
-        assert!(descendants >= 2, "the fixture must create a child process");
-        assert_eq!(active_processes(child.1.as_ref().unwrap()).unwrap(), 0);
+        let descendants = (|| -> io::Result<u32> {
+            loop {
+                let active = active_processes(child.1.as_ref().unwrap())?;
+                if active >= 2 || child.has_exited() || std::time::Instant::now() >= deadline {
+                    return Ok(active);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })();
+        let mut exit_code = 0;
+        let exit_status = unsafe {
+            windows_sys::Win32::System::Threading::GetExitCodeProcess(
+                child.0.as_raw_handle(),
+                &mut exit_code,
+            )
+        };
+        let exit_code = (exit_status != 0).then_some(exit_code);
+        let terminated = child.kill();
+        let remaining = active_processes(child.1.as_ref().unwrap());
+        assert!(terminated, "updater could not confirm fixture tree exit");
+        assert!(
+            descendants.as_ref().is_ok_and(|count| *count >= 2),
+            "native fixture must create a descendant: active={descendants:?} host_exit_code={exit_code:?}"
+        );
+        assert_eq!(remaining.unwrap(), 0);
         assert!(child.has_exited());
     }
 

@@ -101,11 +101,31 @@ fn source(pane: &Rc<Pane>) -> String {
     }
 }
 
+struct ApartmentFixture;
+
+impl Drop for ApartmentFixture {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+struct ServerFixture {
+    stop: Arc<AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ServerFixture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
 struct Fixture {
     shell: Rc<Shell>,
     profile: Option<Profile>,
-    stop: Arc<AtomicBool>,
-    server: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Fixture {
@@ -127,10 +147,6 @@ impl Drop for Fixture {
         let _ = self
             .shell
             .cleanup_fallback_profile(self.shell.lifecycle_settled());
-        self.stop.store(true, Ordering::Release);
-        if let Some(server) = self.server.take() {
-            let _ = server.join();
-        }
         if let Some(mut profile) = self.profile.take() {
             let _ = profile.cleanup(self.shell.lifecycle_settled());
         }
@@ -138,9 +154,105 @@ impl Drop for Fixture {
             let _ = DestroyWindow(self.shell.hwnd);
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() {}
-            CoUninitialize();
         }
     }
+}
+
+fn complete_fixture_startup(shell: &Rc<Shell>) {
+    shell.open_start().unwrap();
+    pump_until_with_detail(
+        "fixture trusted start page readiness",
+        || shell.start_health.borrow().reported(),
+        || browser_fixture_state(shell, 0),
+    );
+    assert_eq!(
+        shell.handle(WM_TIMER, WPARAM(INIT), LPARAM(0)),
+        Some(LRESULT(0))
+    );
+    assert!(!shell.stopping.get());
+    assert!(unsafe { IsWindow(Some(shell.hwnd)).as_bool() });
+}
+
+#[test]
+fn fixture_without_start_page_is_rejected_by_the_production_startup_timer() {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+    }
+    let _apartment = ApartmentFixture;
+    let shell = Shell::create(
+        Box::new(crate::brain::StandaloneBrain::new(
+            MemoryTopSitesStore::default(),
+            Box::new(|| 0),
+        )),
+        RunMode::Normal,
+        Arc::new(Mutex::new(VecDeque::new())),
+        false,
+    )
+    .unwrap();
+    let _fixture = Fixture {
+        shell: shell.clone(),
+        profile: None,
+    };
+    assert_eq!(
+        shell.handle(WM_TIMER, WPARAM(INIT), LPARAM(0)),
+        Some(LRESULT(0))
+    );
+    assert!(shell.stopping.get());
+    assert_eq!(
+        shell.result(),
+        crate::browser_events::SelfTestFailure::StartupTimeout.exit_code(false)
+    );
+    pump_until("missing-start fixture window closes", || !unsafe {
+        IsWindow(Some(shell.hwnd)).as_bool()
+    });
+}
+
+#[test]
+fn fixture_unwind_releases_window_profile_and_server() {
+    let window = Cell::new(HWND::default());
+    let path = RefCell::new(None);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let joined = stopped.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        let _apartment = ApartmentFixture;
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let server = std::thread::spawn(move || {
+            while !signal.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            joined.store(true, Ordering::Release);
+        });
+        let _server = ServerFixture {
+            stop,
+            server: Some(server),
+        };
+        let shell = Shell::create(
+            Box::new(crate::brain::StandaloneBrain::new(
+                MemoryTopSitesStore::default(),
+                Box::new(|| 0),
+            )),
+            RunMode::Normal,
+            Arc::new(Mutex::new(VecDeque::new())),
+            false,
+        )
+        .unwrap();
+        let profile = Profile::new().unwrap();
+        window.set(shell.hwnd);
+        *path.borrow_mut() = Some(profile.path().to_owned());
+        let _fixture = Fixture {
+            shell,
+            profile: Some(profile),
+        };
+        std::panic::panic_any(26_u32);
+    }));
+    assert_eq!(*result.unwrap_err().downcast::<u32>().unwrap(), 26);
+    assert!(stopped.load(Ordering::Acquire));
+    assert!(!unsafe { IsWindow(Some(window.get())).as_bool() });
+    assert!(!path.borrow().as_ref().unwrap().exists());
 }
 
 #[test]
@@ -156,6 +268,7 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
+    let _apartment = ApartmentFixture;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     listener.set_nonblocking(true).unwrap();
@@ -180,6 +293,10 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
             }
         }
     });
+    let _server = ServerFixture {
+        stop,
+        server: Some(server),
+    };
     let shell = Shell::create(
         Box::new(crate::brain::StandaloneBrain::new(
             MemoryTopSitesStore::default(),
@@ -195,8 +312,6 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     let mut fixture = Fixture {
         shell: shell.clone(),
         profile: Some(profile),
-        stop,
-        server: Some(server),
     };
     let original_path = fixture.profile.as_ref().unwrap().path().join("persistent");
     let mut original = Profile::persistent_at(original_path.clone()).unwrap();
@@ -221,6 +336,7 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
         std::fs::read(original_path.join("Default/offline-answers")).unwrap(),
         b"preserved original answers"
     );
+    complete_fixture_startup(&shell);
     let next = Rc::new(Cell::new(42));
     let policy_origin = origin.clone();
     let policy_next = next.clone();
@@ -346,12 +462,16 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
             .contains(&overlap_name)
     );
     shell.open_view(view(51, Some(format!("{origin}/wipe-parent"))));
-    pump_until("wipe parent navigation", || {
-        shell
-            .view_by_brain(51)
-            .and_then(|view| view.main_pane())
-            .is_some_and(|pane| source(&pane) == format!("{origin}/wipe-parent"))
-    });
+    pump_until_with_detail(
+        "wipe parent navigation",
+        || {
+            shell
+                .view_by_brain(51)
+                .and_then(|view| view.main_pane())
+                .is_some_and(|pane| source(&pane) == format!("{origin}/wipe-parent"))
+        },
+        || browser_fixture_state(&shell, 51),
+    );
     let wipe_parent = shell.view_by_brain(51).unwrap();
     let wipe_pane = wipe_parent.main_pane().unwrap();
     let wipe_profile = wipe_pane.profile_name().to_owned();
@@ -658,6 +778,7 @@ fn default_profile_keeps_offline_answers_across_browser_environment_restart() {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
+    let _apartment = ApartmentFixture;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let page = format!(
         "http://127.0.0.1:{}/student",
@@ -686,7 +807,12 @@ fn default_profile_keeps_offline_answers_across_browser_environment_restart() {
             }
         }
     });
+    let _server = ServerFixture {
+        stop,
+        server: Some(server),
+    };
     let mut root = Profile::new().unwrap();
+    root.browser_requested();
     let profile_path = root.path().join("webview");
     let mut orphan = None;
     for launch in 0..2 {
@@ -702,7 +828,13 @@ fn default_profile_keeps_offline_answers_across_browser_environment_restart() {
         .unwrap();
         let mut profile = Profile::persistent_at(profile_path.clone()).unwrap();
         profile.browser_requested();
-        shell.start_engine(&profile).unwrap();
+        let mut fixture = Fixture {
+            shell: shell.clone(),
+            profile: Some(profile),
+        };
+        let profile = fixture.profile.as_ref().unwrap();
+        shell.start_engine(profile).unwrap();
+        complete_fixture_startup(&shell);
         shell.open_view(ViewSpec {
             id: 1,
             kind: ViewKind::ServerPage,
@@ -723,6 +855,7 @@ fn default_profile_keeps_offline_answers_across_browser_environment_restart() {
             || format!("launch={launch} {}", browser_fixture_state(&shell, 1)),
         );
         let pane = shell.view_by_brain(1).unwrap().main_pane().unwrap();
+        pane.assert_navigation_observed();
         if launch == 0 {
             assert_eq!(
                 evaluate(
@@ -859,21 +992,12 @@ fn default_profile_keeps_offline_answers_across_browser_environment_restart() {
         pump_until("persistent browser shutdown", || shell.lifecycle_settled());
         assert_eq!(shell.result(), prior_result);
         assert!(shell.cleanup_fallback_profile(true));
-        profile.cleanup(true).unwrap();
-        drop(profile);
-        unsafe {
-            let _ = DestroyWindow(shell.hwnd);
-            let mut message = MSG::default();
-            while PeekMessageW(&mut message, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() {}
-        }
+        fixture.profile.take().unwrap().cleanup(true).unwrap();
+        drop(fixture);
+        assert!(!unsafe { IsWindow(Some(shell.hwnd)).as_bool() });
         drop(shell);
     }
-    stop.store(true, Ordering::Release);
-    let _ = server.join();
     root.cleanup(true).unwrap();
-    unsafe {
-        CoUninitialize();
-    }
 }
 
 fn read_draft_script(
@@ -1612,9 +1736,11 @@ fn browser_fixture_state(shell: &Shell, view: u32) -> String {
         (source, title)
     });
     format!(
-        "stage={} result={} pending={} view={} pane={} state={state:?} identity={identity:?} native={native:?}",
+        "stage={} result={} stopping={} hwnd_valid={} pending={} view={} pane={} state={state:?} identity={identity:?} native={native:?}",
         shell.stage.get(),
         shell.result.get(),
+        shell.stopping.get(),
+        unsafe { IsWindow(Some(shell.hwnd)).as_bool() },
         shell.pending_controllers.get(),
         view.is_some(),
         pane.is_some(),

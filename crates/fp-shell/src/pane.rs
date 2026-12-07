@@ -102,6 +102,18 @@ pub trait PaneSink {
     fn pane_event(&self, pane: &Rc<Pane>, event: PaneEvent);
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct NavigationTrace {
+    requests: u32,
+    request_hresult: Option<i32>,
+    starts: u32,
+    allowed: Option<bool>,
+    starting_hresult: Option<i32>,
+    completions: u32,
+    completed: Option<(bool, i32)>,
+}
+
 pub struct Pane {
     pub id: PaneId,
     pub view: u32,
@@ -119,6 +131,8 @@ pub struct Pane {
     script_pending: Cell<usize>,
     scripts_ready: RefCell<Option<ReadyCallback>>,
     navigation_generation: Cell<u64>,
+    #[cfg(test)]
+    navigation_trace: Cell<NavigationTrace>,
     pending_navigation: RefCell<Option<String>>,
     pending_kind: Cell<NavKind>,
     parked: Cell<bool>,
@@ -247,6 +261,8 @@ impl Pane {
                 script_pending: Cell::new(0),
                 scripts_ready: RefCell::new(None),
                 navigation_generation: Cell::new(0),
+                #[cfg(test)]
+                navigation_trace: Cell::new(NavigationTrace::default()),
                 pending_navigation: RefCell::new(None),
                 pending_kind: Cell::new(NavKind::NewDocument),
                 parked: Cell::new(false),
@@ -383,14 +399,32 @@ impl Pane {
     #[cfg(test)]
     pub(crate) fn diagnostic_state(&self) -> String {
         format!(
-            "script_pending={} pending_navigation={} closed={:?} parked={} generation={} main_uri={}",
+            "script_pending={} pending_navigation={} closed={:?} parked={} generation={} main_uri={} navigation={:?}",
             self.script_pending.get(),
             self.pending_navigation.borrow().is_some(),
             self.close_result.get().map(|result| result.is_ok()),
             self.parked.get(),
             self.navigation_generation.get(),
-            self.main_uri.borrow().is_some()
+            self.main_uri.borrow().is_some(),
+            self.navigation_trace.get()
         )
+    }
+
+    #[cfg(test)]
+    fn trace_navigation(&self, update: impl FnOnce(&mut NavigationTrace)) {
+        let mut trace = self.navigation_trace.get();
+        update(&mut trace);
+        self.navigation_trace.set(trace);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_navigation_observed(&self) {
+        let trace = self.navigation_trace.get();
+        assert!(trace.requests > 0, "{trace:?}");
+        assert_eq!(trace.request_hresult, Some(0), "{trace:?}");
+        assert!(trace.starts > 0, "{trace:?}");
+        assert_eq!(trace.allowed, Some(true), "{trace:?}");
+        assert_eq!(trace.starting_hresult, Some(0), "{trace:?}");
     }
 
     fn emit(&self, event: PaneEvent) {
@@ -427,10 +461,35 @@ impl Pane {
                     let Some(args) = args else {
                         return Ok(());
                     };
-                    guard_navigation(&args, || match weak.upgrade() {
-                        Some(pane) => pane.on_navigation_starting(sender, &args),
-                        None => Ok(false),
-                    })
+                    let Some(pane) = weak.upgrade() else {
+                        return guard_navigation(&args, || Ok(false));
+                    };
+                    #[cfg(test)]
+                    pane.trace_navigation(|trace| {
+                        trace.starts = trace.starts.saturating_add(1);
+                        trace.allowed = None;
+                        trace.starting_hresult = None;
+                    });
+                    let result = guard_navigation(&args, || {
+                        let allowed = pane.on_navigation_starting(sender, &args)?;
+                        #[cfg(test)]
+                        pane.trace_navigation(|trace| trace.allowed = Some(allowed));
+                        Ok(allowed)
+                    });
+                    #[cfg(test)]
+                    pane.trace_navigation(|trace| {
+                        trace.starting_hresult = Some(result.as_ref().err().map_or(0, |e| e.code().0));
+                    });
+                    if let Err(error) = &result {
+                        crate::diagnostics::write(
+                            "webview",
+                            &format!(
+                                "Browser navigation-start handler failed: view={} pane={} HRESULT 0x{:08x}",
+                                pane.view, pane.id, error.code().0 as u32
+                            ),
+                        );
+                    }
+                    result
                 })),
                 &mut token,
             )?;
@@ -892,9 +951,16 @@ impl Pane {
                         .and_then(|args| args.HttpStatusCode(&mut status).ok())
                         .and_then(|()| u16::try_from(status).ok())
                         .filter(|status| *status >= 100);
-                    if !success.as_bool() {
-                        let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                    let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                    if !success.as_bool() || cfg!(test) {
                         let _ = args.WebErrorStatus(&mut error);
+                    }
+                    #[cfg(test)]
+                    pane.trace_navigation(|trace| {
+                        trace.completions = trace.completions.saturating_add(1);
+                        trace.completed = Some((success.as_bool(), error.0));
+                    });
+                    if !success.as_bool() {
                         let (connection, cancelled, tls) = navigation_failure(error);
                         pane.policy
                             .borrow_mut()
@@ -1190,7 +1256,17 @@ impl Pane {
             *self.pending_navigation.borrow_mut() = Some(url.into());
             return Ok(());
         }
-        unsafe { webview.Navigate(&HSTRING::from(url)) }
+        #[cfg(test)]
+        self.trace_navigation(|trace| {
+            trace.requests = trace.requests.saturating_add(1);
+            trace.request_hresult = None;
+        });
+        let result = unsafe { webview.Navigate(&HSTRING::from(url)) };
+        #[cfg(test)]
+        self.trace_navigation(|trace| {
+            trace.request_hresult = Some(result.as_ref().err().map_or(0, |e| e.code().0));
+        });
+        result
     }
 
     pub fn navigate_to_string(&self, html: &str) -> Result<()> {
