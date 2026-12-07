@@ -24,6 +24,8 @@ $processEvidence = [Collections.Generic.List[object]]::new()
 $supervisor = $null
 $inputDesktop = [IntPtr]::Zero
 $ownsInstallation = $false
+$setupCleanupConfirmed = $true
+$processCleanupConfirmed = $true
 $failure = $null
 $seededAt = 0L
 $lastJournal = $null
@@ -36,11 +38,11 @@ function Check-AppHealth([string]$name, [bool]$passed) {
 }
 function Invoke-AppHealthSetup([string[]]$flags) {
     $process = Start-Process -FilePath (Join-Path $package "FairPlay-Windows-Setup.exe") -ArgumentList $flags -PassThru
+    $script:setupCleanupConfirmed = $false
     try {
-        if (-not $process.WaitForExit(720000)) {
-            $process.Kill($true)
-            throw "Fixture setup exceeded twelve minutes."
-        }
+        $completed = Wait-AppHealthProcessExit $process 720000
+        $script:setupCleanupConfirmed = $true
+        if (-not $completed) { throw "Fixture setup exceeded twelve minutes." }
         if ($process.ExitCode -ne 0) { throw "Fixture setup returned $($process.ExitCode)." }
     } finally { $process.Dispose() }
 }
@@ -82,12 +84,11 @@ try {
     }
     $versionFile = Join-Path $validation "app-health-version.log"
     $versionProcess = Start-Process -FilePath $script:installedExe -ArgumentList "--version" -PassThru -RedirectStandardOutput $versionFile
+    $processCleanupConfirmed = $false
     try {
-        if (-not $versionProcess.WaitForExit(10000)) {
-            $versionProcess.Kill($true)
-            if (-not $versionProcess.WaitForExit(10000)) { throw "Version-query process did not terminate." }
-            throw "Installed App version query timed out."
-        }
+        $completed = Wait-AppHealthProcessExit $versionProcess 10000
+        $processCleanupConfirmed = $true
+        if (-not $completed) { throw "Installed App version query timed out." }
         $actualVersion = [IO.File]::ReadAllText($versionFile).Trim()
         Check-AppHealth "Installed App version matches fixture" ($versionProcess.ExitCode -eq 0 -and $actualVersion -ceq $Version)
     } finally { $versionProcess.Dispose() }
@@ -113,8 +114,8 @@ public static class FairPlayHealthDesktop {
     while ($clock.Elapsed.TotalSeconds -lt 90) {
         Observe-AppHealthChildren
         try {
-            $lastJournal = Get-Content -LiteralPath (Join-Path $root "update-journal.json") -Raw | ConvertFrom-Json -AsHashtable
-            $health = if (Test-Path -LiteralPath (Join-Path $root "health.ok")) { [IO.File]::ReadAllText((Join-Path $root "health.ok")) } else { "" }
+            $lastJournal = (Read-AppHealthEvidenceFile (Join-Path $root "update-journal.json")) | ConvertFrom-Json -AsHashtable
+            $health = if (Test-Path -LiteralPath (Join-Path $root "health.ok")) { Read-AppHealthEvidenceFile (Join-Path $root "health.ok") } else { "" }
             $confirmed = Test-AppHealthEvidence $lastJournal $health $Version $seededAt
         } catch [IO.IOException] {}
         if ($confirmed -or $supervisor.HasExited) { break }
@@ -131,6 +132,7 @@ public static class FairPlayHealthDesktop {
     try {
         if ($supervisor -and -not $supervisor.HasExited) {
             try { Observe-AppHealthChildren } catch {
+                $processCleanupConfirmed = $false
                 $checks.Add([ordered]@{ check = "Final owned child observation"; passed = $false; detail = $_.Exception.Message })
             }
         }
@@ -138,18 +140,16 @@ public static class FairPlayHealthDesktop {
             try {
                 if (-not $child.HasExited) {
                     $null = $child.CloseMainWindow()
-                    if (-not $child.WaitForExit(5000)) { $child.Kill($true) }
-                    if (-not $child.WaitForExit(10000)) { throw "Owned App child did not terminate." }
+                    $null = Wait-AppHealthProcessExit $child 5000
                 }
             } catch {
+                $processCleanupConfirmed = $false
                 $checks.Add([ordered]@{ check = "Owned child cleanup"; passed = $false; detail = $_.Exception.Message })
             }
         }
-        if ($supervisor -and -not $supervisor.WaitForExit(15000)) {
-            $supervisor.Kill($true)
-            if (-not $supervisor.WaitForExit(10000)) { throw "Owned App supervisor did not terminate." }
-        }
+        if ($supervisor) { $null = Wait-AppHealthProcessExit $supervisor 15000 }
     } catch {
+        $processCleanupConfirmed = $false
         $checks.Add([ordered]@{ check = "Owned process cleanup"; passed = $false; detail = $_.Exception.Message })
     } finally {
         if ($inputDesktop -ne [IntPtr]::Zero) {
@@ -169,6 +169,7 @@ public static class FairPlayHealthDesktop {
             Copy-Item -LiteralPath (Join-Path $data "logs") -Destination (Join-Path $validation "app-health-logs") -Recurse -Force -ErrorAction Continue
         }
         try {
+            Assert-AppHealthCleanupAuthority $setupCleanupConfirmed $processCleanupConfirmed
             Invoke-AppHealthSetup @("--uninstall", "--quiet")
             Check-AppHealth "Fixture installation removed" (-not (Test-Path -LiteralPath $root))
         } catch {

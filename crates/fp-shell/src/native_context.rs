@@ -18,6 +18,8 @@ pub struct Context {
     requested: Cell<bool>,
     stopped: Cell<bool>,
     epoch: Cell<u64>,
+    #[cfg(test)]
+    last_error: Cell<Option<i32>>,
     exited: Rc<dyn Fn()>,
 }
 impl Context {
@@ -32,9 +34,41 @@ impl Context {
             requested: Cell::new(false),
             stopped: Cell::new(false),
             epoch: Cell::new(0),
+            #[cfg(test)]
+            last_error: Cell::new(None),
             exited,
         }))
     }
+    #[cfg(test)]
+    pub(crate) fn diagnostic(&self) -> String {
+        let environment = self.current();
+        let processes = crate::lifecycle::process_snapshot(environment.as_ref());
+        format!(
+            "requested={} stopped={} epoch={} pending={} error={:?} processes={} lifecycle={:?}",
+            self.requested.get(),
+            self.stopped.get(),
+            self.epoch.get(),
+            self.pending.borrow().len(),
+            self.last_error
+                .get()
+                .map(|code| format!("0x{:08x}", code as u32)),
+            processes,
+            self.lifecycle.borrow()
+        )
+    }
+
+    fn record_environment_error(&self, error: &Error) {
+        #[cfg(test)]
+        self.last_error.set(Some(error.code().0));
+        crate::diagnostics::write(
+            "webview",
+            &format!(
+                "University browser environment failed: HRESULT 0x{:08x}",
+                error.code().0 as u32
+            ),
+        );
+    }
+
     pub fn current(&self) -> Option<ICoreWebView2Environment> {
         self.environment.borrow().clone()
     }
@@ -121,6 +155,9 @@ impl Context {
                                 *context.environment.borrow_mut() = Some(environment.clone());
                                 Ok(environment)
                             });
+                        if let Err(error) = &result {
+                            context.record_environment_error(error);
+                        }
                         let pending = context.pending.take();
                         for done in pending {
                             done(result.clone());
@@ -131,6 +168,7 @@ impl Context {
             )
         })();
         if let Err(error) = result {
+            self.record_environment_error(&error);
             self.requested.set(false);
             self.lifecycle.borrow_mut().environment_completed();
             let pending = self.pending.take();

@@ -154,6 +154,8 @@ pub struct Deletion {
     completion: RefCell<Option<Completion>>,
     result: Cell<Option<bool>>,
     delete_requested: Cell<bool>,
+    delete_accepted: Cell<bool>,
+    clear_only: bool,
     close_controller: RefCell<Option<CloseController>>,
     close_confirmed: Cell<bool>,
     deletion_acknowledged: Cell<bool>,
@@ -167,6 +169,27 @@ impl Deletion {
         done: Completion,
         deadline: Instant,
         close_controller: CloseController,
+    ) -> Rc<Self> {
+        Self::start_operation(profile, ledger, done, deadline, close_controller, false)
+    }
+
+    pub fn start_clear(
+        profile: ICoreWebView2Profile,
+        ledger: Rc<Ledger>,
+        done: Completion,
+        deadline: Instant,
+        close_controller: CloseController,
+    ) -> Rc<Self> {
+        Self::start_operation(profile, ledger, done, deadline, close_controller, true)
+    }
+
+    fn start_operation(
+        profile: ICoreWebView2Profile,
+        ledger: Rc<Ledger>,
+        done: Completion,
+        deadline: Instant,
+        close_controller: CloseController,
+        clear_only: bool,
     ) -> Rc<Self> {
         let mut name = PWSTR::null();
         let name = unsafe { profile.ProfileName(&mut name) }
@@ -209,6 +232,8 @@ impl Deletion {
             completion: RefCell::new(Some(done)),
             result: Cell::new(None),
             delete_requested: Cell::new(false),
+            delete_accepted: Cell::new(false),
+            clear_only,
             close_controller: RefCell::new(Some(close_controller)),
             close_confirmed: Cell::new(false),
             deletion_acknowledged: Cell::new(false),
@@ -230,16 +255,20 @@ impl Deletion {
         };
         let weak = Rc::downgrade(&deletion);
         let mut token = 0;
-        let subscribed = unsafe {
-            profile.add_Deleted(
-                &ProfileDeletedEventHandler::create(Box::new(move |_, _| {
-                    if let Some(deletion) = weak.upgrade() {
-                        deletion.acknowledge();
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )
+        let subscribed = if clear_only {
+            Ok(())
+        } else {
+            unsafe {
+                profile.add_Deleted(
+                    &ProfileDeletedEventHandler::create(Box::new(move |_, _| {
+                        if let Some(deletion) = weak.upgrade() {
+                            deletion.acknowledge();
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+            }
         };
         if let Err(error) = subscribed {
             crate::diagnostics::write(
@@ -261,7 +290,7 @@ impl Deletion {
             profile.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(
                 move |result| {
                     if let Some(deletion) = weak.upgrade() {
-                        if let Err(error) = result {
+                        if let Err(error) = &result {
                             crate::diagnostics::write(
                                 "webview",
                                 &format!(
@@ -270,7 +299,11 @@ impl Deletion {
                                 ),
                             );
                         }
-                        deletion.request_delete();
+                        if deletion.clear_only {
+                            deletion.complete_clear(result.is_ok());
+                        } else {
+                            deletion.request_delete();
+                        }
                     }
                     Ok(())
                 },
@@ -284,19 +317,48 @@ impl Deletion {
                     error.code().0 as u32
                 ),
             );
-            deletion.request_delete();
+            if deletion.clear_only {
+                deletion.complete_clear(false);
+            } else {
+                deletion.request_delete();
+            }
         }
         deletion
     }
 
+    fn complete_clear(&self, cleared: bool) {
+        if self.poll() {
+            return;
+        }
+        if !cleared {
+            self.finish(false);
+            return;
+        }
+        let close = self.close_controller.borrow_mut().take();
+        let closed = close.is_some_and(|close| close().is_ok());
+        self.close_confirmed.set(closed);
+        self.finish(closed && Instant::now() < self.deadline);
+    }
+
     fn request_delete(&self) {
+        let profile = self.profile.borrow().clone();
+        self.request_delete_with(move || {
+            profile
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))
+                .and_then(|profile| unsafe { profile.Delete() })
+        });
+    }
+
+    fn request_delete_with(&self, delete: impl FnOnce() -> windows::core::Result<()>) {
         if self.poll() || self.delete_requested.replace(true) {
             return;
         }
-        let profile = self.profile.borrow().clone();
-        match profile.map(|profile| unsafe { profile.Delete() }) {
-            Some(Ok(())) => self.close_after_delete(),
-            Some(Err(error)) => {
+        match delete() {
+            Ok(()) => {
+                self.delete_accepted.set(true);
+                self.close_after_delete();
+            }
+            Err(error) => {
                 crate::diagnostics::write(
                     "webview",
                     &format!(
@@ -306,16 +368,22 @@ impl Deletion {
                 );
                 self.finish(false);
             }
-            None => self.finish(false),
         }
     }
 
     fn close_after_delete(&self) {
-        if self.poll() {
+        if self.poll() || !self.delete_accepted.get() || !self.deletion_acknowledged.get() {
+            return;
+        }
+        if self.close_confirmed.get() {
+            self.retire_acknowledged();
             return;
         }
         let close = self.close_controller.borrow_mut().take();
-        let closed = close.map_or(Ok(()), |close| close());
+        let Some(close) = close else {
+            return;
+        };
+        let closed = close();
         if let Err(error) = closed {
             crate::diagnostics::write(
                 "webview",
@@ -336,11 +404,15 @@ impl Deletion {
             return;
         }
         self.deletion_acknowledged.set(true);
-        self.retire_acknowledged();
+        self.close_after_delete();
     }
 
     fn retire_acknowledged(&self) {
-        if !self.close_confirmed.get() || !self.deletion_acknowledged.get() || self.poll() {
+        if !self.delete_accepted.get()
+            || !self.close_confirmed.get()
+            || !self.deletion_acknowledged.get()
+            || self.poll()
+        {
             return;
         }
         let retired = self.ledger.retire(&self.name);
@@ -367,7 +439,7 @@ impl Deletion {
             let _ = close();
         }
         let profile = self.profile.borrow_mut().take();
-        if let Some(profile) = profile {
+        if let Some(profile) = profile.filter(|_| !self.clear_only) {
             unsafe {
                 let _ = profile.remove_Deleted(self.token.get());
             }
@@ -385,9 +457,12 @@ impl Deletion {
     #[cfg(test)]
     pub(crate) fn diagnostic_state(&self) -> String {
         format!(
-            "result={:?},delete_requested={},expired={}",
+            "result={:?},delete_requested={},accepted={},acknowledged={},closed={},expired={}",
             self.result.get(),
             self.delete_requested.get(),
+            self.delete_accepted.get(),
+            self.deletion_acknowledged.get(),
+            self.close_confirmed.get(),
             Instant::now() >= self.deadline
         )
     }
@@ -427,6 +502,127 @@ mod tests {
             .write(FILE, &serde_json::to_vec(&names).unwrap())
             .unwrap();
         names
+    }
+
+    #[test]
+    fn clear_only_requires_successful_clear_and_close_and_retains_ledger() {
+        for (cleared, closed, expired) in [
+            (true, true, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let mut root = crate::profile::Profile::new().unwrap();
+            let ledger = Ledger::open(root.path().to_owned()).unwrap();
+            ledger.add(NAME).unwrap();
+            let calls = Rc::new(Cell::new(0));
+            let observed = calls.clone();
+            let result = Rc::new(Cell::new(None));
+            let returned = result.clone();
+            let closes = Rc::new(Cell::new(0));
+            let closed_count = closes.clone();
+            let deletion = Deletion {
+                profile: RefCell::new(None),
+                token: Cell::new(0),
+                name: NAME.into(),
+                ledger: ledger.clone(),
+                completion: RefCell::new(Some(Box::new(move |ok| {
+                    observed.set(observed.get() + 1);
+                    returned.set(Some(ok));
+                }))),
+                result: Cell::new(None),
+                delete_requested: Cell::new(false),
+                delete_accepted: Cell::new(true),
+                clear_only: true,
+                close_controller: RefCell::new(Some(Box::new(move || {
+                    closed_count.set(closed_count.get() + 1);
+                    if closed {
+                        Ok(())
+                    } else {
+                        Err(windows::Win32::Foundation::E_FAIL.into())
+                    }
+                }))),
+                close_confirmed: Cell::new(false),
+                deletion_acknowledged: Cell::new(false),
+                deadline: if expired {
+                    Instant::now()
+                } else {
+                    Instant::now() + Duration::from_secs(10)
+                },
+            };
+            deletion.complete_clear(cleared);
+            deletion.complete_clear(true);
+            deletion.acknowledge();
+            assert_eq!(result.get(), Some(cleared && closed && !expired));
+            assert_eq!(calls.get(), 1);
+            assert_eq!(closes.get(), 1);
+            assert!(!deletion.delete_requested.get());
+            assert_eq!(
+                Ledger::open(root.path().to_owned()).unwrap().names(),
+                [NAME]
+            );
+            drop(deletion);
+            drop(ledger);
+            root.cleanup(true).unwrap();
+        }
+    }
+
+    #[test]
+    fn clear_only_close_reentry_cannot_override_cancellation_or_expiry() {
+        for expire in [false, true] {
+            let mut root = crate::profile::Profile::new().unwrap();
+            let ledger = Ledger::open(root.path().to_owned()).unwrap();
+            ledger.add(NAME).unwrap();
+            let calls = Rc::new(Cell::new(0));
+            let observed = calls.clone();
+            let slot = Rc::new(RefCell::new(std::rc::Weak::<Deletion>::new()));
+            let reentered = slot.clone();
+            let deadline = Instant::now() + Duration::from_secs(if expire { 1 } else { 10 });
+            let entered = Rc::new(Cell::new(false));
+            let entered_close = entered.clone();
+            let deletion = Rc::new(Deletion {
+                profile: RefCell::new(None),
+                token: Cell::new(0),
+                name: NAME.into(),
+                ledger: ledger.clone(),
+                completion: RefCell::new(Some(Box::new(move |ok| {
+                    assert!(!ok);
+                    observed.set(observed.get() + 1);
+                }))),
+                result: Cell::new(None),
+                delete_requested: Cell::new(false),
+                delete_accepted: Cell::new(true),
+                clear_only: true,
+                close_controller: RefCell::new(Some(Box::new(move || {
+                    entered_close.set(true);
+                    let deletion = reentered.borrow().upgrade().unwrap();
+                    assert!(!deletion.finished());
+                    if expire {
+                        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                        deletion.poll();
+                    } else {
+                        deletion.finish(false);
+                    }
+                    Ok(())
+                }))),
+                close_confirmed: Cell::new(false),
+                deletion_acknowledged: Cell::new(false),
+                deadline,
+            });
+            *slot.borrow_mut() = Rc::downgrade(&deletion);
+            deletion.complete_clear(true);
+            deletion.complete_clear(true);
+            assert!(entered.get());
+            assert_eq!(deletion.result.get(), Some(false));
+            assert_eq!(calls.get(), 1);
+            assert_eq!(
+                Ledger::open(root.path().to_owned()).unwrap().names(),
+                [NAME]
+            );
+            drop(deletion);
+            drop(ledger);
+            root.cleanup(true).unwrap();
+        }
     }
 
     #[test]
@@ -591,6 +787,8 @@ mod tests {
             }))),
             result: Cell::new(None),
             delete_requested: Cell::new(false),
+            delete_accepted: Cell::new(true),
+            clear_only: false,
             close_controller: RefCell::new(None),
             close_confirmed: Cell::new(true),
             deletion_acknowledged: Cell::new(false),
@@ -636,6 +834,8 @@ mod tests {
                 }))),
                 result: Cell::new(None),
                 delete_requested: Cell::new(requested),
+                delete_accepted: Cell::new(true),
+                clear_only: false,
                 close_controller: RefCell::new(None),
                 close_confirmed: Cell::new(true),
                 deletion_acknowledged: Cell::new(false),
@@ -664,6 +864,74 @@ mod tests {
     }
 
     #[test]
+    fn deletion_keeps_controller_until_accepted_and_acknowledged() {
+        for (synchronous, accepted, acknowledged) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (false, true, false),
+        ] {
+            let mut root = crate::profile::Profile::new().unwrap();
+            let ledger = Ledger::open(root.path().to_owned()).unwrap();
+            ledger.add(NAME).unwrap();
+            let closes = Rc::new(Cell::new(0));
+            let observed = closes.clone();
+            let result = Rc::new(Cell::new(None));
+            let returned = result.clone();
+            let deletion = Deletion {
+                profile: RefCell::new(None),
+                token: Cell::new(0),
+                name: NAME.into(),
+                ledger: ledger.clone(),
+                completion: RefCell::new(Some(Box::new(move |ok| returned.set(Some(ok))))),
+                result: Cell::new(None),
+                delete_requested: Cell::new(false),
+                delete_accepted: Cell::new(false),
+                clear_only: false,
+                close_controller: RefCell::new(Some(Box::new(move || {
+                    observed.set(observed.get() + 1);
+                    Ok(())
+                }))),
+                close_confirmed: Cell::new(false),
+                deletion_acknowledged: Cell::new(false),
+                deadline: Instant::now() + Duration::from_secs(if acknowledged { 10 } else { 1 }),
+            };
+            deletion.request_delete_with(|| {
+                if synchronous {
+                    deletion.acknowledge();
+                }
+                assert!(!deletion.finished());
+                assert_eq!(closes.get(), 0);
+                assert_eq!(ledger.names(), [NAME]);
+                if accepted {
+                    Ok(())
+                } else {
+                    Err(windows::Win32::Foundation::E_FAIL.into())
+                }
+            });
+            if !synchronous {
+                assert_eq!(closes.get(), 0);
+                assert_eq!(result.get(), None);
+                assert_eq!(ledger.names(), [NAME]);
+                if acknowledged {
+                    deletion.acknowledge();
+                } else {
+                    std::thread::sleep(deletion.deadline.saturating_duration_since(Instant::now()));
+                    assert!(deletion.poll());
+                }
+            }
+            assert_eq!(closes.get(), 1);
+            assert_eq!(result.get(), Some(accepted && acknowledged));
+            assert_eq!(ledger.names().is_empty(), accepted && acknowledged);
+            deletion.acknowledge();
+            assert_eq!(closes.get(), 1);
+            drop(deletion);
+            drop(ledger);
+            root.cleanup(true).unwrap();
+        }
+    }
+
+    #[test]
     fn requested_deletion_acknowledgement_retires_once_after_durable_write() {
         let mut root = crate::profile::Profile::new().unwrap();
         let ledger = Ledger::open(root.path().to_owned()).unwrap();
@@ -683,6 +951,8 @@ mod tests {
             }))),
             result: Cell::new(None),
             delete_requested: Cell::new(true),
+            delete_accepted: Cell::new(true),
+            clear_only: false,
             close_controller: RefCell::new(None),
             close_confirmed: Cell::new(true),
             deletion_acknowledged: Cell::new(false),
@@ -725,6 +995,8 @@ mod tests {
             }))),
             result: Cell::new(None),
             delete_requested: Cell::new(true),
+            delete_accepted: Cell::new(true),
+            clear_only: false,
             close_controller: RefCell::new(None),
             close_confirmed: Cell::new(true),
             deletion_acknowledged: Cell::new(false),
@@ -765,6 +1037,8 @@ mod tests {
                 }))),
                 result: Cell::new(None),
                 delete_requested: Cell::new(true),
+                delete_accepted: Cell::new(true),
+                clear_only: false,
                 close_controller: RefCell::new(None),
                 close_confirmed: Cell::new(false),
                 deletion_acknowledged: Cell::new(false),
@@ -818,6 +1092,8 @@ mod tests {
             completion: RefCell::new(Some(Box::new(|ok| assert!(!ok)))),
             result: Cell::new(None),
             delete_requested: Cell::new(true),
+            delete_accepted: Cell::new(true),
+            clear_only: false,
             close_controller: RefCell::new(Some(Box::new(move || {
                 observed.set(observed.get() + 1);
                 Ok(())
@@ -857,6 +1133,8 @@ mod tests {
             }))),
             result: Cell::new(None),
             delete_requested: Cell::new(false),
+            delete_accepted: Cell::new(true),
+            clear_only: false,
             close_controller: RefCell::new(None),
             close_confirmed: Cell::new(true),
             deletion_acknowledged: Cell::new(false),

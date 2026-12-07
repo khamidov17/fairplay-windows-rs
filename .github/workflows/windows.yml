@@ -85,6 +85,18 @@ jobs:
           $summaryExit = $LASTEXITCODE
           if ($testExit -ne 0) { exit $testExit }
           exit $summaryExit
+      - name: Collect isolated screen-check diagnostics
+        if: always()
+        shell: pwsh
+        run: |
+          $source = Join-Path $env:LOCALAPPDATA "FairPlay/logs/screen-check"
+          New-Item -ItemType Directory -Force out/validation | Out-Null
+          foreach ($name in @("fairplay-diag.log", "fairplay-diag.log.old")) {
+            $path = Join-Path $source $name
+            if (Test-Path -LiteralPath $path) {
+              Get-Content -LiteralPath $path -Tail 48 | Set-Content -LiteralPath "out/validation/screen-check-$name" -Encoding utf8
+            }
+          }
       - name: Preserve Windows test diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -93,6 +105,7 @@ jobs:
           path: |
             out/validation/windows-tests.log
             out/validation/windows-test-failures.txt
+            out/validation/screen-check-*.log*
           if-no-files-found: ignore
           retention-days: 14
       - name: Build all Windows crates

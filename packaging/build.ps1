@@ -58,7 +58,7 @@ $packages = @("-p", "fp-update")
 foreach ($p in @($ShellPackage, $WatchdogPackage)) {
     if ($p -and ($packages -notcontains $p)) { $packages += @("-p", $p) }
 }
-$profileArgs = if ($BuildProfile -eq "release") { @("--release") } else { @("--profile", $BuildProfile) }
+[string[]]$profileArgs = if ($BuildProfile -eq "release") { @("--release") } else { @("--profile", $BuildProfile) }
 if ([string]::IsNullOrWhiteSpace($ShellPackage) -or [string]::IsNullOrWhiteSpace($ShellBin)) { throw "A package and executable name are required." }
 $metadata = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json)
 if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed." }

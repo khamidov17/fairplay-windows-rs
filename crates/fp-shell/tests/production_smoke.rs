@@ -155,7 +155,18 @@ fn screen_selftest_renders_real_webview_on_hidden_desktop_and_cleans_its_profile
         env!("CARGO_BIN_EXE_fairplay"),
         Duration::from_secs(45),
     );
-    assert!(ok, "{detail}");
+    let evidence = fp_app::win::data_dir()
+        .and_then(|directory| {
+            fp_windows::diagnostic_log::LogStore::new(directory.join("logs").join("screen-check"))
+                .recent(24)
+        })
+        .map(|lines| lines.join("\n"))
+        .unwrap_or_else(|error| format!("screen-check diagnostics unavailable: {error}"));
+    assert!(ok, "{detail}\n{evidence}");
+    assert!(
+        evidence.contains("screen-check completed result=0"),
+        "screen-check did not retain its completion diagnostic: {evidence}"
+    );
     assert_eq!(input_desktop_name(), before);
 }
 

@@ -44,3 +44,35 @@ function Test-AppHealthEvidence($journal, [string]$health, [string]$version, [lo
         $journal.to -ceq $version -and $journal.starts -ge 1 -and $journal.starts -le 2 -and
         $journal.updated -ge $seededAt -and $health -ceq $version
 }
+
+function Open-AppHealthEvidenceFile([string]$path) {
+    return [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+        ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+}
+
+function Read-AppHealthEvidenceFile([string]$path) {
+    $stream = Open-AppHealthEvidenceFile $path
+    try {
+        $limit = 65536
+        $bytes = [byte[]]::new($limit + 1)
+        $length = 0
+        while ($length -lt $bytes.Length) {
+            $read = $stream.Read($bytes, $length, $bytes.Length - $length)
+            if ($read -eq 0) { break }
+            $length += $read
+        }
+        if ($length -gt $limit) { throw [IO.InvalidDataException]::new("App health evidence exceeds 65536 bytes.") }
+        return [Text.UTF8Encoding]::new($false, $true).GetString($bytes, 0, $length)
+    } finally { $stream.Dispose() }
+}
+
+function Wait-AppHealthProcessExit($process, [int]$timeoutMs) {
+    if ($process.WaitForExit($timeoutMs)) { return $true }
+    $process.Kill($true)
+    if (-not $process.WaitForExit(10000)) { throw "Owned process termination is unconfirmed; preserving installation." }
+    return $false
+}
+
+function Assert-AppHealthCleanupAuthority([bool]$setupExited, [bool]$appExited) {
+    if (-not $setupExited -or -not $appExited) { throw "Refusing uninstall while an owned process termination is unconfirmed." }
+}

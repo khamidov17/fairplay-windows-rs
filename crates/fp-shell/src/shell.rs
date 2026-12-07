@@ -86,6 +86,8 @@ struct PendingPane {
 struct PendingProfileWipe {
     pane: Rc<Pane>,
     deadline: Instant,
+    clear_only: bool,
+    done: ProfileCleanupDone,
 }
 
 struct ControllerCompletion<'a>(&'a Shell);
@@ -985,6 +987,16 @@ impl Shell {
                         shell.layout();
                     }
                     Err(error) => {
+                        crate::diagnostics::write(
+                            "webview",
+                            &format!(
+                                "Browser pane creation failed: view={} key={} university={} HRESULT 0x{:08x}",
+                                view.brain_id,
+                                view.key,
+                                view.state.borrow().university_profile,
+                                error.code().0 as u32
+                            ),
+                        );
                         shell.application_event(fp_app::api::Event::ViewFailed {
                             view: view.brain_id,
                             reason: format!(
@@ -1008,10 +1020,10 @@ impl Shell {
         let environment = self.env.borrow().clone();
         let processes = crate::lifecycle::process_snapshot(environment.as_ref());
         format!(
-            "state={:?} stage={} processes={}",
-            self.lifecycle.borrow(),
+            "processes={} stage={} state={:?}",
+            processes,
             self.stage.get(),
-            processes
+            self.lifecycle.borrow()
         )
     }
 
@@ -1022,6 +1034,7 @@ impl Shell {
                 wipe.pane.mark_data_cleared(false);
                 self.active_profile_wipes.borrow_mut().remove(&wipe.pane.id);
                 self.lifecycle.borrow_mut().cleanup_completed();
+                (wipe.done)(false);
                 crate::diagnostics::write(
                     "webview",
                     "private profile cleanup timed out waiting for controller completion",
@@ -1047,6 +1060,7 @@ impl Shell {
         done: Box<dyn FnOnce(bool)>,
         deadline: Instant,
         close_controller: Box<dyn FnOnce() -> Result<()>>,
+        clear_only: bool,
     ) {
         let ledger = self.profile_ledger.borrow().clone();
         let Some(ledger) = ledger else {
@@ -1056,7 +1070,12 @@ impl Shell {
         };
         self.lifecycle.borrow_mut().cleanup_requested();
         let weak = self.me.borrow().clone();
-        let deletion = crate::private_profiles::Deletion::start(
+        let start = if clear_only {
+            crate::private_profiles::Deletion::start_clear
+        } else {
+            crate::private_profiles::Deletion::start
+        };
+        let deletion = start(
             profile,
             ledger,
             Box::new(move |ok| {
@@ -1072,17 +1091,26 @@ impl Shell {
     }
 
     pub(crate) fn wipe_pane(&self, pane: &Rc<Pane>) {
-        if !self.active_profile_wipes.borrow_mut().insert(pane.id) {
+        self.clean_pane(pane, false, Box::new(|_| {}));
+    }
+
+    fn clean_pane(&self, pane: &Rc<Pane>, clear_only: bool, done: ProfileCleanupDone) {
+        let inserted = self.active_profile_wipes.borrow_mut().insert(pane.id);
+        if !inserted {
+            done(false);
             return;
         }
         let wipe = PendingProfileWipe {
             pane: pane.clone(),
             deadline: Instant::now() + Duration::from_secs(10),
+            clear_only,
+            done,
         };
         self.lifecycle.borrow_mut().cleanup_requested();
         if pane.close().is_err() {
             self.active_profile_wipes.borrow_mut().remove(&pane.id);
             self.lifecycle.borrow_mut().cleanup_completed();
+            (wipe.done)(false);
             return;
         }
         if self.pending_controllers.get() == 0 {
@@ -1107,9 +1135,15 @@ impl Shell {
             if !ok {
                 eprintln!("Private browser profile cleanup will be retried on the next start.");
             }
+            (wipe.done)(ok);
         });
         if let Some(owner) = owner {
-            owner.create_profile_cleanup(wipe.pane.profile_name().to_owned(), done, wipe.deadline);
+            owner.create_profile_operation(
+                wipe.pane.profile_name().to_owned(),
+                done,
+                wipe.deadline,
+                wipe.clear_only,
+            );
         } else {
             done(false);
         }
@@ -1145,6 +1179,16 @@ impl Shell {
         done: Box<dyn FnOnce(bool)>,
         deadline: Instant,
     ) {
+        self.create_profile_operation(name, done, deadline, false);
+    }
+
+    fn create_profile_operation(
+        self: &Rc<Self>,
+        name: String,
+        done: ProfileCleanupDone,
+        deadline: Instant,
+        clear_only: bool,
+    ) {
         let environment = self.env.borrow().clone();
         let valid = self.profile_ledger.borrow().as_ref().is_some_and(|ledger| {
             ledger
@@ -1177,7 +1221,7 @@ impl Shell {
                         move |status, controller| {
                             if let Some(shell) = weak.upgrade() {
                                 shell.complete_profile_cleanup_request(
-                                    &slot_cb, status, controller, deadline,
+                                    &slot_cb, status, controller, deadline, clear_only,
                                 );
                             } else if let Some(controller) = controller {
                                 let _ = controller.Close();
@@ -1206,6 +1250,7 @@ impl Shell {
         status: Result<()>,
         controller: Option<ICoreWebView2Controller>,
         deadline: Instant,
+        clear_only: bool,
     ) {
         let done = slot.borrow_mut().take();
         if let Some(done) = done {
@@ -1216,6 +1261,7 @@ impl Shell {
                 done,
                 deadline,
                 |controller| unsafe { controller.Close() },
+                clear_only,
             );
         } else {
             self.close_unowned_controller(controller);
@@ -1229,6 +1275,7 @@ impl Shell {
         done: Box<dyn FnOnce(bool)>,
         deadline: Instant,
         close: impl FnOnce(&ICoreWebView2Controller) -> Result<()> + 'static,
+        clear_only: bool,
     ) {
         let profile = status.and_then(|()| {
             let controller = controller.as_ref().ok_or_else(|| Error::from(E_POINTER))?;
@@ -1246,6 +1293,7 @@ impl Shell {
                 done,
                 deadline,
                 Box::new(move || controller.as_ref().map(close).transpose().map(|_| ())),
+                clear_only,
             ),
             Err(_) => {
                 if let Some(controller) = controller {
@@ -2012,7 +2060,11 @@ impl Shell {
             }
             UiCommand::ClearSiteData { view, keep_hosts } => {
                 if let Some(owner) = self.view_by_brain(view) {
-                    if owner.state.borrow().university_profile {
+                    if owner.state.borrow().university_profile
+                        || (keep_hosts.is_empty()
+                            && (owner.state.borrow().shared_profile
+                                || owner.state.borrow().borrowed_private_owner.is_some()))
+                    {
                         self.application_event(Event::SiteDataCleared { view, ok: false });
                         return;
                     }
@@ -2043,18 +2095,22 @@ impl Shell {
                                 let remaining = remaining.clone();
                                 let successful = successful.clone();
                                 let shell = Rc::downgrade(self);
-                                pane.clear_all(Box::new(move |ok| {
-                                    successful.set(successful.get() && ok);
-                                    remaining.set(remaining.get().saturating_sub(1));
-                                    if remaining.get() == 0
-                                        && let Some(shell) = shell.upgrade()
-                                    {
-                                        shell.application_event(Event::SiteDataCleared {
-                                            view,
-                                            ok: successful.get(),
-                                        });
-                                    }
-                                }));
+                                self.clean_pane(
+                                    &pane,
+                                    true,
+                                    Box::new(move |ok| {
+                                        successful.set(successful.get() && ok);
+                                        remaining.set(remaining.get().saturating_sub(1));
+                                        if remaining.get() == 0
+                                            && let Some(shell) = shell.upgrade()
+                                        {
+                                            shell.application_event(Event::SiteDataCleared {
+                                                view,
+                                                ok: successful.get(),
+                                            });
+                                        }
+                                    }),
+                                );
                             }
                         }
                     } else {
@@ -3226,6 +3282,7 @@ impl Shell {
     }
 
     pub fn close_everything(&self) {
+        self.stopping.set(true);
         if let Some(context) = self.native_context.borrow().as_ref() {
             context.stop();
         }

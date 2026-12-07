@@ -261,6 +261,90 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     exercise_panel_controls(&shell, &parent, &rules);
     exercise_draft_capture_and_recovery(&parent_pane, &origin);
     exercise_all_profile_cookie_cleanup(&parent_pane);
+    let mut shared_spec = view(53, Some(format!("{origin}/shared")));
+    shared_spec.profile = ProfileKind::Shared;
+    shell.open_view(shared_spec);
+    pump_until("shared sentinel navigation", || {
+        shell
+            .view_by_brain(53)
+            .and_then(|view| view.main_pane())
+            .is_some_and(|pane| source(&pane) == format!("{origin}/shared"))
+    });
+    let shared_view = shell.view_by_brain(53).unwrap();
+    let shared_pane = shared_view.main_pane().unwrap();
+    assert_eq!(
+        evaluate(
+            &shared_pane,
+            "localStorage.setItem('keep-proof','preserved'); true"
+        ),
+        true
+    );
+    shell.application_command(UiCommand::ClearSiteData {
+        view: 53,
+        keep_hosts: Vec::new(),
+    });
+    assert!(shared_pane.core().is_some());
+    assert_eq!(
+        evaluate(&shared_pane, "localStorage.getItem('keep-proof')"),
+        "preserved"
+    );
+    shell.open_view(view(54, Some(format!("{origin}/overlap"))));
+    pump_until("overlap clear navigation", || {
+        shell
+            .view_by_brain(54)
+            .and_then(|view| view.main_pane())
+            .is_some_and(|pane| source(&pane) == format!("{origin}/overlap"))
+    });
+    let overlap_view = shell.view_by_brain(54).unwrap();
+    let overlap_pane = overlap_view.main_pane().unwrap();
+    let overlap_name = overlap_pane.profile_name().to_owned();
+    shell.pending_controllers.set(1);
+    shell.lifecycle.borrow_mut().controller_requested();
+    let overlap_result = Rc::new(Cell::new(None));
+    let overlap_done = overlap_result.clone();
+    shell.clean_pane(
+        &overlap_pane,
+        true,
+        Box::new(move |ok| overlap_done.set(Some(ok))),
+    );
+    shell.remove_view(&overlap_view, true);
+    assert_eq!(shell.pending_profile_wipes.borrow().len(), 1);
+    shell.controller_completed();
+    pump_until("overlap clear acknowledgement", || {
+        shell.poll_profile_deletions();
+        overlap_result.get().is_some()
+    });
+    assert_eq!(overlap_result.get(), Some(true));
+    assert!(
+        shell
+            .profile_ledger
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .names()
+            .contains(&overlap_name)
+    );
+    let retried = Rc::new(Cell::new(None));
+    let retried_done = retried.clone();
+    shell.create_profile_cleanup(
+        overlap_name.clone(),
+        Box::new(move |ok| retried_done.set(Some(ok))),
+        Instant::now() + Duration::from_secs(10),
+    );
+    pump_until("overlap orphan cleanup retry", || {
+        shell.poll_profile_deletions();
+        retried.get().is_some()
+    });
+    assert_eq!(retried.get(), Some(true));
+    assert!(
+        !shell
+            .profile_ledger
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .names()
+            .contains(&overlap_name)
+    );
     shell.open_view(view(51, Some(format!("{origin}/wipe-parent"))));
     pump_until("wipe parent navigation", || {
         shell
@@ -270,6 +354,14 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     });
     let wipe_parent = shell.view_by_brain(51).unwrap();
     let wipe_pane = wipe_parent.main_pane().unwrap();
+    let wipe_profile = wipe_pane.profile_name().to_owned();
+    assert_eq!(
+        evaluate(
+            &wipe_pane,
+            "localStorage.setItem('wipe-proof','secret'); document.cookie='wipe_proof=secret; Path=/'; true"
+        ),
+        true
+    );
     next.set(52);
     assert_eq!(
         evaluate(&wipe_pane, "window.open('/wipe-child'); true"),
@@ -297,8 +389,66 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     });
     assert!(!shell.cancelled_popups.borrow().contains(&52));
     assert!(shell.view_by_brain(52).is_none());
-    pump_until("all-data wipe acknowledgement", || wipe_pane.data_cleared());
+    pump_until("all-data wipe acknowledgement", || {
+        shell.poll_profile_deletions();
+        wipe_pane.data_cleared()
+    });
+    assert!(
+        shell
+            .profile_ledger
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .names()
+            .contains(&wipe_profile)
+    );
+    let cleared = test_controller_with_profile(&shell, Some(&wipe_profile));
+    let cleared_web = unsafe { cleared.CoreWebView2().unwrap() };
+    unsafe {
+        cleared_web
+            .Navigate(&HSTRING::from(format!("{origin}/cleared")))
+            .unwrap()
+    };
+    pump_until("cleared profile navigation", || unsafe {
+        let mut title = windows::core::PWSTR::null();
+        cleared_web.DocumentTitle(&mut title).is_ok() && take_pwstr(title) == "Popup fixture"
+    });
+    let proof = Rc::new(RefCell::new(None));
+    let received = proof.clone();
+    unsafe {
+        cleared_web
+            .ExecuteScript(
+                w!("[localStorage.getItem('wipe-proof'), document.cookie]"),
+                &ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
+                    status?;
+                    *received.borrow_mut() = Some(json);
+                    Ok(())
+                })),
+            )
+            .unwrap();
+    }
+    pump_until("cleared profile data", || proof.borrow().is_some());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(proof.borrow().as_ref().unwrap()).unwrap(),
+        serde_json::json!([null, ""])
+    );
+    unsafe { cleared.Close().unwrap() };
     shell.remove_view(&wipe_parent, true);
+    pump_until("cleared profile final deletion", || {
+        shell.poll_profile_deletions();
+        !shell
+            .profile_ledger
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .names()
+            .contains(&wipe_profile)
+    });
+    assert_eq!(
+        evaluate(&shared_pane, "localStorage.getItem('keep-proof')"),
+        "preserved"
+    );
+    shell.remove_view(&shared_view, false);
     next.set(42);
     let asset_root = std::env::temp_dir().join(format!(
         "fairplay-assets-browser-{}-{}",
@@ -684,9 +834,12 @@ fn default_profile_keeps_offline_answers_across_browser_environment_restart() {
                 .unwrap()
                 .contains("native_login")
         );
+        let prior_result = shell.result();
         shell.close_everything();
+        assert!(shell.stopping.get());
         drop(pane);
         pump_until("persistent browser shutdown", || shell.lifecycle_settled());
+        assert_eq!(shell.result(), prior_result);
         assert!(shell.cleanup_fallback_profile(true));
         profile.cleanup(true).unwrap();
         drop(profile);
@@ -1406,6 +1559,7 @@ fn exercise_profile_sweep_completion_ownership(shell: &Rc<Shell>) {
             Err(Error::from(E_FAIL)),
             Some(controller),
             Instant::now() + Duration::from_secs(10),
+            false,
         );
         assert!(unsafe { webview.Navigate(w!("about:blank")) }.is_err());
         assert_eq!(shell.pending_controllers.get(), 1);
@@ -1415,6 +1569,7 @@ fn exercise_profile_sweep_completion_ownership(shell: &Rc<Shell>) {
             Err(Error::from(E_FAIL)),
             None,
             Instant::now(),
+            false,
         );
         assert_eq!(calls.get(), 1);
         assert_eq!(shell.pending_controllers.get(), 1);
@@ -1425,6 +1580,8 @@ fn exercise_profile_sweep_completion_ownership(shell: &Rc<Shell>) {
 }
 
 fn browser_fixture_state(shell: &Shell, view: u32) -> String {
+    let context = shell.native_context.borrow().clone();
+    let native = context.map(|context| context.diagnostic());
     let view = shell.view_by_brain(view);
     let pane = view.as_ref().and_then(|view| view.main_pane());
     let core = pane.as_ref().and_then(|pane| pane.core());
@@ -1436,7 +1593,7 @@ fn browser_fixture_state(shell: &Shell, view: u32) -> String {
         (source, title)
     });
     format!(
-        "stage={} result={} pending={} view={} pane={} identity={identity:?}",
+        "stage={} result={} pending={} view={} pane={} identity={identity:?} native={native:?}",
         shell.stage.get(),
         shell.result.get(),
         shell.pending_controllers.get(),
@@ -1479,6 +1636,7 @@ fn exercise_profile_sweep_close_failure(shell: &Rc<Shell>) {
             observed.set(true);
             Err(Error::from(E_FAIL))
         },
+        false,
     );
     pump_until("cleanup controller close failure", || {
         shell.poll_profile_deletions();

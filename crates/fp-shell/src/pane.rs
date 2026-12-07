@@ -108,6 +108,7 @@ pub struct Pane {
     controller: RefCell<Option<ICoreWebView2Controller>>,
     close_result: Cell<Option<HRESULT>>,
     assets: RefCell<Option<Rc<crate::asset_server::AssetServer>>>,
+    #[cfg(test)]
     profile: ICoreWebView2Profile,
     profile_name: String,
     data_cleared: Cell<bool>,
@@ -232,6 +233,7 @@ impl Pane {
             controller: RefCell::new(Some(controller.clone())),
             close_result: Cell::new(None),
             assets: RefCell::new(None),
+            #[cfg(test)]
             profile,
             profile_name,
             data_cleared: Cell::new(false),
@@ -1165,43 +1167,6 @@ impl Pane {
         if let Some(webview) = self.webview() {
             unsafe {
                 let _ = webview.Stop();
-            }
-        }
-    }
-
-    pub(crate) fn clear_all(self: &Rc<Self>, done: Box<dyn FnOnce(bool)>) {
-        if self.close().is_err() {
-            done(false);
-            return;
-        }
-        if self.data_cleared.get() {
-            done(true);
-            return;
-        }
-        let callback = Rc::new(RefCell::new(Some(done)));
-        let completed = callback.clone();
-        let weak = Rc::downgrade(self);
-        let result = self
-            .profile
-            .cast::<ICoreWebView2Profile2>()
-            .and_then(|profile| unsafe {
-                profile.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(
-                    move |result| {
-                        if let Some(pane) = weak.upgrade() {
-                            pane.data_cleared.set(result.is_ok());
-                        }
-                        let done = completed.borrow_mut().take();
-                        if let Some(done) = done {
-                            done(result.is_ok());
-                        }
-                        Ok(())
-                    },
-                )))
-            });
-        if result.is_err() {
-            let done = callback.borrow_mut().take();
-            if let Some(done) = done {
-                done(false);
             }
         }
     }

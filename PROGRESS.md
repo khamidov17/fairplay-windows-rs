@@ -2,6 +2,31 @@
 
 STATUS: IN PROGRESS
 
+## Round 24 checkpoint
+
+Inherited round-23 edits were preserved and externally checkpointed as `e8c0f2c`. Four runtime slots covered shell cleanup, updater/installed-App acceptance, independent review/native input, and coordinator integration. This team performed no Git mutations, remote-service calls, prohibited-directory reads or source-sibling writes.
+
+The supplied report advanced to **round 23 at `e8c0f2c`: package `47771712573` succeeds; native `47771712487` fails**, checked December 7 at 15:37:24 CST. The native failure digest now contains three shell cases (orphan-profile acknowledgement, failed-close-fixture cleanup and hidden-screen Engine20); `fp-windows` reports 209 passed. Installed-App health additionally fails at Cargo invocation before launch. Current round-24 native success is not established.
+
+Implemented and independently reviewed:
+
+- Full private site-data clear uses an owned live hidden controller after original panes close. Success requires clear acknowledgement, successful helper closure and the original deadline. Clear-only retains the ledger; subsequent deletion still requires actual Deleted acknowledgement. Persistent/shared and borrowed private owners are protected. Native regressions cover storage/cookies, persistent data preservation, overlapping close/orphan retry, failures, cancellation, expiry and repeated/reentrant callbacks.
+- Mouse probe matching no longer requires undefined movement payload to equal zero. Exact nonzero marker, injected WM_MOUSEMOVE and actual callback observation remain mandatory. Arbitrary payload cases are covered in the Windows callback fixture; no native resolution is claimed.
+- Installed-App evidence readers allow atomic replacement and enforce bounded strict UTF-8 reads. Setup/version/child/supervisor timeouts require confirmed termination; unknown process/observation state refuses uninstall. PowerShell sharing and cleanup-authority regressions await Windows execution.
+- Bounded native-context HRESULT/process and pane-creation diagnostics distinguish browser failures. The hidden-screen child now opens a dedicated protected diagnostic log only after admission and flushes before readiness; native tests and CI retain bounded failure evidence without enabling inherited handles.
+- Fresh Windows evidence prompted retaining the cleanup controller through actual Deleted acknowledgement, then requiring successful Close before ledger retirement. Successful Delete HRESULT is a separate gate for synchronous callbacks. This preserves authority and deadlines but remains an unproven native ordering candidate. Explicit teardown now marks stopping before closing controllers, preventing expected browser exit from overwriting the prior result as an engine failure.
+- Fixed the installed-App job Cargo argument failure: explicitly typed PowerShell profile arrays prevent the single release option being splatted as characters. The existing pre-build fixture test now exercises actual assignment/native argument boundaries for release/dist/dev.
+- A late source audit detected external edits to server `connect/site_api.py` and `connect/v2.py`. Optional exam discovery for site-declared connector redemption is backward compatible with named redemption and does not change the desktop signed schema. Nine new real-server assertions per transport cover identity/end, named compatibility, wrong exam, foreign site, ordinary exam refusal, replay and continued session use. Refreshed source evidence: `docs/source-refresh-round-24.md` and `docs/source-snapshot-round-24.tsv`.
+
+Validation: baseline/final host workspace **1,461 tests pass, zero failed/ignored**; host Clippy, Windows all-target check/Clippy with optional App driver and warnings denied, formatting and diff checks pass. Python tooling passes **73 cases**. Initial server suites pass 731 assertions; refreshed coordinator/managed suites pass **511 assertions** after adding source-change coverage. The initial refreshed invocation loaded an in-flight fixture without its required reopen and failed before discovery; the corrected frozen fixture passes, with failed evidence retained. Refreshed App suites pass 119 per transport, giving **749 total assertions**; all 943 refreshed source hashes match. Exact results and retained failed-run evidence are in `docs/validation-round-24.md`. Final frozen Windows format/check/Clippy pass (`out/round-24-handoff-static.json`); disk remains above 2 GiB (about 9.3 GiB at handoff). Reviews: `docs/round-24-{shell,update,review}.md`.
+
+Component acceptance (not whole-app parity):
+
+- [ ] Execute current installer gate, mouse and clear/delete/controller regressions on Windows; obtain fresh native CI results.
+- [ ] Execute actual installed-App seeded health fixture and its observation/cleanup tests; full download/apply/recovery/rollback remains open.
+- [ ] Resolve persistent-navigation, browser shutdown and hidden-screen failures from fresh diagnostics; establish a bounded hidden-child diagnostic route without broad handle inheritance.
+- [ ] Complete physical lockdown/restoration/device/crash/relaunch, C# migration and institutional SSO/clipboard/Exit acceptance; measure current package size and comparable production host RAM. STATUS remains IN PROGRESS.
+
 ## Round 23 checkpoint
 
 Inherited round-22 work was externally checkpointed during startup as `a14b9f5`; it is preserved. Four available runtime slots covered installer/installed-App acceptance, shell cleanup, independent native review/mouse and coordinator validation. This team performed no Git mutations, remote-service calls, prohibited-directory reads or source-sibling writes.
@@ -536,13 +561,13 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md`. Round-23 latest report covers **round 22 at `a14b9f5`**, native `47768910437` and package `47768910471`, both failed. Require a run containing round-23 changes before claiming these repairs or green CI.
-2. Preserve this checkpoint and read `docs/validation-round-23.md` and `docs/round-23-{update,shell,review}.md`. Coordinator owns commits/pushes. Check uncommitted work, disk and source hashes; use all four runtime slots with independent review.
-3. Verify Setup and held-gate regression pass with actual `exam-update.gate` exclusion. Root `.lock` and nested `.gate` remain data. Never release the gate to make inventory pass.
-4. Verify exact-marker native mouse callbacks with the u32 carrier. If still failing, inspect observed flag/marker/data diagnostic; carrier truncation is unproven. Preserve actual callback health and no cursor movement/input counting.
-5. Execute hidden cleanup-controller owner/orphan paths, repeated failed Pane Close, acknowledgement-before-close, failure/cancellation/expiry and native close-failure regressions. Do not query profile identity after closing its last controller or retire evidence without Close and Deleted acknowledgement. Review new browser process/lifecycle and persistent-navigation diagnostics for unresolved shutdown/hidden-screen/navigation failures; no timeout relaxation is justified yet.
-6. Execute the separate `installed_app_health` CI job. It uses a fixture-configured genuine release package, normal App desktop supervisor and seeded Swapped journal, not fp-update-probe. Full actual-App update/download/recovery/rollback remains required after this narrow health fixture passes.
-7. Complete physical lockdown/device, crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Rebuild/remeasure final configured downloads and comparable production RAM.
-8. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and fresh Windows CI pass.
+1. Read `ci/LAST-RUN.md` and uncommitted changes. Round-24 latest report covers round-23 `e8c0f2c`: package passes, native fails three shell cases and installed health build invocation. Require a run containing current round-24 changes before claiming native repairs or green CI. Coordinator owns commits and pushes.
+2. Read `docs/validation-round-24.md` and `docs/round-24-{shell,update,review}.md`. Use all four runtime slots, preserve checkpoint edits and check disk before builds.
+3. Verify current source against `docs/source-snapshot-round-24.tsv`; two server files changed externally this round. See `docs/source-refresh-round-24.md`. Preserve connector named-redemption compatibility and optional site-declared discovery restrictions.
+4. Execute installer held `exam-update.gate` inventory and setup regressions. Never release the gate to make inventory pass. Execute exact-marker native mouse tests; arbitrary WM_MOUSEMOVE payload is not identity, and successful SendInput alone never proves callback health.
+5. Execute live cleanup-controller clear/delete, failed Close, overlap/orphan retry, cancellation, expiry and acknowledgement regressions. Clear-only never retires the ledger; Delete needs actual acknowledgement. Inspect new native environment/controller HRESULT/process evidence for persistent navigation and browser shutdown.
+6. Hidden-screen selftest now writes a dedicated protected log after admission and flushes before signalling readiness; inspect its HRESULT and bounded CI log tails if Engine20 remains. Do not broadly enable handle inheritance or weaken hidden-desktop checks.
+7. Execute `installed_app_health` and PowerShell evidence-sharing/process-cleanup cases. It uses a genuine fixture-configured release App through its production supervisor but only seeds Swapped health; actual download/swap/recovery/rollback remains required.
+8. Complete physical lockdown/device/crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Rebuild/measure final configured download and comparable production RAM. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and current Windows CI pass.
 
-Suggested checkpoint groups: actual installer gate filename; pane/controller profile cleanup and acknowledgement gating; mouse candidate diagnostics; actual installed-App health fixture/workflow; validation and handoff records.
+Suggested checkpoint groups: live private clear and native browser diagnostics; native mouse matching; installed-App observer and cleanup authority; source refresh and connector compatibility coverage; validation/handoff.

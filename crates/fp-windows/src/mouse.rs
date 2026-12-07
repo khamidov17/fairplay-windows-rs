@@ -340,7 +340,6 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 && native.flags & LLMHF_INJECTED != 0
                 && state.shared.marker != 0
                 && native.dwExtraInfo == state.shared.marker
-                && native.mouseData == 0
             {
                 state
                     .shared
@@ -733,18 +732,22 @@ mod tests {
             dwExtraInfo: shared.marker,
             ..Default::default()
         };
-        assert_eq!(
-            unsafe {
-                callback(
-                    HC_ACTION as i32,
-                    WM_MOUSEMOVE as _,
-                    &native as *const _ as _,
-                )
-            },
-            1
-        );
-        assert!(shared.probe_seen.load(Ordering::Acquire));
-        assert_eq!(shared.synthetic.load(Ordering::Acquire), 0);
+        for data in [0, 1, 0x0001_0000, u32::MAX] {
+            native.mouseData = data;
+            shared.probe_seen.store(false, Ordering::Release);
+            assert_eq!(
+                unsafe {
+                    callback(
+                        HC_ACTION as i32,
+                        WM_MOUSEMOVE as _,
+                        &native as *const _ as _,
+                    )
+                },
+                1
+            );
+            assert!(shared.probe_seen.load(Ordering::Acquire));
+            assert_eq!(shared.synthetic.load(Ordering::Acquire), 0);
+        }
         shared.probe_seen.store(false, Ordering::Release);
         shared.locked.store(true, Ordering::Release);
         assert_eq!(

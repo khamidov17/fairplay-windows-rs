@@ -226,7 +226,32 @@ class FlowFixture(shared.Fixture):
         ref = shared.b64(hashlib.sha256(key.encode()).digest())[:22]
         status, redeemed = self.site_call("redeem", {"ticket": value, "exam": ref})
         self.check("site-declared ticket redeems for the synthetic exam reference", status == 200)
-        session = {"session": redeemed["session"], "exam": ref}
+        self.check("named site-declared redemption preserves its original response shape", redeemed["exam"] == ref and "site_key" not in redeemed and "site_end" not in redeemed)
+        driver.call("reopen")
+        request = driver.call("ticket", wall_ms=self.ts(), now_ms=1)["request"]
+        status, ticket, _ = self.real(request)
+        url = driver.call("reply", id=request["id"], status=status, body=ticket, now_ms=1, wall_seconds=int(time.time()))["load"]
+        value = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["fp_ticket"][0]
+        wrong_ref = shared.b64(hashlib.sha256(b"/site-exam/another_student").digest())[:22]
+        status, refused = self.site_call("redeem", {"ticket": value, "exam": wrong_ref})
+        self.check("wrong explicit site-declared exam reference is refused without revealing ticket data", status == 404 and "session" not in refused and "site_key" not in refused)
+        status, foreign, _ = self.request("/api/dev/sites", {"origin": f"{self.scheme}://other-exam.example.test"}, self.teacher_headers())
+        self.check("foreign connector fixture registered", status == 201)
+        foreign_key = json.loads(shared.unb64(foreign["connect_key"].split(".", 1)[1]))
+        original_key = self.kid, self.secret
+        try:
+            self.kid, self.secret = foreign_key["k"], shared.unb64(foreign_key["s"])
+            self.check("foreign connector fixture authenticated", self.site_call("ping", {"mode": "report", "version": "2.0.0"})[0] == 200 and self.site_call("test", {"version": "2.0.0"})[0] == 200)
+            status, refused = self.site_call("redeem", {"ticket": value})
+            self.check("omitted exam cannot redeem another site's ticket", status == 404 and "session" not in refused and "site_key" not in refused)
+        finally:
+            self.kid, self.secret = original_key
+        status, redeemed = self.site_call("redeem", {"ticket": value})
+        self.check("site-declared ticket redeems without exam after wrong-exam and foreign-site refusals", status == 200 and redeemed["exam"] == ref and redeemed["site_key"] == "e2e_student")
+        self.check("omitted-exam redemption returns the site's original declared end", datetime.fromisoformat(redeemed["site_end"].replace("Z", "+00:00")).timestamp() == end)
+        status, replay = self.site_call("redeem", {"ticket": value})
+        self.check("omitted-exam redemption remains single-use", status == 409 and "session" not in replay)
+        session = {"session": redeemed["session"], "exam": redeemed["exam"]}
         self.check("site-declared exam progress is recorded", self.site_call("progress", session)[0] == 200)
         later = end + 1800
         status, extension = self.site_call("extend", {**session, "end": datetime.fromtimestamp(later, timezone.utc).isoformat()})
@@ -306,6 +331,8 @@ class FlowFixture(shared.Fixture):
         url = driver.call("reply", id=request["id"], status=status, body=ticket, now_ms=now, wall_seconds=int(time.time()))["load"]
         value = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["fp_ticket"][0]
         ref = shared.b64(hashlib.sha256(b"/e2e/deadline").digest())[:22]
+        status, refused = self.site_call("redeem", {"ticket": value})
+        self.check("teacher-defined exam refuses omitted-exam redemption without consuming its ticket", status == 404 and "session" not in refused and "site_key" not in refused)
         status, redeemed = self.site_call("redeem", {"ticket": value, "exam": ref})
         self.check("coordinator ticket is redeemed by the exam site", status == 200)
         self.site_call("progress", {"session": redeemed["session"], "exam": ref})

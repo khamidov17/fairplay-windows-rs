@@ -1,4 +1,5 @@
 use fp_windows::diagnostic_log::DiagnosticLog;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -7,14 +8,30 @@ pub struct Shutdown;
 impl Drop for Shutdown {
     fn drop(&mut self) {
         write("app", "shutdown");
-        if let Some(log) = LOG.get() {
-            log.flush(Duration::from_millis(750));
-        }
+        flush();
+    }
+}
+
+pub fn flush() {
+    if let Some(log) = LOG.get() {
+        log.flush(Duration::from_millis(750));
     }
 }
 
 pub fn start() -> Option<Shutdown> {
     let directory = fp_app::win::data_dir().ok()?.join("logs");
+    start_in(directory)
+}
+
+pub fn start_screen_check() -> Option<Shutdown> {
+    let directory = fp_app::win::data_dir()
+        .ok()?
+        .join("logs")
+        .join("screen-check");
+    start_in(directory)
+}
+
+fn start_in(directory: PathBuf) -> Option<Shutdown> {
     let log = DiagnosticLog::start(directory, cfg!(feature = "development")).ok()?;
     if LOG.set(log).is_ok() {
         std::panic::set_hook(Box::new(|_| {

@@ -183,6 +183,8 @@ pub fn run_self_test(args: &[String]) -> i32 {
         return 2;
     }
     let event = event.expect("test signal checked");
+    let _diagnostics = crate::diagnostics::start_screen_check();
+    crate::diagnostics::write("check", "screen-check admitted on isolated desktop");
     let result = (|| {
         if std::env::vars_os().any(|(name, _)| {
             name.to_string_lossy()
@@ -200,18 +202,26 @@ pub fn run_self_test(args: &[String]) -> i32 {
         if available.is_err() {
             return 3;
         }
-        let result = crate::prod::execute_self_test().unwrap_or_else(|error| {
-            eprintln!(
-                "Screen-check engine failed: HRESULT 0x{:08x}",
-                error.code().0 as u32
+        crate::prod::execute_self_test().unwrap_or_else(|error| {
+            crate::diagnostics::write(
+                "check",
+                &format!(
+                    "Screen-check engine failed: HRESULT 0x{:08x}",
+                    error.code().0 as u32
+                ),
             );
             crate::browser_events::SelfTestFailure::Engine.exit_code(true)
-        });
-        if result == 0 && unsafe { SetEvent(event) }.is_err() {
-            return 1;
-        }
-        result
+        })
     })();
+    crate::diagnostics::write("check", &format!("screen-check completed result={result}"));
+    crate::diagnostics::flush();
+    let result = if result == 0 && unsafe { SetEvent(event) }.is_err() {
+        crate::diagnostics::write("check", "screen-check ready signal failed");
+        crate::diagnostics::flush();
+        1
+    } else {
+        result
+    };
     unsafe {
         let _ = CloseHandle(event);
     }
