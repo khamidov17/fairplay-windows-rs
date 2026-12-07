@@ -1162,6 +1162,18 @@ impl Shell {
         status: Result<()>,
         controller: Option<ICoreWebView2Controller>,
     ) {
+        self.complete_profile_sweep_with_close(slot, status, controller, |controller| unsafe {
+            controller.Close()
+        });
+    }
+
+    fn complete_profile_sweep_with_close(
+        self: &Rc<Self>,
+        slot: &RefCell<Option<()>>,
+        status: Result<()>,
+        controller: Option<ICoreWebView2Controller>,
+        close: impl FnOnce(&ICoreWebView2Controller) -> Result<()>,
+    ) {
         let owned = slot.borrow_mut().take().is_some();
         if !owned {
             self.close_unowned_controller(controller);
@@ -1186,12 +1198,17 @@ impl Shell {
                     .Profile()
             }
         });
-        if let Some(controller) = controller {
-            unsafe {
-                let _ = controller.Close();
-            }
+        let closed = controller.as_ref().map(close).transpose();
+        if let Err(error) = &closed {
+            crate::diagnostics::write(
+                "webview",
+                &format!(
+                    "private profile sweep controller close failed: HRESULT 0x{:08x}",
+                    error.code().0 as u32
+                ),
+            );
         }
-        match profile {
+        match closed.and(profile) {
             Ok(profile) => {
                 let weak = Rc::downgrade(self);
                 self.delete_profile(

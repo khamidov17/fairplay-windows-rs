@@ -2,6 +2,28 @@
 
 STATUS: IN PROGRESS
 
+## Round 22 checkpoint
+
+Inherited round-21 edits were externally checkpointed during startup as `738aac2`; they are preserved. Four runtime slots cover updater launch failures, shell/browser cleanup, independent review/native mouse lifecycle and coordinator validation. This team performs no Git mutations, remote-service calls, prohibited-directory reads or source-sibling writes.
+
+The supplied Windows report still covers **round 20 at `973e308`: native `47765530956`, package `47765530958`, both failed**, checked December 7 at 14:50:24 CST. It predates both round-21 fixes and this round. Current Windows repair success is not established.
+
+Implemented and independently reviewed:
+
+- Mouse workers clear their thread identifier on completion; repeated stop/drop does not post after worker ownership ends. Native tests check no shutdown message reaches a reused identifier and completed workers clear their ID.
+- Orphan-profile sweep refuses clearing/deletion if temporary controller Close fails, retaining durable ledger evidence and settling only its own callback. A real owned-profile controller fixture injects failed close and checks no deletion, retained evidence and still-usable controller.
+- Native updater resume failure is exercised with a query-only duplicate of a real suspended child thread, after actual job assignment. Production cleanup must confirm child exit and zero active job processes before returning an ordinary error.
+- Message-loop and platform-startup errors now reach normal bounded browser/profile cleanup. Message-loop failure synchronously closes the window even when no browser lifecycle work remains. Native fixtures check failure preservation and window destruction; the startup fixture has a five-second deadline checked even while messages keep arriving.
+
+Host baseline and reviewed workspace tests pass **1,461 tests, zero failed/ignored**. Reviewed Windows all-target check, host/Windows Clippy with optional App driver and warnings denied, and formatting pass. Python tooling passes **73 cases**. Copied-real-server HTTP/verified HTTPS suites pass **731 assertions**, including 119 actual-App assertions per transport; browser, Windows and persistence effects remain simulated. All **943 inventoried source paths** match initial/final hashes. Final Windows-only cleanup formatting, all-target check and Clippy also pass. Evidence is recorded in `docs/validation-round-22.md`; reviews are in `docs/round-22-{update,shell,review}.md`. Disk stayed above 2 GiB. Final CI reread still covers the older `973e308` checkpoint; no current Windows success is claimed.
+
+Component acceptance (not whole-app parity):
+
+- [ ] Execute current installer held-gate, mouse lifecycle/probe, native resume/assignment cleanup and controller/deletion regressions on Windows; confirm actual reported failures clear.
+- [ ] Execute message-loop/platform failure cleanup regressions on Windows, including actual window destruction and browser shutdown.
+- [ ] Actual installed-App health/recovery/rollback remains open: package tests install/uninstall the real package, but update/health/rollback scenarios use fp-update-probe.
+- [ ] Complete physical lockdown/restoration/device, crash/relaunch, C# migration and institutional SSO/clipboard/Exit acceptance; obtain green Windows workspace/package CI and comparable production RAM. STATUS remains IN PROGRESS.
+
 ## Round 21 checkpoint
 
 Round 20 was initially uncommitted and was externally checkpointed during startup as `973e308`. Four available runtime slots covered updater/installer, shell, independent review/native readiness and integration validation. This team performed no Git mutations, pushes, remote-service calls, prohibited-directory reads or source-sibling writes.
@@ -491,13 +513,13 @@ Round-3 handoff disk check: about 2.9 GiB free; `target` about 591 MiB. No build
 
 ## Next run first
 
-1. Read `ci/LAST-RUN.md`. Round-21 final report covers **round 20 at `973e308`**, native `47765530956` and package `47765530958`, both failed. Require a run containing round-21 changes before claiming repairs or green CI.
-2. Preserve this checkpoint and read `docs/validation-round-21.md` and `docs/round-21-{update,shell,review}.md`. Coordinator owns commits/pushes. Check uncommitted work, disk and source hashes; use all four runtime slots with separate ownership and independent review.
-3. Verify Setup passes error 33 with the operation-gate inventory exclusion. Execute held-gate, fresh/legacy ACL, installer, installed-App first-start/health/rollback and real restricted-job assignment regressions. Do not release the gate to make inventory work.
-4. Verify nonzero tagged mouse probes establish actual hook health without cursor movement or counting. Preserve readiness deadlines and failure rules; inspect fresh native facts if preview remains red.
-5. Execute private-profile controller/wipe ordering, duplicate completion/reentry, expiry/retry and exit-evidence tests. Read retained native HRESULTs and timeout state for orphan/owner Deleted acknowledgement; no deletion acknowledgement may be fabricated. Distinguish selftest engine code 20 from startup timeout 24.
-6. Exercise interrupted rollback/Swapping/Staged recovery and actual launch failure handling. Missing executables or unconfirmed child termination must retain evidence; ResumeThread failure injection is still outstanding.
-7. Complete physical lockdown/device, crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Rebuild/remeasure final configured downloads and comparable production host RAM.
+1. Read `ci/LAST-RUN.md`. Round-22 final report still covers **round 20 at `973e308`**, native `47765530956` and package `47765530958`, both failed. Require a run containing round-21 and round-22 changes before claiming current repairs or green CI.
+2. Preserve this checkpoint and read `docs/validation-round-22.md` and `docs/round-22-{update,shell,review}.md`. Round21 was externally checkpointed as `738aac2`; coordinator owns commits/pushes. Check uncommitted work, disk and source hashes; use all four runtime slots with independent review.
+3. Verify Setup passes error 33 with the exact-root operation-gate inventory exclusion. Execute held-gate, fresh/legacy ACL, installer and real restricted job/thread handle failure regressions. Do not release the gate to make inventory work. Assignment/resume failures must confirm process/job cleanup before ordinary errors.
+4. Verify tagged nonzero mouse probes establish actual health without cursor movement/input counting, and stop/drop never posts after worker ownership ends. Preserve readiness deadlines and actual callback evidence.
+5. Execute profile controller/wipe ordering, duplicate completion/reentry, expiry/retry, close-failure and exit-evidence tests. Inspect retained HRESULTs/state for orphan/owner Deleted acknowledgement; never fabricate deletion success. Execute bounded message-loop/platform failure cleanup tests and distinguish selftest engine code 20 from startup timeout 24.
+6. Add actual installed-App first-start health acceptance as specified in `docs/round-22-update.md`: current CI packages lack embedded configuration, and existing update/health/rollback tests substitute fp-update-probe. Use a separate fixture-configured genuine package, normal App entry and genuine Swapped journal. Do not count --smoke-headless or probe health as App acceptance. Normal separate-desktop startup must pass first; full network updates need trusted/pinned HTTPS fixture support.
+7. Complete actual interrupted rollback/Swapping/Staged recovery, physical lockdown/device, crash/relaunch, C# migration and institutional SSO/Box/Canvas/OJ/clipboard/Exit acceptance. Rebuild/remeasure final configured downloads and comparable production host RAM.
 8. Keep STATUS: IN PROGRESS until every parity/runtime/review gate and fresh Windows CI pass.
 
-Suggested checkpoint groups: installer gate inventory and rollback preservation; native assignment/probe regressions; controller/private-profile cleanup ordering; profile fixture and native diagnostics; validation and handoff records.
+Suggested checkpoint groups: native updater resume-denial regression; mouse worker ownership; profile sweep close-failure gate; shell failure cleanup; validation and handoff records.

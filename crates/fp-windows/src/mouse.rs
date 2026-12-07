@@ -86,6 +86,7 @@ impl MouseHook {
                 if result.is_err() {
                     worker.failed.store(true, Ordering::Release);
                 }
+                worker.thread_id.store(0, Ordering::Release);
                 let _ = done_tx.send(result);
             })
             .map_err(|_| MouseError::Thread)?;
@@ -159,14 +160,14 @@ impl MouseHook {
     pub fn stop(&mut self) -> Result<(), MouseError> {
         self.shared.stop.store(true, Ordering::Release);
         self.shared.locked.store(false, Ordering::Release);
+        if self.thread.is_none() {
+            return Ok(());
+        }
         let id = self.shared.thread_id.load(Ordering::Acquire);
         if id != 0 {
             unsafe {
                 PostThreadMessageW(id, STOP_MESSAGE, 0, 0);
             }
-        }
-        if self.thread.is_none() {
-            return Ok(());
         }
         let result = self
             .done
@@ -469,10 +470,46 @@ mod tests {
             hook.stop().unwrap();
             assert!(!hook.is_installed());
             assert!(hook.thread.is_none());
+            assert_eq!(hook.shared.thread_id.load(Ordering::Acquire), 0);
             hook.stop().unwrap();
             assert_eq!(hook.set_locked(true), Err(MouseError::Stopped));
             assert_eq!(hook.pulse_probe(), Err(MouseError::Stopped));
         }
+    }
+
+    #[test]
+    fn stopped_mouse_hook_never_posts_to_a_reused_thread_identifier() {
+        std::thread::spawn(|| {
+            let mut message = MSG::default();
+            unsafe {
+                PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
+            }
+            let (_, done) = mpsc::sync_channel(1);
+            let mut hook = MouseHook {
+                shared: Arc::new(Shared {
+                    thread_id: AtomicU32::new(unsafe { GetCurrentThreadId() }),
+                    ..Shared::default()
+                }),
+                thread: None,
+                done,
+            };
+            hook.stop().unwrap();
+            drop(hook);
+            assert_eq!(
+                unsafe {
+                    PeekMessageW(
+                        &mut message,
+                        null_mut(),
+                        STOP_MESSAGE,
+                        STOP_MESSAGE,
+                        PM_REMOVE,
+                    )
+                },
+                0
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -507,6 +544,7 @@ mod tests {
         drop(hook);
         assert!(!shared.installed.load(Ordering::Acquire));
         assert!(shared.stop.load(Ordering::Acquire));
+        assert_eq!(shared.thread_id.load(Ordering::Acquire), 0);
         assert!(matches!(
             MouseHook::start_inner(Some(usize::MAX)),
             Err(MouseError::Windows(_))

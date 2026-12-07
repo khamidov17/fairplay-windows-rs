@@ -399,3 +399,53 @@ fn real_host_drives_webview_start_navigation_home_and_parked_reuse() {
     assert_eq!(outcome.unwrap(), 0);
     assert!(isolated.data.lock().unwrap().native.is_none());
 }
+
+#[test]
+fn message_pump_failure_requests_window_shutdown_and_returns_to_cleanup() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    let _apartment = Apartment;
+    let shell = Shell::native_owner(make_brain()).unwrap();
+    let requested = std::cell::Cell::new(0);
+    run_message_loop(&shell, |_| {
+        requested.set(requested.get() + 1);
+        Err(Error::from(E_FAIL))
+    });
+    assert_eq!(requested.get(), 1);
+    assert_ne!(shell.result(), 0);
+    shell.close_everything();
+    assert!(shell.lifecycle_settled());
+    let mut message = MSG::default();
+    unsafe {
+        assert!(!IsWindow(Some(shell.hwnd)).as_bool());
+        while PeekMessageW(&mut message, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() {}
+    }
+    assert_ne!(shell.result(), 0);
+}
+
+#[test]
+fn startup_failure_without_browser_work_closes_window_and_preserves_failure() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    let _apartment = Apartment;
+    let shell = Shell::native_owner(make_brain()).unwrap();
+    shell.fail(Error::from(E_FAIL));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let timed_out = std::cell::Cell::new(false);
+    run_message_loop(&shell, |message| {
+        loop {
+            if Instant::now() >= deadline {
+                timed_out.set(true);
+                return Err(Error::from(E_FAIL));
+            }
+            if unsafe { PeekMessageW(message, None, 0, 0, PM_REMOVE).as_bool() } {
+                return Ok(message.message != WM_QUIT);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    assert!(!timed_out.get(), "startup failure did not close its window");
+    assert_ne!(shell.result(), 0);
+    assert!(shell.lifecycle_settled());
+    unsafe {
+        assert!(!IsWindow(Some(shell.hwnd)).as_bool());
+    }
+}

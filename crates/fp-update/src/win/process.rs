@@ -114,7 +114,15 @@ fn assign_job(process: &mut Spawned, job: OwnedHandle) -> io::Result<()> {
     Ok(())
 }
 
-fn spawn_default(exe: &Path, args: &[&str], flags: u32, track_tree: bool) -> io::Result<Spawned> {
+fn resume_thread(process: &mut Spawned, thread: &OwnedHandle) -> io::Result<()> {
+    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+        let error = io::Error::last_os_error();
+        return Err(crate::error::failed_launch(error, || process.kill()));
+    }
+    Ok(())
+}
+
+fn create_default(exe: &Path, args: &[&str], flags: u32) -> io::Result<(Spawned, OwnedHandle)> {
     let exe = exe.canonicalize()?;
     let executable = terminated(exe.as_os_str())?;
     let directory = terminated(
@@ -133,15 +141,6 @@ fn spawn_default(exe: &Path, args: &[&str], flags: u32, track_tree: bool) -> io:
         lpDesktop: desktop.as_mut_ptr(),
         ..Default::default()
     };
-    let job = if track_tree {
-        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        Some(unsafe { OwnedHandle::from_raw_handle(handle) })
-    } else {
-        None
-    };
     let mut process = PROCESS_INFORMATION::default();
     let created = unsafe {
         CreateProcessW(
@@ -150,7 +149,7 @@ fn spawn_default(exe: &Path, args: &[&str], flags: u32, track_tree: bool) -> io:
             std::ptr::null(),
             std::ptr::null(),
             0,
-            flags | if track_tree { CREATE_SUSPENDED } else { 0 },
+            flags,
             std::ptr::null(),
             directory.as_ptr(),
             &startup,
@@ -162,13 +161,27 @@ fn spawn_default(exe: &Path, args: &[&str], flags: u32, track_tree: bool) -> io:
     }
     let thread = unsafe { OwnedHandle::from_raw_handle(process.hThread) };
     let child = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
-    let mut process = Spawned(child, None);
+    Ok((Spawned(child, None), thread))
+}
+
+fn spawn_default(exe: &Path, args: &[&str], flags: u32, track_tree: bool) -> io::Result<Spawned> {
+    let job = if track_tree {
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Some(unsafe { OwnedHandle::from_raw_handle(handle) })
+    } else {
+        None
+    };
+    let (mut process, thread) = create_default(
+        exe,
+        args,
+        flags | if track_tree { CREATE_SUSPENDED } else { 0 },
+    )?;
     if let Some(job) = job {
         assign_job(&mut process, job)?;
-        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-            let error = io::Error::last_os_error();
-            return Err(crate::error::failed_launch(error, || process.kill()));
-        }
+        resume_thread(&mut process, &thread)?;
     }
     drop(thread);
     Ok(process)
@@ -360,6 +373,54 @@ mod tests {
         );
         assert!(process.1.is_none());
         assert_eq!(active_processes(&job).unwrap(), 0);
+    }
+
+    #[test]
+    fn native_resume_failure_confirms_assigned_suspended_child_exit() {
+        use windows_sys::Win32::Foundation::{DuplicateHandle, ERROR_ACCESS_DENIED};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, THREAD_QUERY_LIMITED_INFORMATION,
+        };
+
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        assert!(!job.is_null(), "{}", io::Error::last_os_error());
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let (mut process, thread) = create_default(&cmd(), &["/C", "exit 0"], CREATE_SUSPENDED)
+            .expect("create suspended child");
+        let mut restricted = std::ptr::null_mut();
+        let duplicated = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                thread.as_raw_handle(),
+                GetCurrentProcess(),
+                &mut restricted,
+                THREAD_QUERY_LIMITED_INFORMATION,
+                0,
+                0,
+            )
+        };
+        let duplicate_error = io::Error::last_os_error();
+        if duplicated == 0 {
+            process.kill();
+        }
+        assert_ne!(duplicated, 0, "{duplicate_error}");
+        let restricted = unsafe { OwnedHandle::from_raw_handle(restricted) };
+        assign_job(&mut process, job).expect("assign suspended child to job");
+        let result = resume_thread(&mut process, &restricted);
+        let exited = process.has_exited();
+        let remaining = active_processes(process.1.as_ref().unwrap());
+        if !exited || !remaining.as_ref().is_ok_and(|count| *count == 0) {
+            process.kill();
+        }
+        assert_eq!(
+            result.unwrap_err().raw_os_error(),
+            Some(ERROR_ACCESS_DENIED as i32)
+        );
+        assert!(
+            exited,
+            "failed resume must confirm child exit before returning"
+        );
+        assert_eq!(remaining.unwrap(), 0);
     }
 
     #[test]

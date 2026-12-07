@@ -255,6 +255,7 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     exercise_controller_completion_ownership(&shell);
     exercise_failed_controller_initialization(&shell);
     exercise_profile_sweep_completion_ownership(&shell);
+    exercise_profile_sweep_close_failure(&shell);
     exercise_connect_reference_profiles(&shell, &rules, &origin);
     exercise_panel_controls(&shell, &parent, &rules);
     exercise_draft_capture_and_recovery(&parent_pane, &origin);
@@ -1337,26 +1338,34 @@ fn exercise_controller_completion_ownership(shell: &Rc<Shell>) {
 }
 
 fn test_controller(shell: &Rc<Shell>) -> ICoreWebView2Controller {
+    test_controller_with_profile(shell, None)
+}
+
+fn test_controller_with_profile(shell: &Rc<Shell>, name: Option<&str>) -> ICoreWebView2Controller {
     let captured = Rc::new(RefCell::new(None));
     let returned = captured.clone();
     unsafe {
-        shell
-            .env
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .CreateCoreWebView2Controller(
-                shell.hwnd,
-                &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-                    move |status, controller| {
-                        *returned.borrow_mut() = Some(
-                            status.and_then(|()| controller.ok_or_else(|| Error::from(E_POINTER))),
-                        );
-                        Ok(())
-                    },
-                )),
-            )
-            .unwrap();
+        let environment = shell.env.borrow().clone().unwrap();
+        let callback = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |status, controller| {
+                *returned.borrow_mut() =
+                    Some(status.and_then(|()| controller.ok_or_else(|| Error::from(E_POINTER))));
+                Ok(())
+            },
+        ));
+        if let Some(name) = name {
+            let environment = environment.cast::<ICoreWebView2Environment10>().unwrap();
+            let options = environment.CreateCoreWebView2ControllerOptions().unwrap();
+            options.SetIsInPrivateModeEnabled(true).unwrap();
+            options.SetProfileName(&HSTRING::from(name)).unwrap();
+            environment
+                .CreateCoreWebView2ControllerWithOptions(shell.hwnd, &options, &callback)
+                .unwrap();
+        } else {
+            environment
+                .CreateCoreWebView2Controller(shell.hwnd, &callback)
+                .unwrap();
+        }
     }
     pump_until("controller initialization failure fixture", || {
         captured.borrow().is_some()
@@ -1440,4 +1449,32 @@ fn exercise_late_failure_exit_status(shell: &Rc<Shell>) {
     assert!(shell.stopping.get());
     shell.result.set(result);
     shell.stopping.set(false);
+}
+
+fn exercise_profile_sweep_close_failure(shell: &Rc<Shell>) {
+    assert_eq!(shell.pending_controllers.get(), 0);
+    assert!(shell.profile_sweep.borrow().is_empty());
+    let ledger = shell.profile_ledger.borrow().clone().unwrap();
+    let names = ledger.names();
+    let controller = test_controller_with_profile(shell, Some(names.first().unwrap()));
+    let webview = unsafe { controller.CoreWebView2().unwrap() };
+    let slot = RefCell::new(Some(()));
+    shell.pending_controllers.set(1);
+    shell.lifecycle.borrow_mut().controller_requested();
+    let deletions = shell.profile_deletions.borrow().len();
+    let called = Cell::new(false);
+    shell.complete_profile_sweep_with_close(&slot, Ok(()), Some(controller.clone()), |_| {
+        called.set(true);
+        Err(Error::from(E_FAIL))
+    });
+    assert!(called.get());
+    assert!(slot.borrow().is_none());
+    assert_eq!(shell.pending_controllers.get(), 0);
+    assert!(!shell.lifecycle.borrow().callbacks_pending());
+    assert_eq!(shell.profile_deletions.borrow().len(), deletions);
+    assert_eq!(ledger.names(), names);
+    unsafe {
+        webview.Navigate(w!("about:blank")).unwrap();
+        controller.Close().unwrap();
+    }
 }

@@ -288,7 +288,7 @@ fn execute_mode(
             .push_back(raw);
     }
     let shell = Shell::create(brain, mode, links, !isolated)?;
-    if let Some(config) = config {
+    let platform = if let Some(config) = config {
         shell
             .install_application(config, native_relock)
             .map_err(|error| {
@@ -297,38 +297,27 @@ fn execute_mode(
                     &format!("FairPlay platform could not start: {error}"),
                 );
                 Error::from(E_FAIL)
-            })?;
-    }
-    if profile_failed {
+            })
+    } else {
+        Ok(())
+    };
+    if profile_failed && platform.is_ok() {
         shell.application_event(fp_app::api::Event::GuardEvent {
             kind: "client_webview_profile_error".into(),
             detail: "persistent browser profile unavailable".into(),
         });
     }
-    profile.browser_requested();
-    let started = shell
-        .start_engine(&profile)
-        .and_then(|()| shell.open_start());
+    let started = platform.and_then(|()| {
+        profile.browser_requested();
+        shell
+            .start_engine(&profile)
+            .and_then(|()| shell.open_start())
+    });
     if let Err(error) = started {
         shell.fail(error);
     }
+    run_message_loop(&shell, next_window_message);
     let mut message = MSG::default();
-    loop {
-        let result = unsafe { GetMessageW(&mut message, None, 0, 0).0 };
-        if result == -1 {
-            return Err(Error::from_thread());
-        }
-        if result == 0 {
-            break;
-        }
-        if crate::app_dialog::pre_translate(&message) {
-            continue;
-        }
-        unsafe {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
     let mut result = shell.result();
     shell.close_everything();
     let mut budget = shell.shutdown_budget();
@@ -382,6 +371,40 @@ fn execute_mode(
         }
     }
     Ok(result)
+}
+
+fn next_window_message(message: &mut MSG) -> Result<bool> {
+    let result = unsafe { GetMessageW(message, None, 0, 0).0 };
+    if result == -1 {
+        Err(Error::from_thread())
+    } else {
+        Ok(result != 0)
+    }
+}
+
+fn run_message_loop(shell: &Shell, mut next: impl FnMut(&mut MSG) -> Result<bool>) {
+    let mut message = MSG::default();
+    loop {
+        match next(&mut message) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                shell.fail(error);
+                shell.close_everything();
+                unsafe {
+                    let _ = DestroyWindow(shell.hwnd);
+                }
+                break;
+            }
+        }
+        if crate::app_dialog::pre_translate(&message) {
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
 }
 
 #[cfg(test)]
