@@ -100,7 +100,18 @@ fn source(pane: &Rc<Pane>) -> String {
     }
 }
 
-struct ApartmentFixture;
+/// Native WebView2 fixtures create several browser processes each. Running them
+/// concurrently starves environment and controller completion on CI runners, so
+/// one fixture at a time owns the browser for its whole COM apartment.
+static NATIVE_BROWSER: Mutex<()> = Mutex::new(());
+
+struct ApartmentFixture(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl ApartmentFixture {
+    fn enter() -> Self {
+        Self(NATIVE_BROWSER.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 
 impl Drop for ApartmentFixture {
     fn drop(&mut self) {
@@ -177,7 +188,7 @@ fn fixture_without_start_page_is_rejected_by_the_production_startup_timer() {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
-    let _apartment = ApartmentFixture;
+    let _apartment = ApartmentFixture::enter();
     let shell = Shell::create(
         Box::new(crate::brain::StandaloneBrain::new(
             MemoryTopSitesStore::default(),
@@ -216,7 +227,7 @@ fn fixture_unwind_releases_window_profile_and_server() {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
         }
-        let _apartment = ApartmentFixture;
+        let _apartment = ApartmentFixture::enter();
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
         let server = std::thread::spawn(move || {
@@ -267,7 +278,7 @@ fn popup_preserves_opener_and_private_cookies_and_parent_close_cancels_creation(
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
-    let _apartment = ApartmentFixture;
+    let _apartment = ApartmentFixture::enter();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     listener.set_nonblocking(true).unwrap();
@@ -777,7 +788,7 @@ fn default_profile_keeps_offline_answers_across_browser_environment_restart() {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }
-    let _apartment = ApartmentFixture;
+    let _apartment = ApartmentFixture::enter();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let page = format!(
         "http://127.0.0.1:{}/student",
