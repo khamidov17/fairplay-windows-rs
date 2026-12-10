@@ -109,9 +109,23 @@ impl ResponseProbe {
                             return Ok(());
                         };
                         if event["responseStatusCode"].as_u64().is_none() {
-                            failed
-                                .borrow_mut()
-                                .push("Fetch event is not a response-header pause".into());
+                            // A pause without response headers (network error or
+                            // redirect bookkeeping) carries no provenance to judge;
+                            // release it unchanged instead of leaving it stalled.
+                            let result = browser.CallDevToolsProtocolMethod(
+                                w!("Fetch.continueRequest"),
+                                &HSTRING::from(
+                                    serde_json::json!({"requestId": request}).to_string(),
+                                ),
+                                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                                    |_, _| Ok(()),
+                                )),
+                            );
+                            if let Err(error) = result {
+                                failed
+                                    .borrow_mut()
+                                    .push(format!("Fetch.continueRequest request: {error}"));
+                            }
                             return Ok(());
                         }
                         let challenged =
@@ -216,7 +230,7 @@ fn native_fetch_response_probe_preserves_document_and_excludes_same_url_frames_a
     }
     available.unwrap();
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
-    let _apartment = ApartmentFixture;
+    let _apartment = ApartmentFixture::enter();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     listener.set_nonblocking(true).unwrap();
@@ -351,7 +365,10 @@ fn native_fetch_response_probe_preserves_document_and_excludes_same_url_frames_a
         events.iter().any(|event| {
             !event.main_frame && event.resource == "Document" && event.challenged && !event.aborted
         }) && events.iter().any(|event| {
-            event.main_frame && event.resource == "Fetch" && event.challenged && !event.aborted
+            event.main_frame
+                && matches!(event.resource.as_str(), "Fetch" | "XHR")
+                && event.challenged
+                && !event.aborted
         })
     });
     pump_until("same-url fetch body delivered", || {

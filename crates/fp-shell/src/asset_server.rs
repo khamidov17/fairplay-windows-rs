@@ -159,7 +159,14 @@ impl AssetServer {
         unsafe {
             let prior = match args.Response() {
                 Ok(response) => Some(response),
-                Err(error) if error.code() == windows::Win32::Foundation::E_POINTER => None,
+                // A request with no response yet reports a null interface. windows-rs
+                // surfaces that as an empty error (S_OK); other runtimes use E_POINTER.
+                Err(error)
+                    if error.code().is_ok()
+                        || error.code() == windows::Win32::Foundation::E_POINTER =>
+                {
+                    None
+                }
                 Err(error) => {
                     self.respond(&args, 403, None, None)?;
                     return Err(error);
