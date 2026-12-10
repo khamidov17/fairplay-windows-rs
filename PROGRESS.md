@@ -2,6 +2,19 @@
 
 STATUS: IN PROGRESS
 
+## Round 28 checkpoint (Claude agents, 2026-12-10, while Codex was paused)
+
+Merged into main: `claude/ci-popup` (47887e3) and `claude/policy-1207` (4e4b73d). Host workspace 1,493 tests pass, fmt and Windows all-target Clippy (-D warnings) pass.
+
+- Popup tests green on Windows CI (run 48492482320). Root cause 1 (production bug): `AssetServer::request` treated windows-rs's empty error (HRESULT 0) from `args.Response()` as a failure and kept its fail-closed 403, so verified assets were never served; now treated like E_POINTER. Root cause 2: this WebView2 runtime reports `fetch()` as CDP resource type `XHR`; the probe accepts Fetch|XHR and releases header-less `Fetch.requestPaused` events. Root cause 3: native WebView2 tests ran in parallel and timed out at startup under load; a process-wide `NATIVE_BROWSER` lock serializes them (no timeout changed). `default_profile_keeps_offline_answers_across_browser_environment_restart` may still be flaky (lingering browser processes).
+- Owner decisions of 2026-12-07 implemented (`docs/policy-1207.md`): apps in the way are closed, never kept (no keep-open choice anywhere; explicit consent authority; polite policy never force-kills); with nothing in the way the exam locks at once (no question); one named non-InPrivate profile `fpconnect` for site browser, exam view and its tabs, so the sign-in carries into the lock and the HTTP disk cache survives; personal data kinds (listed explicitly, never DiskCache) cleared before the first page of a run and when the last view closes; the lock never clears it. Not yet executed on Windows.
+- Hidden-screen selftest (`screen_selftest_renders_real_webview_on_hidden_desktop_and_cleans_its_profile`) still fails, root cause established: on the elevated GitHub runner the WebView2 runtime launches msedgewebview2.exe with explorer.exe as parent (de-elevated) on the Default desktop, so it cannot resolve our HWND on FairPlayCheck (Chromium log `browser-resolve reason=invalid-input`, controller 0x80070578). Ruled out: job object, environment options, controller-options call, desktop/winsta/thread assignment. Students run non-elevated, where this likely does not occur (unproven). Next: run this test under a standard non-admin user on the runner (CI change), or decide product behavior for elevated hosts. Experiments are on branch `claude/ci-screen` (not merged; discard).
+
+Open:
+- [ ] Hidden-screen selftest on a non-elevated account on Windows CI.
+- [ ] Decision 4 gap: a challenged response still renders in the unlocked browser until the lock covers it (WebView2 cannot cancel responses); CDP Fetch interception route unimplemented. After Cancel on the question the Rust app returns to the start page (C# stays on the site).
+- [ ] Execute the connect-profile sequence (clear, sign-in carried into the lock, cache kept) on Windows.
+
 ## Round 27 checkpoint (validation in progress)
 
 Inherited round-26 changes were externally checkpointed during startup as `2c441d5`. The team uses all four available runtime slots: shell/native interception experiment, updater/installed-App cleanup, independent review and coordinator integration/server validation. No Git mutations, remote-service calls, prohibited-directory reads or source-sibling writes were performed by this team.
