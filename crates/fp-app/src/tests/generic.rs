@@ -698,6 +698,46 @@ fn generic_release_before_view_ready_discards_initial_navigation_but_completes_w
 }
 
 #[test]
+fn generic_prelock_with_apps_offers_only_close_them_and_cancel() {
+    let mut rig = Rig::new();
+    let server = page(&mut rig);
+    rig.net.when("api/app/update", |_| reply(200, json!({})));
+    rig.lock
+        .0
+        .lock()
+        .unwrap()
+        .apps
+        .push(fp_core::polite::AppInWay {
+            id: fp_core::process_consent::ProcessId {
+                pid: 100,
+                started_ticks: 1,
+            },
+            name: "Notepad".into(),
+        });
+    message(&mut rig, server, body(PAGE, "registered", "supervised"));
+    let spec = &rig.dialogs.front().unwrap().1;
+    assert_eq!(spec.kind, DialogKind::PreLock);
+    let buttons: Vec<(&str, &str)> = spec
+        .buttons
+        .iter()
+        .map(|b| (b.id.as_str(), b.label.as_str()))
+        .collect();
+    assert_eq!(
+        buttons,
+        vec![("cancel", "Cancel"), ("close", "Close them and lock")]
+    );
+    // An old "keep" answer cancels: nothing is locked, nothing agreed.
+    rig.answer("keep");
+    assert!(!rig.lock.is_locked());
+    assert!(
+        !rig.lock
+            .calls()
+            .iter()
+            .any(|c| c.contains("polite_prepare"))
+    );
+}
+
+#[test]
 fn supervised_generic_rechecks_server_reach_after_prelock_consent() {
     for (seconds, refresh, site, exam_type, allowed) in [
         (29, false, "registered", "supervised", true),
@@ -728,7 +768,7 @@ fn supervised_generic_rechecks_server_reach_after_prelock_consent() {
         if refresh {
             rig.app.note_server_reached();
         }
-        rig.answer("keep");
+        rig.answer("close");
         assert_eq!(rig.lock.is_locked(), allowed, "delay {seconds}");
         assert_eq!(rig.app.external_active(), allowed, "delay {seconds}");
         if !allowed {

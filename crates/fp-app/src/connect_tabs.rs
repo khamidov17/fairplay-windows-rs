@@ -112,10 +112,11 @@ impl App {
         if self.connect.tabs.views.len() >= connect_tabs::MAX_TABS {
             return;
         }
-        let Some(owner) = self.connect.view else {
+        if self.connect.view.is_none() {
             return;
-        };
-        let view = self.open_view(ViewKind::ConnectExam, ProfileKind::SharedPrivate { owner });
+        }
+        // The same profile as the exam and the site browser (one sign-in).
+        let view = self.open_view(ViewKind::ConnectExam, ProfileKind::Connect);
         let Some(scope) = spec.sign_in_scope() else {
             self.close_view(view, false);
             return;

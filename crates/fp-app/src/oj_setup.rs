@@ -128,7 +128,7 @@ impl App {
 
     fn oj_close_apps(&mut self, apps: Vec<AppInWay>, signing: [u8; 32], identity: OjIdentity) {
         let choice = if apps.is_empty() {
-            PreLockChoice::KeepOpen
+            PreLockChoice::NothingInTheWay
         } else {
             PreLockChoice::CloseListed
         };

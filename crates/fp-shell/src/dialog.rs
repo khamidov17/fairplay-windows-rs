@@ -6,7 +6,6 @@ use std::time::Duration;
 pub enum Choice {
     Cancel,
     KeepWorking,
-    LockWithoutClosing,
     CloseListedApps,
     Leave,
     EnterExitCode,
@@ -112,6 +111,9 @@ impl Sheet {
         })
     }
 
+    /// The one question before an exam locks this PC. Shown only when apps are in the way (with
+    /// none the exam locks at once and nothing is asked, so no sheet exists: `None`). The only
+    /// answers are "Close them and lock" and Cancel; there is no "lock without closing".
     pub fn prelock(host: &str, apps: &[&str]) -> Option<Self> {
         if !display_safe(host, 253) || apps.len() > 128 {
             return None;
@@ -128,36 +130,25 @@ impl Sheet {
                 names.push((*name).to_owned());
             }
         }
+        if names.is_empty() {
+            return None;
+        }
         names.sort_by_cached_key(|name| name.to_lowercase());
-        let mut buttons = vec![
+        let buttons = vec![
             Button {
                 text: "Cancel",
                 choice: Choice::Cancel,
             },
             Button {
-                text: if names.is_empty() {
-                    "Lock and start"
-                } else {
-                    "Lock without closing"
-                },
-                choice: Choice::LockWithoutClosing,
+                text: "Close them and lock",
+                choice: Choice::CloseListedApps,
             },
         ];
-        let mut text =
-            format!("This exam on {host} locks this PC until you hand it in. Lock and start?");
-        if !names.is_empty() {
-            text.push_str("\r\n\r\nTo lock this PC, the listed apps must be closed. Each app is asked to quit and may ask you to save. FairPlay never forces an app to quit, so nothing you did not save is lost.");
-            buttons.push(Button {
-                text: "Close apps",
-                choice: Choice::CloseListedApps,
-            });
-        }
+        let text = format!(
+            "This exam on {host} locks this PC until you hand it in.\r\n\r\nTo lock this PC, the listed apps must be closed. Each app is asked to quit and may ask you to save. FairPlay never forces an app to quit, so nothing you did not save is lost."
+        );
         Some(Self {
-            title: if names.is_empty() {
-                "Start this exam?"
-            } else {
-                "Close other apps?"
-            },
+            title: "Close other apps?",
             text,
             apps: names,
             buttons,
@@ -312,14 +303,17 @@ mod tests {
     }
 
     #[test]
-    fn prelock_lists_apps_without_granting_consent_or_forcing_a_close() {
-        let empty = Sheet::prelock("exam.example", &[]).unwrap();
-        assert_eq!(empty.safe_choice(), Choice::Cancel);
-        assert_eq!(empty.buttons().len(), 2);
+    fn prelock_offers_only_close_them_and_cancel_and_is_never_shown_without_apps() {
+        // With no app in the way the exam locks at once: there is no question to show.
+        assert!(Sheet::prelock("exam.example", &[]).is_none());
         let apps = Sheet::prelock("exam.example", &["Editor", "browser", "EDITOR"]).unwrap();
+        assert_eq!(apps.title(), "Close other apps?");
         assert_eq!(apps.apps(), &["browser", "Editor"]);
-        assert_eq!(apps.buttons()[1].choice(), Choice::LockWithoutClosing);
-        assert_eq!(apps.buttons()[2].choice(), Choice::CloseListedApps);
+        assert_eq!(apps.safe_choice(), Choice::Cancel);
+        assert_eq!(apps.buttons().len(), 2);
+        assert_eq!(apps.buttons()[0].text(), "Cancel");
+        assert_eq!(apps.buttons()[1].text(), "Close them and lock");
+        assert_eq!(apps.buttons()[1].choice(), Choice::CloseListedApps);
         assert!(apps.text().contains("never forces"));
     }
 
@@ -332,9 +326,9 @@ mod tests {
             "exam\u{202e}elpmaxe",
             "exam\0ple",
         ] {
-            assert!(Sheet::prelock(host, &[]).is_none());
+            assert!(Sheet::prelock(host, &["Editor"]).is_none());
         }
-        assert!(Sheet::prelock(&"x".repeat(254), &[]).is_none());
+        assert!(Sheet::prelock(&"x".repeat(254), &["Editor"]).is_none());
         assert!(Sheet::prelock("example", &["x"; 129]).is_none());
         assert!(Sheet::prelock("example", &["ok", "bad\nname"]).is_none());
         assert!(Sheet::prelock("example", &[&"x".repeat(161)]).is_none());

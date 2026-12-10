@@ -1,9 +1,12 @@
 //! Polite-lock consent gate (C# `PoliteLock`), on top of the portable decision model in
 //! `crate::process_consent`.
 //!
-//! Under the polite policy nothing is closed, hidden or killed without the student's yes; only
-//! the apps listed on the question before the lock are ever asked to quit, and nothing is ever
-//! forced. The default policy (DKU) changes nothing for existing exams.
+//! Under the polite policy nothing is closed, hidden or killed without an explicit answer, and
+//! nothing is ever forced. The answer is either "Close them and lock" (apps were in the way) or
+//! the lock's own record that nothing was in the way (no question was asked). Either way an app
+//! the lock blocks is asked to quit, also one that starts while the lock is on (owner decision
+//! 2026-12-07: apps are closed, never kept). Without an answer the lock is hands-off. The default
+//! policy (DKU) changes nothing for existing exams.
 
 use crate::process_consent::{
     AppAction, ClosePolicy, PreLockChoice, ProcessConsent, ProcessId, ProcessMove,
@@ -11,7 +14,7 @@ use crate::process_consent::{
 use std::sync::{Mutex, MutexGuard};
 
 pub const ASK_TITLE: &str = "Close other apps?";
-pub const ASK_CLOSE: &str = "Close apps";
+pub const ASK_CLOSE: &str = "Close them and lock";
 pub const ASK_CANCEL: &str = "Cancel";
 pub const KEPT_OPEN_PREFIX: &str = "kept open by the student: ";
 
@@ -64,13 +67,14 @@ impl PoliteLock {
         self.state().consent()
     }
 
-    /// Only these processes may be asked to quit, and only with consent. A copy.
+    /// The apps that were listed when the student agreed (for the pre-lock close). A copy.
     pub fn agreed(&self) -> Vec<ProcessId> {
         self.state().agreed().collect()
     }
 
-    /// Stores what the student answered. Only [`PreLockChoice::CloseListed`] lets the lock ask the
-    /// listed apps to quit; a process without a readable start time is never agreed to.
+    /// Stores the answer. See [`ProcessConsent::record`]: only `CloseListed` for listed apps, or
+    /// `NothingInTheWay` with none listed, gives the lock the authority to ask apps to quit; a
+    /// process without a readable start time is never acted on.
     pub fn record(&self, choice: PreLockChoice, listed: &[AppInWay]) {
         let ids: Vec<ProcessId> = listed.iter().map(|app| app.id).collect();
         self.state().record(choice, &ids);
@@ -86,8 +90,8 @@ impl PoliteLock {
         self.state().reset();
     }
 
-    /// May this process be asked to quit? Always under DKU; under Polite only an agreed process
-    /// whose pid still belongs to the same program.
+    /// May this process be asked to quit? Always under DKU; under Polite only with consent and a
+    /// readable process identity.
     pub fn may_act(&self, id: ProcessId) -> bool {
         self.state().may_act(id)
     }
@@ -98,8 +102,8 @@ impl PoliteLock {
         self.state().decide(action, id)
     }
 
-    /// May the lock hide this process's windows? Always under DKU; under Polite only an agreed
-    /// process.
+    /// May the lock hide this process's windows? Always under DKU; under Polite only with consent
+    /// and a readable process identity.
     pub fn may_hide_window(&self, id: ProcessId) -> bool {
         self.state().may_hide_window(id)
     }
@@ -185,13 +189,45 @@ mod tests {
         }
         assert_eq!(p.decide(AppAction::Keep, id(5, 50)), ProcessMove::Leave);
         assert!(!p.may_act(id(5, 50)));
-        p.record(PreLockChoice::KeepOpen, &[app(5, 50, "x")]);
-        assert!(!p.consent() && p.agreed().is_empty());
-        assert_eq!(p.decide(AppAction::Close, id(5, 50)), ProcessMove::KeptOpen);
     }
 
     #[test]
-    fn polite_with_yes_only_listed_processes_only_asked() {
+    fn nothing_in_the_way_is_not_an_answer_when_apps_are_listed() {
+        // There is no "lock without closing": with an app listed, the only answer that gives
+        // authority is CloseListed. NothingInTheWay with a listed app is a refusal.
+        let p = polite();
+        p.record(PreLockChoice::NothingInTheWay, &[app(5, 50, "x")]);
+        assert!(!p.consent() && p.agreed().is_empty());
+        assert_eq!(p.decide(AppAction::Close, id(5, 50)), ProcessMove::KeptOpen);
+        // "Close them" with nothing listed carries no authority either.
+        p.record(PreLockChoice::CloseListed, &[]);
+        assert!(!p.consent());
+        assert!(!p.may_act(id(5, 50)));
+    }
+
+    #[test]
+    fn nothing_in_the_way_gives_authority_for_apps_that_start_later() {
+        let p = polite();
+        p.record(PreLockChoice::NothingInTheWay, &[]);
+        assert!(p.consent() && p.agreed().is_empty());
+        // An app that starts while the lock is on is asked to quit, never forced.
+        assert_eq!(
+            p.decide(AppAction::Close, id(40, 4000)),
+            ProcessMove::AskToClose
+        );
+        assert_eq!(
+            p.decide(AppAction::Kill, id(41, 4100)),
+            ProcessMove::AskToClose
+        );
+        assert_eq!(p.decide(AppAction::Keep, id(42, 4200)), ProcessMove::Leave);
+        assert!(!p.may_force_quit());
+        // A process whose identity cannot be read is never acted on.
+        assert!(!p.may_act(id(43, 0)) && !p.may_act(id(0, 4300)));
+        assert_eq!(p.decide(AppAction::Close, id(43, 0)), ProcessMove::KeptOpen);
+    }
+
+    #[test]
+    fn polite_with_yes_covers_listed_and_later_started_apps_and_never_forces() {
         let p = polite();
         p.record(
             PreLockChoice::CloseListed,
@@ -209,19 +245,14 @@ mod tests {
             p.decide(AppAction::Kill, id(12, 200)),
             ProcessMove::AskToClose
         );
+        // an app that started after the question is covered by the same answer
         assert_eq!(
             p.decide(AppAction::Close, id(13, 300)),
-            ProcessMove::KeptOpen
+            ProcessMove::AskToClose
         );
         assert_eq!(
             p.decide(AppAction::Kill, id(13, 300)),
-            ProcessMove::KeptOpen
-        );
-        // a reused pid is not the agreed program
-        assert!(!p.may_act(id(11, 101)));
-        assert_eq!(
-            p.decide(AppAction::Close, id(11, 101)),
-            ProcessMove::KeptOpen
+            ProcessMove::AskToClose
         );
         for a in ALL {
             for pid in [11u32, 12, 13] {
@@ -234,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_start_time_is_never_agreed() {
+    fn unreadable_start_time_is_never_acted_on() {
         let p = polite();
         p.record(PreLockChoice::CloseListed, &[app(7, 0, "no start time")]);
         assert!(p.agreed().is_empty() && !p.may_act(id(7, 0)));
@@ -246,7 +277,7 @@ mod tests {
         let p = polite();
         let listed = [app(11, 100, "A")];
         p.record(PreLockChoice::CloseListed, &listed);
-        p.record(PreLockChoice::KeepOpen, &listed);
+        p.record(PreLockChoice::NothingInTheWay, &listed);
         assert!(!p.consent() && p.agreed().is_empty());
         p.record(PreLockChoice::CloseListed, &listed);
         p.reset_consent();
@@ -260,6 +291,11 @@ mod tests {
         assert!(p.consent() && p.agreed().len() == 1);
         p.reset();
         assert!(!p.consent() && p.agreed().is_empty() && p.policy() == ClosePolicy::Dku);
+        // the empty answer is forgotten the same way
+        let q = polite();
+        q.record(PreLockChoice::NothingInTheWay, &[]);
+        q.reset_consent();
+        assert!(!q.consent() && !q.may_act(id(1, 10)));
     }
 
     #[test]
@@ -272,20 +308,20 @@ mod tests {
 
     #[test]
     fn windows_are_hidden_only_with_consent_under_polite() {
-        let (a, b, reused, unreadable) = (id(100, 5000), id(200, 6000), id(100, 9999), id(300, 0));
+        let (a, b, unreadable) = (id(100, 5000), id(200, 6000), id(300, 0));
         let dku = PoliteLock::new();
         assert!(
             dku.may_hide_window(a) && dku.may_hide_window(b) && dku.may_hide_window(unreadable)
         );
         let p = polite();
         assert!(!p.may_hide_window(a) && !p.may_hide_window(b));
-        p.record(PreLockChoice::KeepOpen, &[app(100, 5000, "Notepad")]);
+        p.record(PreLockChoice::NothingInTheWay, &[app(100, 5000, "Notepad")]);
         assert!(!p.may_hide_window(a));
         p.record(PreLockChoice::CloseListed, &[app(100, 5000, "Notepad")]);
         assert!(p.may_hide_window(a));
-        assert!(
-            !p.may_hide_window(b) && !p.may_hide_window(reused) && !p.may_hide_window(unreadable)
-        );
+        // the same answer covers a window of an app that started later, but never an
+        // unreadable identity
+        assert!(p.may_hide_window(b) && !p.may_hide_window(unreadable));
         p.reset();
         assert!(!p.is_polite() && p.may_hide_window(b) && p.agreed().is_empty());
         let c = polite();
@@ -311,7 +347,9 @@ mod tests {
         assert!(ask_text(&["Notes"]).contains("never forces"));
         assert_eq!(kept_open_text("Notes"), "kept open by the student: Notes");
         assert!(
-            ASK_TITLE == "Close other apps?" && ASK_CLOSE == "Close apps" && ASK_CANCEL == "Cancel"
+            ASK_TITLE == "Close other apps?"
+                && ASK_CLOSE == "Close them and lock"
+                && ASK_CANCEL == "Cancel"
         );
     }
 }

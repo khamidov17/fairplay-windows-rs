@@ -828,7 +828,6 @@ mod tests {
     fn polite_agreed_app_is_asked_once_and_never_forced() {
         let r = rig();
         windowed(&r, 100, "notepad.exe", 1000);
-        windowed(&r, 101, "calc.exe", 1001);
         agree(&r, 100, 1000, "notepad");
         let f = r.guard.sweep(false, false);
         assert_eq!(r.procs.asked(), vec![100]);
@@ -842,13 +841,71 @@ mod tests {
         got.sort();
         assert_eq!(
             got,
-            vec![
-                "closed: notepad",
-                "kept open by the student: calc",
-                "kept open by the student: notepad",
-            ],
-            "the app that ignored the request is reported as kept open; calc was never agreed"
+            vec!["closed: notepad", "kept open by the student: notepad",],
+            "the app that ignored the request is reported, never forced"
         );
+    }
+
+    #[test]
+    fn polite_app_started_after_the_lock_is_asked_to_quit_once_and_never_forced() {
+        // Owner decision 2026-12-07: apps are closed, never kept. The answer covers an app that
+        // starts while the lock is on, also when no app was in the way (no question was asked).
+        let r = rig();
+        r.polite.set_policy(ClosePolicy::Polite);
+        r.polite.record(PreLockChoice::NothingInTheWay, &[]);
+        assert!(r.guard.sweep(false, false).still_running.is_empty());
+        assert!(r.procs.asked().is_empty());
+        windowed(&r, 200, "calc.exe", 2000);
+        r.clock.advance(1_000);
+        let f = r.guard.sweep(false, false);
+        assert_eq!(
+            r.procs.asked(),
+            vec![200],
+            "asked to quit at the next sweep"
+        );
+        assert!(
+            f.still_running.is_empty(),
+            "polite never shows the blocking screen"
+        );
+        r.clock.advance(POLITE_CLOSE_GRACE_MS + 1);
+        r.guard.sweep(true, false);
+        r.guard.sweep(false, false);
+        assert_eq!(r.procs.asked(), vec![200], "asked once");
+        assert!(r.procs.killed().is_empty());
+        let mut got = blocked(&r);
+        got.sort();
+        assert_eq!(got, vec!["closed: calc", "kept open by the student: calc"]);
+    }
+
+    #[test]
+    fn polite_a_denied_app_started_after_the_lock_is_asked_never_killed() {
+        let r = rig();
+        r.polite.set_policy(ClosePolicy::Polite);
+        r.polite.record(PreLockChoice::NothingInTheWay, &[]);
+        r.procs.add(entry(300, 4, "anydesk.exe", 3000));
+        r.guard.sweep(false, false);
+        assert_eq!(r.procs.asked(), vec![300]);
+        assert!(r.procs.killed().is_empty());
+    }
+
+    #[test]
+    fn polite_nothing_in_the_way_refused_with_a_listed_app_stays_hands_off() {
+        let r = rig();
+        windowed(&r, 100, "notepad.exe", 1000);
+        r.polite.set_policy(ClosePolicy::Polite);
+        r.polite.record(
+            PreLockChoice::NothingInTheWay,
+            &[AppInWay {
+                id: ProcessId {
+                    pid: 100,
+                    started_ticks: 1000,
+                },
+                name: "notepad".into(),
+            }],
+        );
+        r.guard.sweep(false, false);
+        assert!(r.procs.asked().is_empty() && r.procs.killed().is_empty());
+        assert_eq!(blocked(&r), vec!["kept open by the student: notepad"]);
     }
 
     #[test]
@@ -862,9 +919,9 @@ mod tests {
     }
 
     #[test]
-    fn polite_a_reused_pid_is_not_the_agreed_program() {
+    fn polite_a_process_with_an_unreadable_start_time_is_never_acted_on() {
         let r = rig();
-        windowed(&r, 100, "calc.exe", 9999);
+        windowed(&r, 100, "calc.exe", 0);
         agree(&r, 100, 1000, "notepad");
         r.guard.sweep(false, false);
         assert!(r.procs.asked().is_empty());
@@ -909,16 +966,25 @@ mod tests {
     }
 
     #[test]
-    fn quit_apps_polite_asks_only_the_agreed_and_never_forces() {
+    fn quit_apps_polite_asks_the_listed_apps_and_never_forces() {
         let r = rig();
         windowed(&r, 100, "notepad.exe", 1000);
         windowed(&r, 101, "calc.exe", 1001);
         agree(&r, 100, 1000, "notepad");
         let still = r.guard.quit_apps(&[], 6_000);
-        assert_eq!(r.procs.asked(), vec![100]);
+        assert_eq!(r.procs.asked(), vec![100, 101]);
         assert!(r.procs.killed().is_empty());
-        assert_eq!(still, vec!["notepad"]);
+        assert_eq!(still, vec!["calc", "notepad"]);
         assert!(blocked(&r).contains(&"kept open by the student: notepad".to_owned()));
+    }
+
+    #[test]
+    fn quit_apps_polite_without_an_answer_asks_nothing() {
+        let r = rig();
+        windowed(&r, 100, "notepad.exe", 1000);
+        r.polite.set_policy(ClosePolicy::Polite);
+        assert!(r.guard.quit_apps(&[], 1_000).is_empty());
+        assert!(r.procs.asked().is_empty() && r.procs.killed().is_empty());
     }
 
     #[test]

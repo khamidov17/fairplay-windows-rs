@@ -398,14 +398,14 @@ pub const ABOUT_SECTIONS: [(&str, &[&str]); 4] = [
         "What runs on this PC",
         &[
             "When an exam asks you first and you agree, a window covers every screen above other windows. FairPlay installs a keyboard hook that swallows escape shortcuts, hides the taskbar, and uses a separate exam desktop when Windows allows it.",
-            "A built-in web view keeps cookies and site data for that exam only, opens new windows in the same view, turns off copying out and downloads, and shows file pickers inside the locked window (upload only).",
+            "A built-in web view uses the same sign-in as the site browser you came from, so you do not sign in twice. Cookies and site data are cleared when the last view closes and before the first page of a run; only cached site files stay on this PC between runs. It opens new windows in the same view, turns off copying out and downloads, and shows file pickers inside the locked window (upload only).",
             "No camera, no microphone and no recording.",
         ],
     ),
     (
         "What it can see",
         &[
-            "The names of running apps, to offer to close them before the lock starts. Each app is asked to quit in the normal way, only after you press \"Close them and lock\". FairPlay never forces an app to quit and never touches an app you did not agree to close. \"Lock without closing\" and \"Cancel\" close nothing.",
+            "The names of running apps, to offer to close them before the lock starts. Each app is asked to quit in the normal way, only after you press \"Close them and lock\". FairPlay never forces an app to quit. \"Cancel\" closes nothing. When no app is in the way the exam locks at once and nothing is asked; an app opened while the exam lock is on is asked to quit in the same way.",
             "It does not read the web page and does not record keystrokes.",
             "A website you type yourself is not sent to anyone. Only its address (scheme, host and port, never a path) may be sent to the FairPlay server, to find out whether the site is connected to FairPlay.",
         ],

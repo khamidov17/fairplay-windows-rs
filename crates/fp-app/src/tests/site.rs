@@ -90,7 +90,7 @@ fn start_shows_the_start_page_without_top_sites() {
 }
 
 #[test]
-fn a_typed_address_opens_a_private_site_view() {
+fn a_typed_address_opens_a_site_view_on_the_shared_connect_profile() {
     let mut rig = started();
     rig.take();
     typed(&mut rig, "example.com");
@@ -99,7 +99,7 @@ fn a_typed_address_opens_a_private_site_view() {
         c,
         UiCommand::OpenView {
             kind: ViewKind::Site,
-            profile: ProfileKind::Private,
+            profile: ProfileKind::Connect,
             ..
         }
     )));
@@ -706,4 +706,52 @@ fn queued_browser_failure_discards_a_parked_site_without_leaving_home() {
         )));
         assert_ne!(site_view(&rig), view);
     }
+}
+
+#[test]
+fn a_challenged_page_is_never_recorded_as_a_visit_whatever_the_verdict() {
+    for (page, exam_starts) in [
+        ("https://school.test/quiz", true),
+        // refused origin: no exam starts, but the page still carried the exam header
+        ("https://evil.test/quiz", false),
+    ] {
+        let mut rig = started();
+        typed(&mut rig, "school.test/quiz");
+        let view = site_view(&rig);
+        rig.send(Event::MainFrameResponse {
+            view,
+            challenge_header: Some(CHALLENGE_SCHOOL.into()),
+            url: page.into(),
+            http: true,
+        });
+        assert_eq!(!rig.app.site.begun.is_empty(), exam_starts);
+        visit(&mut rig, view, page, "Quiz");
+        rig.send(Event::Toolbar(ToolbarAction::Home));
+        assert!(
+            top_cards(&rig).is_empty(),
+            "{page}: the challenged page is not a visit"
+        );
+    }
+}
+
+#[test]
+fn a_page_after_a_challenged_one_is_recorded_again() {
+    let mut rig = started();
+    typed(&mut rig, "school.test/quiz");
+    let view = site_view(&rig);
+    rig.send(Event::MainFrameResponse {
+        view,
+        challenge_header: Some(CHALLENGE_SCHOOL.into()),
+        url: "https://evil.test/quiz".into(),
+        http: true,
+    });
+    // the next navigation start (a redirect hop starts one too) clears the flag
+    let mut next = nav_query("https://news.example.org/today");
+    if let Query::Navigation(info) = &mut next {
+        info.view = view;
+    }
+    rig.app.query(view, &next);
+    visit(&mut rig, view, "https://news.example.org/today", "News");
+    rig.send(Event::Toolbar(ToolbarAction::Home));
+    assert_eq!(top_cards(&rig).len(), 1, "an ordinary page is a visit");
 }

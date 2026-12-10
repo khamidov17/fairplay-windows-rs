@@ -170,44 +170,42 @@ impl App {
             );
             return;
         }
-        self.connect.picking = true;
         let apps = self.p.lock.apps_in_the_way();
+        if apps.is_empty() {
+            // Owner decision 2026-12-07: nothing in the way, nothing to ask. Opening the exam
+            // locks at once (attempt, lock, ticket). The lock records that no app was in the
+            // way; an app that starts later is still asked to quit.
+            self.p
+                .lock
+                .polite_prepare(PreLockChoice::NothingInTheWay, &[]);
+            self.connect.pending_start = Some((challenge, page));
+            self.connect_replay_pending();
+            return;
+        }
+        // Apps in the way: closed, never kept. Only "Close them and lock" or Cancel.
+        self.connect.picking = true;
+        let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
         let mut spec = notice_dialog(
-            "Lock and start?",
+            fp_core::polite::ASK_TITLE,
             &format!(
-                "This exam on {} locks your PC until you hand it in. Lock and start?{}",
+                "This exam on {} locks this PC until you hand it in.\n\n{}",
                 page.host_str().unwrap_or("this site"),
-                if apps.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "\nApps in the way: {}",
-                        apps.iter()
-                            .map(|app| app.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                },
+                fp_core::polite::ask_text(&names),
             ),
         );
         spec.kind = DialogKind::PreLock;
-        spec.buttons = vec![button("cancel", "Cancel"), button("keep", "Lock and start")];
-        if !apps.is_empty() {
-            spec.buttons
-                .push(button("close", "Close listed apps and start"));
-        }
+        spec.buttons = vec![
+            button("cancel", fp_core::polite::ASK_CANCEL),
+            button("close", fp_core::polite::ASK_CLOSE),
+        ];
         spec.default_button = Some("cancel".into());
         self.ask(spec, move |app, answer| {
             app.connect.picking = false;
-            let choice = match answer.button.as_deref() {
-                Some("keep") => PreLockChoice::KeepOpen,
-                Some("close") if !apps.is_empty() => PreLockChoice::CloseListed,
-                _ => {
-                    app.p.lock.polite_reset();
-                    app.site_show_start(None);
-                    return;
-                }
-            };
+            if answer.button.as_deref() != Some("close") {
+                app.p.lock.polite_reset();
+                app.site_show_start(None);
+                return;
+            }
             if app.lock_held()
                 || app.oj_active()
                 || app.external_active()
@@ -215,7 +213,7 @@ impl App {
             {
                 return;
             }
-            app.p.lock.polite_prepare(choice, &apps);
+            app.p.lock.polite_prepare(PreLockChoice::CloseListed, &apps);
             app.connect.pending_start = Some((challenge, page));
             app.connect_replay_pending();
         });
@@ -425,7 +423,8 @@ impl App {
             return;
         }
         let reentry = session.reentry();
-        let view = self.open_view(ViewKind::ConnectExam, ProfileKind::Private);
+        self.site_park_for_lock();
+        let view = self.open_view(ViewKind::ConnectExam, ProfileKind::Connect);
         self.connect.view = Some(view);
         self.connect_mark_loading(view);
         self.view_command(view, UiCommand::ShowView { view });

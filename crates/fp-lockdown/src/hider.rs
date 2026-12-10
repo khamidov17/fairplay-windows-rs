@@ -681,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn polite_hides_only_the_agreed_program_by_identity() {
+    fn polite_hides_after_consent_but_never_a_process_with_an_unreadable_identity() {
         let mut r = rig();
         r.polite.set_policy(ClosePolicy::Polite);
         let agreed = crate::polite::AppInWay {
@@ -695,12 +695,17 @@ mod tests {
         r.desktop.add_window(50, 100, "Notepad", true);
         r.hider.sweep();
         assert!(!r.desktop.visible(50));
-        // the same pid reused by another program (other start time) is not agreed
+        // an app that started after the question is covered by the same answer
         r.procs.remove(100);
         r.procs.add(entry(100, 4, "calc.exe", 9999));
         r.desktop.add_window(51, 100, "Calc", true);
         r.hider.sweep();
-        assert!(r.desktop.visible(51));
+        assert!(!r.desktop.visible(51));
+        // an identity that cannot be read is never acted on
+        r.procs.add(entry(102, 4, "paint.exe", 0));
+        r.desktop.add_window(52, 102, "Paint", true);
+        r.hider.sweep();
+        assert!(r.desktop.visible(52));
     }
 
     #[test]

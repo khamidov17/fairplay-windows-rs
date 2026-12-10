@@ -520,13 +520,6 @@ mod tests {
                 Sheet::prelock("exam.example", &["Editor"]).unwrap(),
                 Script::Click(1)
             ),
-            Choice::LockWithoutClosing
-        );
-        assert_eq!(
-            run(
-                Sheet::prelock("exam.example", &["Editor"]).unwrap(),
-                Script::Click(2)
-            ),
             Choice::CloseListedApps
         );
         assert_eq!(

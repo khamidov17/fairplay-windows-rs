@@ -19,10 +19,15 @@ pub enum ClosePolicy {
     Polite,
 }
 
+/// The only answers that give a polite lock the authority to ask apps to quit (owner decision
+/// 2026-12-07: apps in the way are closed, never kept; there is no "lock without closing").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreLockChoice {
+    /// The student pressed "Close them and lock" for the apps that were listed.
     CloseListed,
-    KeepOpen,
+    /// No app was in the way, so nothing was asked. Counts only when the listed apps are empty;
+    /// with any app listed this answer carries no authority (it is a refusal).
+    NothingInTheWay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,12 +64,19 @@ impl ProcessConsent {
         }
     }
 
+    /// Stores the answer. Consent (the authority to ask blocked apps to quit, also apps that start
+    /// later while the lock is on) exists only after `CloseListed` for a non-empty list, or
+    /// `NothingInTheWay` for an empty one. Anything else leaves the lock hands-off.
     pub fn record(&mut self, choice: PreLockChoice, listed: &[ProcessId]) {
         self.reset_consent();
-        if choice == PreLockChoice::CloseListed {
-            self.agreed
-                .extend(listed.iter().copied().filter(|id| id.known()));
-            self.consent = true;
+        match choice {
+            PreLockChoice::CloseListed if !listed.is_empty() => {
+                self.agreed
+                    .extend(listed.iter().copied().filter(|id| id.known()));
+                self.consent = true;
+            }
+            PreLockChoice::NothingInTheWay if listed.is_empty() => self.consent = true,
+            _ => {}
         }
     }
 
@@ -80,8 +92,12 @@ impl ProcessConsent {
         self.policy == ClosePolicy::Dku
     }
 
+    /// May this process be asked to quit? Always under DKU. Under Polite only after consent, and
+    /// only for a process whose identity (pid and start time) is readable: the consent covers
+    /// every app the lock itself classifies as blocked, also one that started after the question,
+    /// but never a process that cannot be told apart from a reused pid. Never a forced end.
     pub fn may_act(&self, id: ProcessId) -> bool {
-        self.policy == ClosePolicy::Dku || (self.consent && id.known() && self.agreed.contains(&id))
+        self.policy == ClosePolicy::Dku || (self.consent && id.known())
     }
 
     pub fn may_hide_window(&self, id: ProcessId) -> bool {

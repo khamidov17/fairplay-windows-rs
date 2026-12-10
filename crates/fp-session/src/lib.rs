@@ -9,6 +9,7 @@ pub mod bridge;
 pub mod canvas;
 pub mod canvas_finish;
 pub mod canvas_state;
+pub mod connect_profile;
 pub mod device_test;
 pub mod exam_binding;
 pub mod exit;
