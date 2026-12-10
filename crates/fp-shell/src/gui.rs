@@ -207,6 +207,11 @@ pub struct ViewState {
     pub private_profile: Option<String>,
     pub shared_profile: bool,
     pub university_profile: bool,
+    /// The view uses the one shared connect profile (site browser, exam lock, its tabs).
+    pub connect_profile: bool,
+    /// The first view of the profile in this run: personal data left by an earlier run is cleared
+    /// before its first page loads.
+    pub clear_before_first_page: bool,
 }
 
 impl ViewState {
@@ -239,6 +244,8 @@ impl ViewState {
             private_profile: None,
             shared_profile: false,
             university_profile: false,
+            connect_profile: false,
+            clear_before_first_page: false,
         }
     }
 }

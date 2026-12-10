@@ -114,7 +114,6 @@ fn running(page: &str) -> (Rig, ViewId, Arc<Mutex<ExamState>>) {
     let mut rig = Rig::new();
     let state = server(&rig, page);
     begin(&mut rig, page);
-    rig.answer("keep");
     let view = rig
         .view_of(ViewKind::ConnectExam)
         .expect("the exam view opens");
@@ -127,10 +126,147 @@ fn exit(rig: &mut Rig) {
     rig.send(Event::Toolbar(ToolbarAction::Button("connect_exit".into())));
 }
 
+fn app_in_the_way(rig: &Rig) {
+    rig.lock
+        .0
+        .lock()
+        .unwrap()
+        .apps
+        .push(fp_core::polite::AppInWay {
+            id: fp_core::process_consent::ProcessId {
+                pid: 100,
+                started_ticks: 1,
+            },
+            name: "Notepad".into(),
+        });
+}
+
+#[test]
+fn with_no_app_in_the_way_the_exam_locks_at_once_with_no_question() {
+    let mut rig = Rig::new();
+    let state = server(&rig, PAGE);
+    begin(&mut rig, PAGE);
+    assert!(
+        rig.dialogs.is_empty(),
+        "nothing in the way: nothing is asked"
+    );
+    assert!(
+        !rig.saw(|c| matches!(c, UiCommand::ShowDialog { .. })),
+        "no dialog was ever opened"
+    );
+    // straight to attempt, lock, ticket
+    assert!(!rig.net.seen_to("api/device/attempts").is_empty());
+    assert!(rig.lock.is_locked());
+    assert!(!rig.net.seen_to("/ticket").is_empty());
+    assert_eq!(rig.helper.0.lock().unwrap().started, 1);
+    assert!(rig.view_of(ViewKind::ConnectExam).is_some());
+    // the lock records that no app was in the way (authority for an app that starts later)
+    let calls = rig.lock.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "polite_prepare NothingInTheWay")
+    );
+    assert!(!calls.iter().any(|call| call.contains("CloseListed")));
+    drop(state);
+}
+
+#[test]
+fn the_exam_opens_on_the_site_browser_profile_and_the_lock_never_wipes_it() {
+    let mut rig = Rig::new();
+    let _state = server(&rig, PAGE);
+    rig.app.start();
+    rig.pump();
+    rig.send(Event::Toolbar(ToolbarAction::Address(
+        "school.test/quizzes/42".into(),
+    )));
+    rig.ready_views();
+    let site = rig.view_of(ViewKind::Site).expect("the site browser");
+    assert!(rig.saw(|c| matches!(c, UiCommand::OpenView {view, profile:ProfileKind::Connect, ..} if *view == site)));
+    rig.take();
+    // The site answers with the exam header: the exam locks at once (nothing in the way).
+    rig.send(Event::MainFrameResponse {
+        view: site,
+        challenge_header: Some(challenge(PAGE)),
+        url: PAGE.into(),
+        http: true,
+    });
+    let exam = rig.view_of(ViewKind::ConnectExam).expect("the exam view");
+    assert!(rig.saw(|c| matches!(c, UiCommand::OpenView {view, profile:ProfileKind::Connect, ..} if *view == exam)));
+    assert!(rig.lock.is_locked());
+    // The browser the student came from is parked (nothing runs under the lock) but never closed
+    // or wiped: its profile carries the sign-in into the exam.
+    assert!(rig.saw(|c| matches!(c, UiCommand::ParkView { view } if *view == site)));
+    assert!(
+        !rig.saw(|c| matches!(c, UiCommand::CloseView { view, .. } if *view == site)),
+        "the site browser is not closed when the exam locks"
+    );
+    assert!(!rig.saw(|c| matches!(c, UiCommand::ClearSiteData { .. })));
+}
+
+#[test]
+fn with_apps_in_the_way_only_close_them_and_cancel_are_offered() {
+    let mut rig = Rig::new();
+    server(&rig, PAGE);
+    app_in_the_way(&rig);
+    begin(&mut rig, PAGE);
+    let spec = &rig.dialogs.front().unwrap().1;
+    assert_eq!(spec.kind, DialogKind::PreLock);
+    assert_eq!(spec.default_button.as_deref(), Some("cancel"));
+    let buttons: Vec<(&str, &str)> = spec
+        .buttons
+        .iter()
+        .map(|b| (b.id.as_str(), b.label.as_str()))
+        .collect();
+    assert_eq!(
+        buttons,
+        vec![("cancel", "Cancel"), ("close", "Close them and lock")],
+        "there is no lock without closing"
+    );
+    assert!(spec.body.contains("Notepad"));
+    assert!(rig.net.seen().is_empty());
+    assert!(!rig.lock.is_locked());
+}
+
+#[test]
+fn an_old_keep_open_answer_is_not_an_answer_and_locks_nothing() {
+    let mut rig = Rig::new();
+    server(&rig, PAGE);
+    app_in_the_way(&rig);
+    begin(&mut rig, PAGE);
+    rig.answer("keep");
+    assert!(!rig.lock.is_locked());
+    assert!(!rig.app.connect_busy());
+    assert!(rig.net.seen().is_empty());
+    assert!(
+        !rig.lock
+            .calls()
+            .iter()
+            .any(|call| call.contains("polite_prepare"))
+    );
+}
+
+#[test]
+fn close_them_and_lock_proceeds_with_the_listed_apps_agreed() {
+    let mut rig = Rig::new();
+    server(&rig, PAGE);
+    app_in_the_way(&rig);
+    begin(&mut rig, PAGE);
+    rig.answer("close");
+    assert!(rig.lock.is_locked());
+    assert!(
+        rig.lock
+            .calls()
+            .iter()
+            .any(|call| call == "polite_prepare CloseListed")
+    );
+}
+
 #[test]
 fn consent_precedes_the_attempt_and_cancel_has_no_lock_or_network_effects() {
     let mut rig = Rig::new();
     server(&rig, PAGE);
+    app_in_the_way(&rig);
     begin(&mut rig, PAGE);
     let spec = &rig.dialogs.front().unwrap().1;
     assert_eq!(spec.default_button.as_deref(), Some("cancel"));
@@ -141,6 +277,12 @@ fn consent_precedes_the_attempt_and_cancel_has_no_lock_or_network_effects() {
     assert!(!rig.lock.is_locked());
     assert_eq!(rig.helper.0.lock().unwrap().started, 0);
     assert!(rig.net.seen().is_empty());
+    assert!(
+        !rig.lock
+            .calls()
+            .iter()
+            .any(|call| call.contains("polite_prepare"))
+    );
 }
 
 #[test]
@@ -186,7 +328,6 @@ fn disabled_or_ended_exams_and_failed_creations_never_lock_either_transport() {
                 (request.endpoint == "api/device/attempts").then(|| reply(status, body.clone()))
             });
             begin(&mut rig, page);
-            rig.answer("keep");
             assert!(!rig.lock.is_locked());
             assert!(!rig.app.connect_busy());
             assert_eq!(rig.helper.0.lock().unwrap().started, 0);
@@ -251,7 +392,6 @@ fn a_forged_create_or_wrong_nonce_never_starts_the_lock() {
             })
         });
         begin(&mut rig, PAGE);
-        rig.answer("keep");
         assert!(!rig.lock.is_locked());
         assert!(rig.net.seen_to("/ticket").is_empty());
         assert!(!rig.app.connect_busy());
@@ -266,7 +406,6 @@ fn helper_refusal_records_the_abandoned_attempt_and_never_requests_a_ticket() {
     rig.net
         .when("/leave", |_| Err(crate::ports::NetFailure::Unreachable));
     begin(&mut rig, PAGE);
-    rig.answer("keep");
     assert!(!rig.lock.is_locked());
     assert!(rig.net.seen_to("/ticket").is_empty());
     let pending = rig.stores.0.lock().unwrap().pending.clone();
@@ -422,7 +561,6 @@ fn a_previous_unacknowledged_exit_blocks_new_attempt_creation() {
     });
     rig.net.when("/leave", |_| reply(503, json!({})));
     begin(&mut rig, PAGE);
-    rig.answer("keep");
     assert!(
         !rig.net
             .seen()
@@ -532,16 +670,10 @@ fn navigation_scope_refuses_foreign_links_but_confirms_real_redirect_hops() {
 fn late_create_completion_after_timeout_is_ignored() {
     let mut rig = Rig::new();
     server(&rig, PAGE);
-    begin(&mut rig, PAGE);
-    let (id, _) = rig.dialogs.pop_front().unwrap();
-    rig.app.handle(Event::DialogResult {
-        id,
-        result: DialogResult {
-            button: Some("keep".into()),
-            text: None,
-            checked: vec![],
-        },
-    });
+    // No app is in the way: the start goes straight to the attempt request (no question).
+    rig.app
+        .connect_begin(challenge(PAGE), Url::parse(PAGE).unwrap());
+    assert!(rig.dialogs.is_empty());
     let jobs = rig.app.take_jobs();
     assert_eq!(jobs.len(), 1);
     rig.advance(Duration::from_secs(10), 1);
@@ -592,7 +724,8 @@ fn reference_view(rig: &Rig, main: ViewId) -> ViewId {
 fn signed_allowed_tab_shares_exam_profile_routes_clicks_and_closes_with_release() {
     let (mut rig, main, state) = running(PAGE);
     let reference = reference_view(&rig, main);
-    assert!(rig.saw(|c| matches!(c, UiCommand::OpenView {view, profile:ProfileKind::SharedPrivate {owner},..} if *view == reference && *owner == main)));
+    assert!(rig.saw(|c| matches!(c, UiCommand::OpenView {view, profile:ProfileKind::Connect,..} if *view == reference)));
+    assert!(rig.saw(|c| matches!(c, UiCommand::OpenView {view, profile:ProfileKind::Connect,..} if *view == main)));
     rig.send(Event::ViewReady { view: reference });
     rig.take();
     let target = "https://assets.school.test/reference";

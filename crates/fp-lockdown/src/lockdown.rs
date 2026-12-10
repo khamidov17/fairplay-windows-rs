@@ -2086,8 +2086,12 @@ mod tests {
         r.lock.unlock();
     }
 
+    fn asked_set(r: &Rig) -> std::collections::BTreeSet<u32> {
+        r.procs.asked().into_iter().collect()
+    }
+
     #[test]
-    fn polite_asks_only_agreed_apps_keeps_the_rest_and_never_blocks() {
+    fn polite_asks_listed_and_later_apps_to_quit_never_forces_and_never_blocks() {
         let r = rig(false, false);
         r.procs.add(entry(100, 4, "notepad.exe", 1000));
         r.procs.add(entry(101, 4, "calc.exe", 1001));
@@ -2096,9 +2100,6 @@ mod tests {
         r.lock.polite().set_policy(ClosePolicy::Polite);
         let listed = r.lock.apps_in_the_way();
         assert_eq!(listed.len(), 2);
-        r.lock
-            .polite()
-            .record(PreLockChoice::CloseListed, &listed[..1]);
         assert_eq!(
             listed[0].id,
             ProcessId {
@@ -2106,28 +2107,69 @@ mod tests {
                 started_ticks: 1001
             }
         );
+        r.lock.polite().record(PreLockChoice::CloseListed, &listed);
         r.lock.lock(OPTS).unwrap();
         after_first_check(&r);
-        wait_for("calc asked", || r.procs.asked() == vec![101]);
-        assert!(r.procs.killed().is_empty());
-        assert!(
-            r.events
-                .of(events::PROCESS_BLOCKED)
-                .contains(&"kept open by the student: notepad".to_owned())
-        );
+        wait_for("both listed apps asked", || {
+            asked_set(&r) == [100, 101].into()
+        });
+        // an app that starts while the lock is on is asked to quit too
+        r.procs.add(entry(102, 4, "paint.exe", 1002));
+        r.desktop.add_window(102, 102, "App", true);
+        wait_for("the app opened during the lock asked", || {
+            asked_set(&r).contains(&102)
+        });
+        assert!(r.procs.killed().is_empty(), "polite never forces");
         assert!(
             r.lock.status().blocking.is_none(),
             "polite has no red screen"
         );
-        // the windows of the app that was not agreed are never hidden
-        thread::sleep(Duration::from_millis(300));
-        assert!(r.desktop.visible(100));
         r.lock.unlock();
         assert!(
             !r.lock.polite().is_polite(),
             "the policy belongs to one lock"
         );
         assert!(!r.lock.polite().consent());
+    }
+
+    #[test]
+    fn polite_with_no_app_in_the_way_still_asks_an_app_opened_during_the_lock() {
+        let r = rig(false, false);
+        r.lock.polite().set_policy(ClosePolicy::Polite);
+        assert!(r.lock.apps_in_the_way().is_empty());
+        r.lock.polite().record(PreLockChoice::NothingInTheWay, &[]);
+        r.lock.lock(OPTS).unwrap();
+        after_first_check(&r);
+        assert!(r.procs.asked().is_empty());
+        r.procs.add(entry(102, 4, "paint.exe", 1002));
+        r.desktop.add_window(102, 102, "App", true);
+        wait_for("the app opened during the lock asked", || {
+            asked_set(&r) == [102].into()
+        });
+        assert!(r.procs.killed().is_empty());
+        r.lock.unlock();
+    }
+
+    #[test]
+    fn polite_without_an_answer_leaves_every_app_alone() {
+        let r = rig(false, false);
+        r.procs.add(entry(100, 4, "notepad.exe", 1000));
+        r.desktop.add_window(100, 100, "App", true);
+        r.lock.polite().set_policy(ClosePolicy::Polite);
+        r.lock.lock(OPTS).unwrap();
+        after_first_check(&r);
+        wait_for("the app reported", || {
+            r.events
+                .of(events::PROCESS_BLOCKED)
+                .contains(&"kept open by the student: notepad".to_owned())
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert!(r.procs.asked().is_empty() && r.procs.killed().is_empty());
+        assert!(
+            r.desktop.visible(100),
+            "no window is hidden without an answer"
+        );
+        r.lock.unlock();
     }
 
     #[test]

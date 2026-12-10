@@ -698,35 +698,35 @@ mod tests {
     }
 
     #[test]
-    fn polite_consent_is_creation_bound_and_never_forces_owned_child() {
+    fn polite_needs_consent_and_never_forces_owned_child() {
         let mut fixture = Fixture::new();
         let identity = fixture.spawn("ignore");
         let watch = ProcessWatch::open_matching(identity).unwrap();
         let lease = ApplicationLease::acquire(&fixture.folder).unwrap();
         let mut effects = ProcessEffects::new(&lease);
+        // No answer at all, and "nothing in the way" refused because an app is listed: hands off.
+        for refused in [None, Some(PreLockChoice::NothingInTheWay)] {
+            let mut consent = ProcessConsent::default();
+            consent.set_policy(ClosePolicy::Polite);
+            if let Some(choice) = refused {
+                consent.record(
+                    choice,
+                    &[ProcessId {
+                        pid: identity.pid(),
+                        started_ticks: identity.legacy_ticks().unwrap() as u64,
+                    }],
+                );
+            }
+            effects
+                .begin_lock(EffectPolicy::default(), consent)
+                .unwrap();
+            let permit = effects.prepare(identity).unwrap();
+            assert_eq!(effects.apply(permit), Ok(EffectOutcome::KeptByConsent));
+        }
+        // No app was in the way: the lock's own record covers an app that starts later.
         let mut consent = ProcessConsent::default();
         consent.set_policy(ClosePolicy::Polite);
-        consent.record(
-            PreLockChoice::CloseListed,
-            &[ProcessId {
-                pid: identity.pid(),
-                started_ticks: identity.legacy_ticks().unwrap() as u64 + 1,
-            }],
-        );
-        effects
-            .begin_lock(EffectPolicy::default(), consent)
-            .unwrap();
-        let permit = effects.prepare(identity).unwrap();
-        assert_eq!(effects.apply(permit), Ok(EffectOutcome::KeptByConsent));
-        let mut consent = ProcessConsent::default();
-        consent.set_policy(ClosePolicy::Polite);
-        consent.record(
-            PreLockChoice::CloseListed,
-            &[ProcessId {
-                pid: identity.pid(),
-                started_ticks: identity.legacy_ticks().unwrap() as u64,
-            }],
-        );
+        consent.record(PreLockChoice::NothingInTheWay, &[]);
         effects
             .begin_lock(EffectPolicy::default(), consent)
             .unwrap();

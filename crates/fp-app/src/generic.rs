@@ -190,7 +190,9 @@ impl App {
         }
         let apps = self.p.lock.apps_in_the_way();
         if apps.is_empty() {
-            self.p.lock.polite_prepare(PreLockChoice::KeepOpen, &[]);
+            self.p
+                .lock
+                .polite_prepare(PreLockChoice::NothingInTheWay, &[]);
             self.generic_begin(message, start, config, managed);
             return;
         }
@@ -206,9 +208,8 @@ impl App {
         );
         spec.kind = DialogKind::PreLock;
         spec.buttons = vec![
-            button("cancel", "Cancel"),
-            button("keep", "Keep apps open"),
-            button("close", "Close listed apps"),
+            button("cancel", fp_core::polite::ASK_CANCEL),
+            button("close", fp_core::polite::ASK_CLOSE),
         ];
         spec.default_button = Some("cancel".into());
         let generation = self.generic.sequence;
@@ -216,17 +217,13 @@ impl App {
             if !app.generic.starting || app.generic.sequence != generation {
                 return;
             }
-            let choice = match answer.button.as_deref() {
-                Some("keep") => PreLockChoice::KeepOpen,
-                Some("close") => PreLockChoice::CloseListed,
-                _ => {
-                    app.generic.starting = false;
-                    app.p.lock.polite_reset();
-                    app.external_failed("cancelled");
-                    return;
-                }
-            };
-            app.p.lock.polite_prepare(choice, &apps);
+            if answer.button.as_deref() != Some("close") {
+                app.generic.starting = false;
+                app.p.lock.polite_reset();
+                app.external_failed("cancelled");
+                return;
+            }
+            app.p.lock.polite_prepare(PreLockChoice::CloseListed, &apps);
             app.generic_begin(message, start, config, managed);
         });
     }

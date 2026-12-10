@@ -42,6 +42,12 @@ pub enum ProfileKind {
     SharedPrivate {
         owner: ViewId,
     },
+    /// The one profile of the connected-website views (owner decision 2026-12-07): the unlocked
+    /// site browser, the exam lock and its tabs use the same normal (not InPrivate) persistent
+    /// profile, so the site's sign-in carries into the lock and the HTTP disk cache survives
+    /// between runs. Personal data is cleared when the last view of it closes and before the
+    /// first page of a run; closing one view (`wipe` or not) never clears it while another lives.
+    Connect,
 }
 
 /// Everything the shell reports. Delivered in order, never from two threads at once.

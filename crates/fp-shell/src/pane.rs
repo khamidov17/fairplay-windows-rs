@@ -1541,6 +1541,70 @@ impl Pane {
     }
 
     /// Home: the page stops, a blank page shows, the sound is off and the pane is hidden; it stays warm for reuse.
+    /// Clears the personal data of this pane's profile (everything except the HTTP disk cache,
+    /// see `fp_session::connect_profile`). `done(true)` only when WebView2 accepted the request and
+    /// acknowledged it; a synchronous failure calls `done(false)` before this returns, never from
+    /// inside a COM callback.
+    pub(crate) fn clear_personal_data(&self, done: Box<dyn FnOnce(bool)>) {
+        let started = self
+            .webview()
+            .ok_or_else(|| Error::from(E_POINTER))
+            .and_then(|webview| unsafe {
+                webview
+                    .cast::<ICoreWebView2_13>()?
+                    .Profile()?
+                    .cast::<ICoreWebView2Profile2>()
+            });
+        let profile = match started {
+            Ok(started) => started,
+            Err(error) => {
+                crate::diagnostics::write(
+                    "webview",
+                    &format!(
+                        "connect profile clear unavailable: HRESULT 0x{:08x}",
+                        error.code().0 as u32
+                    ),
+                );
+                done(false);
+                return;
+            }
+        };
+        let slot = Rc::new(RefCell::new(Some(done)));
+        let callback = slot.clone();
+        let requested = unsafe {
+            profile.ClearBrowsingData(
+                COREWEBVIEW2_BROWSING_DATA_KINDS(fp_session::connect_profile::PERSONAL_DATA as i32),
+                &ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
+                    if let Some(done) = callback.borrow_mut().take() {
+                        if let Err(error) = &result {
+                            crate::diagnostics::write(
+                                "webview",
+                                &format!(
+                                    "connect profile clear failed: HRESULT 0x{:08x}",
+                                    error.code().0 as u32
+                                ),
+                            );
+                        }
+                        done(result.is_ok());
+                    }
+                    Ok(())
+                })),
+            )
+        };
+        if let Err(error) = requested {
+            crate::diagnostics::write(
+                "webview",
+                &format!(
+                    "connect profile clear could not start: HRESULT 0x{:08x}",
+                    error.code().0 as u32
+                ),
+            );
+            if let Some(done) = slot.borrow_mut().take() {
+                done(false);
+            }
+        }
+    }
+
     pub fn park(&self) -> Result<()> {
         let (controller, webview) = self.pair()?;
         let generation = self
@@ -2026,3 +2090,19 @@ mod client_certificate_tests {
         assert!(cancelled.get() && handled.get());
     }
 }
+
+// The portable constants of `fp_session::connect_profile` are the SDK values.
+const _: () = {
+    use fp_session::connect_profile::kinds;
+    assert!(kinds::ALL_SITE as i32 == COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE.0);
+    assert!(kinds::SERVICE_WORKERS as i32 == COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS.0);
+    assert!(kinds::DOWNLOAD_HISTORY as i32 == COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY.0);
+    assert!(kinds::GENERAL_AUTOFILL as i32 == COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL.0);
+    assert!(
+        kinds::PASSWORD_AUTOSAVE as i32 == COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE.0
+    );
+    assert!(kinds::BROWSING_HISTORY as i32 == COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0);
+    assert!(kinds::SETTINGS as i32 == COREWEBVIEW2_BROWSING_DATA_KINDS_SETTINGS.0);
+    assert!(kinds::DISK_CACHE as i32 == COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0);
+    assert!(kinds::ALL_PROFILE as i32 == COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_PROFILE.0);
+};

@@ -90,6 +90,13 @@ struct PendingProfileWipe {
     done: ProfileCleanupDone,
 }
 
+/// Panes of the last view of the connect profile: closed once the personal data is cleared (or
+/// at the deadline, whichever comes first).
+struct PendingConnectClear {
+    panes: Vec<Rc<Pane>>,
+    deadline: Instant,
+}
+
 struct ControllerCompletion<'a>(&'a Shell);
 
 impl Drop for ControllerCompletion<'_> {
@@ -112,6 +119,9 @@ pub struct Shell {
     profile_deletions: RefCell<Vec<Rc<crate::private_profiles::Deletion>>>,
     profile_sweep: RefCell<VecDeque<String>>,
     pending_profile_wipes: RefCell<Vec<PendingProfileWipe>>,
+    /// Views that use the one shared connect profile (portable rule: `fp_session::connect_profile`).
+    connect_users: RefCell<fp_session::connect_profile::Users>,
+    pending_connect_clears: Rc<RefCell<Vec<PendingConnectClear>>>,
     active_profile_wipes: RefCell<BTreeSet<u32>>,
     fallback_profile: RefCell<Option<Profile>>,
     profile_retry_allowed: Cell<bool>,
@@ -232,6 +242,8 @@ impl Shell {
                 profile_deletions: RefCell::new(Vec::new()),
                 profile_sweep: RefCell::new(VecDeque::new()),
                 pending_profile_wipes: RefCell::new(Vec::new()),
+                connect_users: RefCell::new(fp_session::connect_profile::Users::default()),
+                pending_connect_clears: Rc::new(RefCell::new(Vec::new())),
                 active_profile_wipes: RefCell::new(BTreeSet::new()),
                 fallback_profile: RefCell::new(None),
                 profile_retry_allowed: Cell::new(false),
@@ -931,11 +943,17 @@ impl Shell {
                     filter_for(view.kind)
                 },
                 messages: messages_for(view.kind),
-                private: !view.state.borrow().shared_profile,
+                // The connect profile is a normal (not InPrivate) persistent profile.
+                private: {
+                    let st = view.state.borrow();
+                    !(st.shared_profile || st.connect_profile)
+                },
                 block_clipboard: view.kind == ViewKind::ConnectExam,
             },
             policy,
-            profile: if view.state.borrow().shared_profile {
+            profile: if view.state.borrow().connect_profile {
+                fp_session::connect_profile::PROFILE_NAME.to_owned()
+            } else if view.state.borrow().shared_profile {
                 "Default".to_owned()
             } else {
                 format!("fpv{}", view.key)
@@ -961,41 +979,69 @@ impl Shell {
                             view.active.set(0);
                         }
                         let url = url.or_else(|| view.state.borrow_mut().pending_url.take());
-                        let awaiting_popup =
-                            shell.pending_popups.borrow().contains_key(&view.brain_id);
-                        if first && awaiting_popup {
-                            let weak_shell = Rc::downgrade(shell);
-                            let weak_pane = Rc::downgrade(&pane);
-                            let child = view.brain_id;
-                            pane.when_scripts_ready(Box::new(move |ready| {
-                                if let (Some(shell), Some(pane)) =
-                                    (weak_shell.upgrade(), weak_pane.upgrade())
+                        // The first view of the connect profile in this run clears whatever
+                        // personal data an earlier run left, before any page (and before the
+                        // application learns the view is ready to navigate).
+                        let clear_first = first
+                            && std::mem::take(&mut view.state.borrow_mut().clear_before_first_page);
+                        let proceed = {
+                            let view = view.clone();
+                            let pane = pane.clone();
+                            move |shell: &Rc<Shell>| {
+                                let awaiting_popup =
+                                    shell.pending_popups.borrow().contains_key(&view.brain_id);
+                                if first && awaiting_popup {
+                                    let weak_shell = Rc::downgrade(shell);
+                                    let weak_pane = Rc::downgrade(&pane);
+                                    let child = view.brain_id;
+                                    pane.when_scripts_ready(Box::new(move |ready| {
+                                        if let (Some(shell), Some(pane)) =
+                                            (weak_shell.upgrade(), weak_pane.upgrade())
+                                        {
+                                            shell.complete_popup(child, &pane, ready);
+                                        }
+                                    }));
+                                } else if first && view.brain_id != 0 {
+                                    shell.application_event(fp_app::api::Event::ViewReady {
+                                        view: view.brain_id,
+                                    });
+                                }
+                                if view.kind == ViewKind::Start {
+                                    shell.start_nav.borrow_mut().arm();
+                                    let _ = pane.navigate_to_string(pages::START_HTML);
+                                } else if let Some(url) = url
+                                    && let Err(error) = pane.navigate(&url)
                                 {
-                                    shell.complete_popup(child, &pane, ready);
+                                    crate::diagnostics::write("webview", &format!(
+                                        "Browser initial navigation failed: view={} key={} HRESULT 0x{:08x}",
+                                        view.brain_id, view.key, error.code().0 as u32
+                                    ));
+                                    shell.application_event(fp_app::api::Event::ViewFailed {
+                                        view: view.brain_id,
+                                        reason: "browser navigation failed".into(),
+                                    });
+                                }
+                                shell.refresh_tabs(&view);
+                                shell.layout();
+                            }
+                        };
+                        if clear_first {
+                            let weak = Rc::downgrade(shell);
+                            let key = view.key;
+                            pane.clear_personal_data(Box::new(move |_cleared| {
+                                // A failed clear is logged by the pane; the view still opens (as C#).
+                                if let Some(shell) = weak.upgrade().filter(|shell| {
+                                    !shell.stopping.get()
+                                        && shell
+                                            .view_by_key(key)
+                                            .is_some_and(|view| !view.state.borrow().closing)
+                                }) {
+                                    proceed(&shell);
                                 }
                             }));
-                        } else if first && view.brain_id != 0 {
-                            shell.application_event(fp_app::api::Event::ViewReady {
-                                view: view.brain_id,
-                            });
+                        } else {
+                            proceed(shell);
                         }
-                        if view.kind == ViewKind::Start {
-                            shell.start_nav.borrow_mut().arm();
-                            let _ = pane.navigate_to_string(pages::START_HTML);
-                        } else if let Some(url) = url
-                            && let Err(error) = pane.navigate(&url)
-                        {
-                            crate::diagnostics::write("webview", &format!(
-                                "Browser initial navigation failed: view={} key={} HRESULT 0x{:08x}",
-                                view.brain_id, view.key, error.code().0 as u32
-                            ));
-                            shell.application_event(fp_app::api::Event::ViewFailed {
-                                view: view.brain_id,
-                                reason: "browser navigation failed".into(),
-                            });
-                        }
-                        shell.refresh_tabs(&view);
-                        shell.layout();
                     }
                     Err(error) => {
                         crate::diagnostics::write(
@@ -1038,7 +1084,71 @@ impl Shell {
         )
     }
 
+    /// A view of the shared connect profile opens (owner decision 2026-12-07). The first one of the
+    /// run clears stale personal data before its first page.
+    fn join_connect_profile(&self, view: &Rc<View>) {
+        let joined = self.connect_users.borrow_mut().acquire();
+        let mut state = view.state.borrow_mut();
+        state.connect_profile = true;
+        state.clear_before_first_page = joined == fp_session::connect_profile::Joined::First;
+    }
+
+    /// The last view of the connect profile closes: the personal data is cleared (the disk cache
+    /// stays) while its page still exists, then its panes close. A clear that does not answer
+    /// within the deadline does not keep the panes open.
+    fn clear_connect_profile_then_close(&self, panes: Vec<Rc<Pane>>) {
+        let Some(first) = panes.first().cloned() else {
+            return;
+        };
+        self.pending_connect_clears
+            .borrow_mut()
+            .push(PendingConnectClear {
+                panes,
+                deadline: Instant::now() + Duration::from_secs(10),
+            });
+        let pending = self.pending_connect_clears.clone();
+        let identity = first.clone();
+        first.clear_personal_data(Box::new(move |_cleared| {
+            let entry = {
+                let mut list = pending.borrow_mut();
+                list.iter()
+                    .position(|entry| entry.panes.iter().any(|pane| Rc::ptr_eq(pane, &identity)))
+                    .map(|index| list.remove(index))
+            };
+            if let Some(entry) = entry {
+                for pane in entry.panes {
+                    let _ = pane.close();
+                }
+            }
+        }));
+    }
+
+    fn close_pending_connect_clears(&self, only_expired: bool) {
+        let now = Instant::now();
+        let due: Vec<PendingConnectClear> = {
+            let mut list = self.pending_connect_clears.borrow_mut();
+            let all = std::mem::take(&mut *list);
+            let (due, keep): (Vec<_>, Vec<_>) = all
+                .into_iter()
+                .partition(|entry| !only_expired || entry.deadline <= now);
+            *list = keep;
+            due
+        };
+        for entry in due {
+            if only_expired {
+                crate::diagnostics::write(
+                    "webview",
+                    "connect profile clear did not answer in time; its panes were closed",
+                );
+            }
+            for pane in entry.panes {
+                let _ = pane.close();
+            }
+        }
+    }
+
     fn poll_profile_deletions(&self) {
+        self.close_pending_connect_clears(true);
         let queued = std::mem::take(&mut *self.pending_profile_wipes.borrow_mut());
         for wipe in queued {
             if Instant::now() >= wipe.deadline {
@@ -1337,8 +1447,19 @@ impl Shell {
     }
 
     fn remove_view(self: &Rc<Self>, view: &Rc<View>, wipe: bool) {
+        let already_closing = view.state.borrow().closing;
         view.state.borrow_mut().closing = true;
-        let wipe = wipe && view.state.borrow().borrowed_private_owner.is_none();
+        // The connect profile is shared by the site browser, the exam lock and its tabs: a close
+        // never wipes it on request (the lock never clears it); only the last view to close
+        // clears the personal data.
+        let connect = view.state.borrow().connect_profile;
+        let clear_connect = connect
+            && !already_closing
+            && fp_session::connect_profile::close_action(
+                wipe,
+                self.connect_users.borrow_mut().release(),
+            ) == fp_session::connect_profile::CloseAction::ClearPersonalDataThenClose;
+        let wipe = wipe && !connect && view.state.borrow().borrowed_private_owner.is_none();
         let children: Vec<_> = self
             .popup_parents
             .borrow()
@@ -1359,11 +1480,15 @@ impl Shell {
         drop(request);
         self.popup_parents.borrow_mut().remove(&view.brain_id);
         let panes: Vec<_> = view.panes.borrow_mut().drain(..).collect();
-        for pane in panes {
-            if wipe && !view.state.borrow().university_profile {
-                self.wipe_pane(&pane);
-            } else {
-                let _ = pane.close();
+        if clear_connect && !self.stopping.get() && !panes.is_empty() {
+            self.clear_connect_profile_then_close(panes);
+        } else {
+            for pane in panes {
+                if wipe && !view.state.borrow().university_profile {
+                    self.wipe_pane(&pane);
+                } else {
+                    let _ = pane.close();
+                }
             }
         }
         view.destroy_controls();
@@ -2071,7 +2196,9 @@ impl Shell {
             }
             UiCommand::ClearSiteData { view, keep_hosts } => {
                 if let Some(owner) = self.view_by_brain(view) {
+                    // The lock never clears the shared connect profile (nor its sign-in).
                     if owner.state.borrow().university_profile
+                        || owner.state.borrow().connect_profile
                         || (keep_hosts.is_empty()
                             && (owner.state.borrow().shared_profile
                                 || owner.state.borrow().borrowed_private_owner.is_some()))
@@ -2401,6 +2528,7 @@ impl Shell {
         }
         match self.create_view(ViewKind::Site, 0, Rules::site(), ui::APP_TITLE) {
             Ok(view) => {
+                self.join_connect_profile(&view);
                 view.state.borrow_mut().pending_url = Some(url.to_owned());
                 self.add_pane(&view, TabKind::Main, None);
                 self.show_view(&view);
@@ -2486,11 +2614,15 @@ impl Shell {
                         fp_app::api::ProfileKind::Shared | fp_app::api::ProfileKind::University
                     );
                     st.university_profile = spec.profile == fp_app::api::ProfileKind::University;
+                    // (the connect profile is joined below, once the borrow is released)
                     st.title = if spec.site_name.is_empty() {
                         spec.title.clone()
                     } else {
                         spec.site_name.clone()
                     };
+                }
+                if spec.profile == fp_app::api::ProfileKind::Connect {
+                    self.join_connect_profile(&view);
                 }
                 if let Some(owner) = borrowed_owner {
                     self.popup_parents.borrow_mut().insert(view.brain_id, owner);
@@ -3304,6 +3436,7 @@ impl Shell {
             gateway.cancel();
         }
         self.profile_sweep.borrow_mut().clear();
+        self.close_pending_connect_clears(false);
         let pending = std::mem::take(&mut *self.pending_popups.borrow_mut());
         drop(pending);
         let children = std::mem::take(&mut *self.popup_parents.borrow_mut());
@@ -3317,7 +3450,10 @@ impl Shell {
             let panes: Vec<_> = view.panes.borrow_mut().drain(..).collect();
             for pane in panes {
                 let _ = pane.close();
-                if !view.state.borrow().shared_profile && !children.contains_key(&view.brain_id) {
+                if !view.state.borrow().shared_profile
+                    && !view.state.borrow().connect_profile
+                    && !children.contains_key(&view.brain_id)
+                {
                     private.push(pane);
                 }
             }

@@ -112,6 +112,10 @@ pub(crate) struct SiteState {
     title: Option<String>,
     connected: Option<bool>,
     park_timer: Option<crate::app::TimerId>,
+    /// The main-frame response being loaded carried the exam header (whatever the verdict was):
+    /// that page is never recorded as a visit (C# `_examPageInFlight`). Cleared by the next
+    /// navigation start (a redirect hop starts one too).
+    challenged_page: bool,
     /// Test builds record the exams the site browser handed to the Connect flow.
     #[cfg(test)]
     pub(crate) begun: Vec<(String, String)>,
@@ -130,6 +134,7 @@ impl SiteState {
             title: None,
             connected: None,
             park_timer: None,
+            challenged_page: false,
             #[cfg(test)]
             begun: Vec::new(),
         }
@@ -222,6 +227,9 @@ impl App {
                 ..
             } if self.site.mine(*view) => {
                 let Ok(page) = Url::parse(url) else { return };
+                if challenge_header.as_deref().is_some_and(|h| !h.is_empty()) {
+                    self.site.challenged_page = true;
+                }
                 let flags = self.site_flags();
                 let (_, fx) = self.site.coord.on_main_frame_response(
                     challenge_header.as_deref(),
@@ -248,8 +256,9 @@ impl App {
             self.after(BAR_FADE, move |app| app.site_bar_hide(generation));
         }
         self.site.address = Some(short_address(url));
+        let challenged = std::mem::take(&mut self.site.challenged_page);
         if ok {
-            if let Ok(parsed) = Url::parse(url) {
+            if !challenged && let Ok(parsed) = Url::parse(url) {
                 let flags = self.site_flags();
                 let now = self.site_now();
                 let title = self.site.title.clone();
@@ -452,7 +461,7 @@ impl App {
         let view = match self.site.view {
             Some(view) => view,
             None => {
-                let view = self.open_view(ViewKind::Site, ProfileKind::Private);
+                let view = self.open_view(ViewKind::Site, ProfileKind::Connect);
                 self.site.view = Some(view);
                 view
             }
@@ -535,14 +544,26 @@ impl App {
         self.site.title = None;
     }
 
+    /// The unlocked browser the student came from stays alive (its profile carries the sign-in
+    /// into the exam) but runs nothing under the lock: loading stopped, blank, muted, hidden.
+    /// Nothing is cleared; the last view of the shared profile to close does that.
+    pub(crate) fn site_park_for_lock(&mut self) {
+        if let Some(view) = self.site.view {
+            if let Some(timer) = self.site.park_timer.take() {
+                self.cancel(timer);
+            }
+            self.emit(UiCommand::ParkView { view });
+        }
+    }
+
     fn site_begin_exam(&mut self, challenge: String, page: Url) {
         #[cfg(test)]
         self.site.begun.push((challenge.clone(), page.to_string()));
+        // Owner decision 2026-12-07: the exam opens on the profile of this browser, so its
+        // sign-in carries into the lock. The browser is therefore kept (and parked blank when the
+        // lock is on, see `site_park_for_lock`), never wiped here; the last view of the profile to
+        // close clears the personal data.
         self.connect_begin(challenge, page);
-        // An exam lock never starts over a browsing session: the unlocked browser and its data go.
-        if self.connect_busy() {
-            self.site_wipe();
-        }
     }
 
     fn site_fetch_status(&mut self, origin: String) {
@@ -576,6 +597,7 @@ impl App {
                 };
                 match scheme_decision(&url) {
                     SiteNavigation::Allow => {
+                        self.site.challenged_page = false;
                         if self.site.screen == Screen::Site {
                             self.site.bar.start();
                             self.site_refresh_toolbar();
