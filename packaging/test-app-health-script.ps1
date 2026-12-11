@@ -128,6 +128,34 @@ if (Test-AppHealthChildObservation $identityRow $identityProcess 122 $identityTi
             if ($scenario -eq "tracked-reused") { $fixtureChild.Dispose() }
         }
     }
+    # Race: the retained child exited (its image path is no longer readable) while CIM still lists it.
+    foreach ($scenario in @("exited-same", "exited-reused", "exited-unsignalled", "exited-no-exit-code", "exited-row-incomplete")) {
+        $children = @{}
+        $processEvidence = [Collections.Generic.List[object]]::new()
+        $script:processCleanupConfirmed = $true
+        $fixtureOpenFailure = $true
+        $fixtureEnumerationFailure = $false
+        $exitedRow = [pscustomobject]@{ ProcessId = 123; ParentProcessId = 122; ExecutablePath = $identityImage; CommandLine = $identityRow.CommandLine; CreationDate = $identityTime }
+        if ($scenario -eq "exited-row-incomplete") { $exitedRow.CreationDate = $null }
+        $fixtureRows = @($exitedRow)
+        $exited = [pscustomobject]@{ Id = 123; Path = $null; StartTime = $identityTime; Handle = 123; HasExited = $true; ExitCode = 1; signalled = ($scenario -ne "exited-unsignalled") }
+        if ($scenario -eq "exited-reused") { $exited.StartTime = $identityTime.AddTicks(-10) }
+        if ($scenario -eq "exited-no-exit-code") { $exited.PSObject.Properties.Remove("ExitCode") }
+        $exited | Add-Member ScriptMethod WaitForExit { param($ms) if ($ms -ne 0) { throw "Exit proof must not block." }; return $this.signalled }
+        $children[123] = $exited
+        $refused = $false
+        try { Observe-AppHealthChildren } catch { $refused = $true }
+        if ($scenario -eq "exited-same") {
+            if ($refused -or -not $script:processCleanupConfirmed -or $children.Count -ne 1) {
+                throw "A tracked launcher that proved its exit was treated as a different process."
+            }
+        } else {
+            if (-not $refused -or $script:processCleanupConfirmed) { throw "Unprovable exit gained cleanup authority: $scenario." }
+            $uninstallRefused = $false
+            try { Assert-AppHealthCleanupAuthority $true $script:processCleanupConfirmed } catch { $uninstallRefused = $true }
+            if (-not $uninstallRefused) { throw "Unprovable exit did not deny uninstall: $scenario." }
+        }
+    }
 }
 & {
     $tokens = $null
