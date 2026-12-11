@@ -7,6 +7,37 @@ use crate::pane::GateEvent;
 use base64::Engine;
 use std::sync::atomic::AtomicUsize;
 
+/// Navigations to this test server by either of its two host names (two sites for the browser).
+struct BothHosts {
+    port: u16,
+}
+
+impl BothHosts {
+    fn ours(&self, raw: &str) -> bool {
+        Url::parse(raw).is_ok_and(|url| {
+            url.scheme() == "http"
+                && url.port() == Some(self.port)
+                && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        })
+    }
+}
+
+impl crate::policy::PanePolicy for BothHosts {
+    fn navigation(&mut self, nav: &crate::policy::NavInfo) -> NavVerdict {
+        if self.ours(&nav.url) {
+            NavVerdict::Allow
+        } else {
+            NavVerdict::cancel()
+        }
+    }
+    fn frame_navigation(&mut self, nav: &crate::policy::NavInfo) -> bool {
+        self.ours(&nav.url)
+    }
+    fn new_window(&mut self, _: &str, _: bool, _: Option<&str>) -> PopupVerdict {
+        PopupVerdict::Refuse { notice: None }
+    }
+}
+
 const NOT_A_CHALLENGE: &str = "not-a-challenge";
 
 fn challenge(origin: &str) -> String {
@@ -292,13 +323,8 @@ fn native_challenge_gate_cancels_challenged_pages_and_passes_everything_else() {
         .start_engine(fixture.profile.as_ref().unwrap())
         .unwrap();
     complete_fixture_startup(&shell);
-    let policy_origin = origin.clone();
-    let rules = Rules::new(move |_, _| {
-        Box::new(Policy {
-            origin: policy_origin.clone(),
-            next: Rc::new(Cell::new(999)),
-        })
-    });
+    let port = Url::parse(&origin).unwrap().port().unwrap();
+    let rules = Rules::new(move |_, _| Box::new(BothHosts { port }));
     shell.open_view(ViewSpec {
         id: 83,
         kind: ViewKind::Site,
