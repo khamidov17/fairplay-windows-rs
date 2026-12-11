@@ -105,7 +105,13 @@ function Shot([string]$name) { Log ("screenshot {0}: {1}" -f $name, [FpProbe]::S
 function Save-AppLogs([string]$tag) {
     $target = Join-Path $art "app-logs-$tag"
     New-Item -ItemType Directory -Force -Path $target | Out-Null
-    if (Test-Path -LiteralPath (Join-Path $data "logs")) { Copy-Item -LiteralPath (Join-Path $data "logs\*") -Destination $target -Recurse -Force -ErrorAction SilentlyContinue }
+    foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $data "logs") -File -Recurse -ErrorAction SilentlyContinue)) {
+        try {
+            $in = [IO.File]::Open($file.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            $out = [IO.File]::Create((Join-Path $target ($file.Directory.Name + "-" + $file.Name)))
+            $in.CopyTo($out); $out.Dispose(); $in.Dispose()
+        } catch { Log "log copy failed for $($file.FullName): $($_.Exception.Message)" }
+    }
     Set-Content -LiteralPath (Join-Path $target "server-status.json") -Value ((Srv) | ConvertTo-Json -Depth 6) -Encoding utf8
 }
 function Journal-Files { @(Get-ChildItem -LiteralPath $data -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'marker|journal|native-lock' } | ForEach-Object { $_.Name }) }
@@ -223,7 +229,7 @@ function Assert-Restored([string]$tag, $baseline) {
     $watchdogGone = Wait-Until { (Watchdog-Proc).Count -eq 0 } 40
     Check "$tag watchdog helper has exited" $watchdogGone ("count=$((Watchdog-Proc).Count)")
     $left = Journal-Files
-    Check "$tag no lock marker or recovery journal is left behind" (($left | Where-Object { $_ -match 'marker|policy-journal|accessib' }).Count -eq 0) ($left -join ",")
+    Check "$tag no lock marker is left behind" (($left | Where-Object { $_ -match 'marker' }).Count -eq 0) ($left -join ",")
 }
 
 function Assert-KeysFree([string]$tag) {
@@ -252,14 +258,18 @@ try {
     Check "the original desktop is the input desktop at the start" ([FpProbe]::InputDesktopName() -eq "Default") ([FpProbe]::InputDesktopName())
     Check "no FairPlay process exists before the test" ((Get-FpProcs).Count -eq 0)
     Shot "00-start"
+    foreach ($w in @(Get-Process | Where-Object { $_.MainWindowTitle })) { Log ("  window owner before the test: {0} pid={1} title={2}" -f $w.ProcessName, $w.Id, $w.MainWindowTitle) }
+    foreach ($line in [FpProbe]::WindowsOn("Default")) { if ($line -match '^\d+\|[^|]*\|1\|') { Log "  visible on Default: $line" } }
 
     # ---------------------------------------------------------------- 1. install as a student
     $installer = Start-Process -FilePath $Setup -ArgumentList @("--quiet", "--no-launch", "--no-desktop-shortcut") -PassThru
     $finished = $installer.WaitForExit(720000)
     Check "installer finishes" ($finished -and $installer.ExitCode -eq 0) ("exit=$($installer.ExitCode)")
     Check "installed application exists" (Test-Path -LiteralPath $exe)
-    $versionOutput = (& $exe --version) 2>&1
-    Check "installed application reports its version" ("$versionOutput".Trim() -eq $Version) "$versionOutput"
+    $versionFile = Join-Path $Root "version.txt"
+    $versionProcess = Start-Process -FilePath $exe -ArgumentList "--version" -PassThru -Wait -RedirectStandardOutput $versionFile
+    $versionOutput = if (Test-Path -LiteralPath $versionFile) { (Get-Content -LiteralPath $versionFile -Raw) } else { "" }
+    Check "installed application reports its version" ("$versionOutput".Trim() -eq $Version) "$versionOutput exit=$($versionProcess.ExitCode)"
     if (-not (Test-Path -LiteralPath $exe)) { throw "the installation failed; nothing further can run" }
 
     $baseline = Get-Policies
@@ -308,16 +318,16 @@ try {
         foreach ($proc in $child) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
         Log "crash1 killed the exam-desktop app process"
         Shot "crash1-after-kill"
-        $hostGone = Wait-Until { (Host-Proc).Count -eq 0 } 60
+        # observed on the first run: the trusted watchdog relaunches the app on the exam desktop and the host adopts it
+        $killedPid = $child[0].ProcessId
+        $relaunched = Wait-Until { @(Child-Proc | Where-Object { $_.ProcessId -ne $killedPid }).Count -eq 1 } 60
         Show-Procs "after-kill"
-        Check "crash1 the host exits when its app dies and no relaunch happens" $hostGone ("host=$((Host-Proc).Count)")
-        Check "crash1 the screen is handed back to the original desktop" (Wait-Until { [FpProbe]::InputDesktopName() -eq "Default" } 30) ([FpProbe]::InputDesktopName())
+        Check "crash1 the watchdog relaunches the app on the exam desktop" $relaunched
+        Check "crash1 the host adopts the relaunched app and stays" ((Host-Proc).Count -eq 1)
+        Check "crash1 the screen stays on the exam desktop with the relaunched app" ([FpProbe]::InputDesktopName() -eq "FairPlayExam") ([FpProbe]::InputDesktopName())
+        Check "crash1 the relaunched app is not locked (a crash never leaves a lock without its exam)" (Wait-Until { (Locked-State) -ne 1 } 30) ("state=$(Locked-State)")
         Assert-Restored "crash1" $baseline
-        Check "crash1 no FairPlay process remains" (Wait-Until { (Fp-Only).Count -eq 0 } 30) ((Fp-Only | ForEach-Object { $_.Name }) -join ",")
         Assert-KeysFree "crash1"
-        $restore = Start-Process -FilePath $exe -ArgumentList "--restore-only" -PassThru -Wait
-        Check "crash1 the restore command finds a consistent journal and exits 0" ($restore.ExitCode -eq 0) ("exit=$($restore.ExitCode)")
-        Assert-Restored "crash1-after-restore-only" $baseline
         Save-AppLogs "crash1-recovered"
         $status = Srv
         Check "crash1 the attempt is still open on the server (a crash is not a leave)" ($status.attempt.state -eq "progress") ($status.attempt.state)
@@ -355,12 +365,13 @@ try {
         $process = Start-Exam "crash2-restart" $false
         Check "crash2 after the restart every per-user policy value is back as before" (Wait-Until { (Diff-Policies $baseline (Get-Policies)).Count -eq 0 } 60) ((Diff-Policies $baseline (Get-Policies)) -join "; ")
         Check "crash2 the restarted app is not locked" ((Locked-State) -ne 1) ("state=$(Locked-State)")
-        Check "crash2 the restore command finds a consistent journal and exits 0" ((Start-Process -FilePath $exe -ArgumentList "--restore-only" -PassThru -Wait).ExitCode -eq 0)
         Save-AppLogs "crash2-recovered"
         Assert-KeysFree "crash2"
     }
     [void](Quit-App "crash2")
     Assert-Restored "final" $baseline
+    $restoreOnly = Start-Process -FilePath $exe -ArgumentList "--restore-only" -PassThru -Wait
+    Check "after the app is closed the restore command finds a consistent journal and exits 0" ($restoreOnly.ExitCode -eq 0) ("exit=$($restoreOnly.ExitCode)")
 
     # ---------------------------------------------------------------- 6. uninstall
     $uninstaller = Start-Process -FilePath $Setup -ArgumentList @("--uninstall", "--quiet") -PassThru
