@@ -1243,11 +1243,20 @@ impl Shared {
                     !fp_core::process_policy::SYSTEM_KEEP
                         .contains(&e.name.trim_end_matches(".exe").to_lowercase().as_str())
                 })
-                .map(|e| format!("{}:{:?}:own={}", e.name, e.action, e.own_session as u8))
+                .map(|e| {
+                    format!(
+                        "{}#{}:{:?}:own={}",
+                        e.name, e.pid, e.action, e.own_session as u8
+                    )
+                })
                 .collect();
             seen.sort();
             seen.dedup();
-            let facts = self.ports.desktop.diagnose();
+            let facts = format!(
+                "{} windowed_pids={:?}",
+                self.ports.desktop.diagnose(),
+                self.ports.desktop.app_window_pids()
+            );
             let text = format!("{} | {facts}", seen.join(", "));
             let mut state = self.state();
             if state.last_candidates != text {
