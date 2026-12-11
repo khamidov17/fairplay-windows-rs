@@ -49,6 +49,10 @@ function Invoke-AppHealthSetup([string[]]$flags) {
 function Observe-AppHealthChildren {
     try {
         foreach ($row in @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($supervisor.Id)")) {
+            if ($children.ContainsKey([int]$row.ProcessId) -and
+                (Test-AppHealthTrackedChildExited $row $children[[int]$row.ProcessId] $supervisor.Id $supervisor.StartTime)) {
+                continue
+            }
             if (-not $row.ExecutablePath -or -not $row.CommandLine -or $row.CreationDate -isnot [datetime]) {
                 throw "A supervisor child observation is incomplete; preserving installation."
             }

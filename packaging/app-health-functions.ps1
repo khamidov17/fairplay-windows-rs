@@ -95,3 +95,20 @@ function Assert-AppHealthProcessAbsence([bool]$includeShell) {
         throw "An unexpected FairPlay process remains; preserving installation."
     }
 }
+
+# A tracked child whose retained handle proves it exited is "exited", never "a different process". Proof needs the
+# exit code, a signalled handle (WaitForExit(0)) and the creation time of the retained handle matching the CIM row;
+# an unreadable image path says nothing either way. Anything unprovable returns false so the caller stays fail-closed.
+function Test-AppHealthTrackedChildExited($row, $process, [int]$parentPid, [datetime]$parentStarted) {
+    try {
+        if (-not $process.HasExited) { return $false }
+        $null = $process.ExitCode
+        if (-not $process.WaitForExit(0)) { return $false }
+        if ($row.CreationDate -isnot [datetime] -or $process.StartTime -isnot [datetime]) { return $false }
+        if ($row.ProcessId -ne $process.Id -or $row.ParentProcessId -ne $parentPid) { return $false }
+        $observed = $row.CreationDate.ToUniversalTime().Ticks
+        $opened = $process.StartTime.ToUniversalTime().Ticks
+        return $opened -ge $parentStarted.ToUniversalTime().Ticks -and
+            ($observed - ($observed % 10)) -eq ($opened - ($opened % 10))
+    } catch { return $false }
+}
