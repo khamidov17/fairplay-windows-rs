@@ -161,3 +161,70 @@ fn companion_scopes_restrict_duke_exceptions_to_box_and_exact_oj() {
         true
     ));
 }
+#[test]
+fn own_sign_in_step_is_box_only_chain_only_and_only_while_on_box_or_the_chain() {
+    let boxtab = Spec {
+        entry: "duke.app.box.com".into(),
+        start: url("https://duke.app.box.com/"),
+    };
+    let other = Spec {
+        entry: "docs.python.org".into(),
+        start: url("https://docs.python.org/"),
+    };
+    let chain = [
+        "https://duke.account.box.com/login",
+        "https://duke.account.box.com/sso/ping_federate?from=box&redirect_url=%2F",
+        "https://account.box.com/login",
+        "https://sso.services.box.net/sp/startSSO.ping?PartnerIdpId=x",
+        "https://shib.oit.duke.edu/idp/profile/SAML2/Redirect/SSO",
+        "https://api-1a2b3c4d.duosecurity.com/oidc/v1/authorize",
+    ];
+    let on_box_or_chain = [
+        None,
+        Some("about:blank"),
+        Some("https://duke.app.box.com/"),
+        Some("https://duke.box.com/s/123"),
+        Some("https://duke.account.box.com/login"),
+        Some("https://sso.services.box.net/sp/startSSO.ping"),
+        Some("https://shib.oit.duke.edu/idp/authn/external"),
+        Some("https://api-1a2b3c4d.duosecurity.com/x"),
+    ];
+    for target in chain {
+        for current in on_box_or_chain {
+            let current = current.map(url);
+            assert!(
+                boxtab.is_own_sign_in_step(&url(target), current.as_ref()),
+                "{target} from {current:?}"
+            );
+            // the same decision as the page rule, whatever moved the tab
+            assert!(boxtab.allows_page(&url(target), current.as_ref(), false));
+            assert!(!other.is_own_sign_in_step(&url(target), current.as_ref()));
+        }
+        // leaving the chain ends it
+        for current in [
+            "https://example.org/",
+            "https://www.box.com/",
+            "https://duke.account.box.com/settings",
+        ] {
+            assert!(
+                !boxtab.is_own_sign_in_step(&url(target), Some(&url(current))),
+                "{target} from {current}"
+            );
+        }
+    }
+    for target in [
+        "https://duke.account.box.com/settings",
+        "https://account.box.com/account",
+        "http://sso.services.box.net/sp/startSSO.ping",
+        "https://sso.services.box.net:8443/sp/startSSO.ping",
+        "https://sso.services.box.net.evil.example/",
+        "https://www.box.com/",
+        "https://evil.example/",
+        "https://static.boxcdn.net/x.js",
+    ] {
+        assert!(
+            !boxtab.is_own_sign_in_step(&url(target), Some(&url("https://duke.app.box.com/"))),
+            "{target}"
+        );
+    }
+}

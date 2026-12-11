@@ -72,6 +72,15 @@ impl Spec {
                 bx::allows_subresource(target.as_str())
             }
     }
+    /// A page change of this tab that is a step of Box's own fixed sign-in chain (owner decision
+    /// 2026-12-11; Mac `isOwnSignInStep`, C# `AllowsPage`): in a Box tab only, to a page of the chain
+    /// (`box_sign_in::allows_sign_in`), while the tab is still blank, on Box or on the chain. It is
+    /// decided by the Box rules alone, whatever moved the tab (link, script, form POST or redirect):
+    /// the sign-in scope's redirect bookkeeping does not see how Box's own pages move between its
+    /// sign-in hosts. Never in another tab; leaving the chain ends it.
+    pub fn is_own_sign_in_step(&self, target: &Url, current: Option<&Url>) -> bool {
+        self.is_box() && bx::allows_top_level(target.as_str(), current.map(Url::as_str))
+    }
     pub fn label(&self) -> String {
         if self.is_box() {
             "Box".into()

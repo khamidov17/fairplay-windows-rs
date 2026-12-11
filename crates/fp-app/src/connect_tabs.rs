@@ -520,9 +520,27 @@ impl App {
         let Some(target) = target else {
             return Some(Answer::deny(query));
         };
+        let own_sign_in_step = tab
+            .as_ref()
+            .is_some_and(|spec| spec.is_own_sign_in_step(&target, reference_current.as_ref()));
+        if own_sign_in_step && let Query::Navigation(info) = query {
+            // Box's own pages move between its sign-in hosts by link, script or form, not only by
+            // server redirect; the sign-in scope does not see that. The Box rules decide.
+            if let Some(scope) = self.connect.tabs.scopes.get_mut(&view)
+                && !info.redirected
+            {
+                scope.did_start(info.nav_id);
+            }
+        }
         if let Some(spec) = &tab
-            && spec.scoped_rule_allows(&target, reference_current.as_ref(), true)
-            && self.connect_scoped_tab_navigation(view, query, &target, reference_current.as_ref())
+            && (own_sign_in_step
+                || spec.scoped_rule_allows(&target, reference_current.as_ref(), true)
+                    && self.connect_scoped_tab_navigation(
+                        view,
+                        query,
+                        &target,
+                        reference_current.as_ref(),
+                    ))
         {
             self.connect_mark_loading(view);
             self.connect_toolbar(self.connect.status_text.clone());
