@@ -106,7 +106,7 @@ function Stop-App {
     for ($attempt = 0; $attempt -lt 4; $attempt++) {
         foreach ($p in App-Processes) { try { $p.Kill($true); $p.WaitForExit(5000) | Out-Null } catch {} }
         Start-Sleep -Milliseconds 400
-        if ((App-Processes).Count -eq 0) { return }
+        if (@(App-Processes).Count -eq 0) { return }
     }
 }
 function Run-Exe([string]$exe, [string[]]$arguments, [int]$seconds = 600) {
@@ -398,10 +398,10 @@ function Patch-CSharpConfig {
 function Assert-Migrated([string]$label, [string]$expectedVersion, [hashtable]$pre, [string]$expectedExeHash) {
     Check "${label}: Rust exe is the installed main exe" ((Hash $mainExe) -eq $expectedExeHash)
     Check "${label}: it reports version $expectedVersion" ((Rust-Version $mainExe) -eq $expectedVersion) "got '$(Rust-Version $mainExe)'"
-    $leftovers = @("FairPlay.Shell.dll", "FairPlay.Core.dll", "FairPlay.Guard.dll", "FairPlay.Shell.deps.json") | Where-Object { Test-Path -LiteralPath (Join-Path $current $_) }
+    $leftovers = @(@("FairPlay.Shell.dll", "FairPlay.Core.dll", "FairPlay.Guard.dll", "FairPlay.Shell.deps.json") | Where-Object { Test-Path -LiteralPath (Join-Path $current $_) })
     Check "${label}: no C# assemblies left in current\" ($leftovers.Count -eq 0) ($leftovers -join ", ")
     Check "${label}: protocol handler fairplay:// points at the installed exe" ((Test-Path -LiteralPath "$protocolKey\shell\open\command") -and ((Get-Item -LiteralPath "$protocolKey\shell\open\command").GetValue("") -like "*FairPlay.Exam*FairPlay.Shell.exe*")) ""
-    $links = FairPlay-Shortcuts
+    $links = @(FairPlay-Shortcuts)
     $targets = @($links | ForEach-Object { "$($_.Name)=$(Shortcut-Target $_.FullName)" })
     Check "${label}: at least one FairPlay shortcut exists" ($links.Count -ge 1) ($targets -join "; ")
     $bad = @($links | Where-Object { (Shortcut-Target $_.FullName) -ne $mainExe })
@@ -497,10 +497,10 @@ try {
                 if ($clock.Elapsed.TotalSeconds -gt 40 -and [int]$clock.Elapsed.TotalSeconds % 60 -lt 3) { Snap "R1-wait"; Add-Content -LiteralPath (Join-Path $validation "windows-R1-wait.txt") -Value (Describe-Windows) }
                 Start-Sleep -Seconds 2
             }
-            Require "R1: the real C# app asked the test server for its update answer" ((Requests "/api/app/update.*0\.9\.4").Count -ge 1)
+            Require "R1: the real C# app asked the test server for its update answer" (@(Requests "/api/app/update.*0\.9\.4").Count -ge 1)
             Require "R1: the real C# updater replaced itself with the Rust exe" $switched "within $([int]$clock.Elapsed.TotalSeconds) s"
-            Check "R1: the C# updater fetched the feed and the Rust package" (((Requests "releases.win.json").Count -ge 1) -and ((Requests "FairPlay.Exam-$VersionA-full.nupkg").Count -ge 1))
-            Check "R1: the C# updater did not use the setup route (none was offered)" ((Requests "FairPlay-Windows-Setup.exe").Count -eq 0)
+            Check "R1: the C# updater fetched the feed and the Rust package" ((@(Requests "releases.win.json").Count -ge 1) -and (@(Requests "FairPlay.Exam-$VersionA-full.nupkg").Count -ge 1))
+            Check "R1: the C# updater did not use the setup route (none was offered)" (@(Requests "FairPlay-Windows-Setup.exe").Count -eq 0)
             Assert-RustRuns "R1" $aHash
             Assert-Migrated "R1" $VersionA $pre $aHash
             Check "R1: Velopack uninstall path kept" (Test-Path -LiteralPath (Join-Path $root "Update.exe"))
@@ -566,7 +566,7 @@ try {
             # S1: the server advertises a wrong package hash: the app must refuse and stay on A.
             Set-Control @{ feed = "ab"; latest = $VersionB; min = $VersionB; corrupt_package_sha = $true }
             Start-Process -FilePath $mainExe -WorkingDirectory $current | Out-Null
-            $asked = Wait-Until { (Requests "/api/app/update.*version=$([regex]::Escape($VersionA))").Count -ge 1 } 120
+            $asked = Wait-Until { @(Requests "/api/app/update.*version=$([regex]::Escape($VersionA))").Count -ge 1 } 120
             Check "S1: the Rust app asked the server for updates" $asked
             [void](Click-AppButton "Download and restart")
             Start-Sleep -Seconds 45
