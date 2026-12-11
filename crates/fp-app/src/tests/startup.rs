@@ -84,10 +84,9 @@ impl UpdateHost for FakeUpdate {
         if let Some(manual) = self.manual.clone() {
             return Ok(manual);
         }
-        Ok(self
-            .available
-            .clone()
-            .map_or(crate::ports::UpdateCheck::NoUpdate, |version| {
+        Ok(self.available.clone().map_or(
+            crate::ports::UpdateCheck::NoUpdate("up to date"),
+            |version| {
                 crate::ports::UpdateCheck::Available(fp_update::check::Found {
                     file_name: fp_core::update::full_package_name(&version),
                     package_url: url::Url::parse(&format!(
@@ -100,7 +99,8 @@ impl UpdateHost for FakeUpdate {
                     mandatory: false,
                     satisfies_minimum: true,
                 })
-            }))
+            },
+        ))
     }
     fn stage(
         &self,

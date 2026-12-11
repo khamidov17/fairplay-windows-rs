@@ -206,7 +206,8 @@ pub trait Stores: Send + Sync {
 /// `win::WindowsUpdater`; tests fake it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateCheck {
-    NoUpdate,
+    /// Nothing to install; the text says why (up to date, refused, no answer ...) for the diagnostic log.
+    NoUpdate(&'static str),
     Available(fp_update::check::Found),
     Manual {
         version: String,

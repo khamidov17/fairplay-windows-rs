@@ -140,7 +140,11 @@ impl WinUpdater {
                         return Ok(UpdateCheck::Manual {version:version.unwrap_or_else(||"a newer version".into()),url:url.to_string(),sha256:setup_sha256});
                     }
                     CheckResult::Manual {..} => return Err("A newer FairPlay version is available, but the server did not provide an installer link. Ask your school for the current installer.".into()),
-                    _=>return Ok(UpdateCheck::NoUpdate),
+                    CheckResult::UpToDate { .. } => return Ok(UpdateCheck::NoUpdate("up to date")),
+                    CheckResult::FeedBehind { .. } => return Ok(UpdateCheck::NoUpdate("feed has nothing newer")),
+                    CheckResult::Rejected { .. } => return Ok(UpdateCheck::NoUpdate("version was rejected earlier")),
+                    CheckResult::Refused(_) => return Ok(UpdateCheck::NoUpdate("refused (locked or not installed)")),
+                    CheckResult::NoAnswer { .. } => return Ok(UpdateCheck::NoUpdate("no answer from the update server")),
                 };
                 if !keep() {
                     return Err("update cancelled".into());
