@@ -73,13 +73,19 @@ impl Spec {
             }
     }
     /// A page change of this tab that is a step of Box's own fixed sign-in chain (owner decision
-    /// 2026-12-11; Mac `isOwnSignInStep`, C# `AllowsPage`): in a Box tab only, to a page of the chain
-    /// (`box_sign_in::allows_sign_in`), while the tab is still blank, on Box or on the chain. It is
-    /// decided by the Box rules alone, whatever moved the tab (link, script, form POST or redirect):
-    /// the sign-in scope's redirect bookkeeping does not see how Box's own pages move between its
-    /// sign-in hosts. Never in another tab; leaving the chain ends it.
+    /// 2026-12-11; Mac `isOwnSignInStep`, C# `AllowsPage`): in a Box tab only, to one of
+    /// `box_sign_in::SIGN_IN_EXACT` (account hosts on /login and /sso/ping_federate only, https 443),
+    /// while the tab is still blank, on Box or on the chain. Duo is not part of it: the hand-over to
+    /// Duo keeps its own stricter rule (only from a chain page such as Duke's, by the sign-in
+    /// scope). The caller asks only after the sign-in scope refused the step, and lets the step join
+    /// the chain (`SignInScope::admit_chain_step`). Never in another tab; leaving the chain ends it.
     pub fn is_own_sign_in_step(&self, target: &Url, current: Option<&Url>) -> bool {
-        self.is_box() && bx::allows_top_level(target.as_str(), current.map(Url::as_str))
+        self.is_box()
+            && target
+                .host_str()
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|host| bx::SIGN_IN_EXACT.contains(&host.as_str()))
+            && bx::allows_top_level(target.as_str(), current.map(Url::as_str))
     }
     pub fn label(&self) -> String {
         if self.is_box() {

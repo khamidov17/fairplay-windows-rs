@@ -520,28 +520,32 @@ impl App {
         let Some(target) = target else {
             return Some(Answer::deny(query));
         };
-        let own_sign_in_step = tab
-            .as_ref()
-            .is_some_and(|spec| spec.is_own_sign_in_step(&target, reference_current.as_ref()));
-        if own_sign_in_step && let Query::Navigation(info) = query {
-            // Box's own pages move between its sign-in hosts by link, script or form, not only by
-            // server redirect; the sign-in scope does not see that. The Box rules decide.
-            if let Some(scope) = self.connect.tabs.scopes.get_mut(&view)
+        let scoped = tab.as_ref().is_some_and(|spec| {
+            spec.scoped_rule_allows(&target, reference_current.as_ref(), true)
+                && self.connect_scoped_tab_navigation(
+                    view,
+                    query,
+                    &target,
+                    reference_current.as_ref(),
+                )
+        });
+        // Box's own pages move between its sign-in hosts by link, script or form, not only by
+        // server redirect, which the sign-in scope does not see. When the scope refused such a
+        // step, the Box rules may still admit it; it then joins the chain like a confirmed redirect
+        // (so Duo's hand-over from Duke's page still applies). Duo itself is not such a step.
+        let own_sign_in_step = !scoped
+            && tab
+                .as_ref()
+                .is_some_and(|spec| spec.is_own_sign_in_step(&target, reference_current.as_ref()));
+        if own_sign_in_step && let Some(scope) = self.connect.tabs.scopes.get_mut(&view) {
+            scope.admit_chain_step(&target);
+            if let Query::Navigation(info) = query
                 && !info.redirected
             {
                 scope.did_start(info.nav_id);
             }
         }
-        if let Some(spec) = &tab
-            && (own_sign_in_step
-                || spec.scoped_rule_allows(&target, reference_current.as_ref(), true)
-                    && self.connect_scoped_tab_navigation(
-                        view,
-                        query,
-                        &target,
-                        reference_current.as_ref(),
-                    ))
-        {
+        if tab.is_some() && (scoped || own_sign_in_step) {
             self.connect_mark_loading(view);
             self.connect_toolbar(self.connect.status_text.clone());
             if popup {

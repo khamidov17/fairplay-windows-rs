@@ -369,6 +369,26 @@ impl SignInScope {
             NavigationKind::WindowOpen => Verdict::Block(BlockReason::ThirdSitePopup),
         }
     }
+    /// A hop the site's own rules allow as a step of its fixed sign-in chain (a Box tab moving
+    /// between Box's and Duke's sign-in hosts by link, script or form): it joins the chain exactly
+    /// as a confirmed redirect would, so the chain's later rules (Duo's hand-over from Duke's page)
+    /// see it. Never the exam site itself.
+    pub fn admit_chain_step(&mut self, url: &Url) {
+        if self.site.is_exam(url) {
+            return;
+        }
+        let Some(origin) = urls::origin(url) else {
+            return;
+        };
+        if self.scope.len() >= MAX_SCOPE_HOSTS && !self.scope.contains(&origin) {
+            return;
+        }
+        self.scope.insert(origin.clone());
+        if let Some(host) = url.host_str() {
+            self.visited_hosts.insert(host.to_owned());
+        }
+        self.redirect_hosts.insert(origin);
+    }
     pub fn note_first_request(&mut self, nav: u64, url: &Url) {
         if !self.started.contains(&nav) && self.is_allowed_page(url) {
             self.started_allowed.insert(nav);

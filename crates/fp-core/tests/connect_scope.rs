@@ -729,3 +729,67 @@ fn companion_site_aliases_and_extra_https_origins_are_explicit_and_credential_fr
             .is_declared(&u("https://auth.example:4431/"))
     );
 }
+
+#[test]
+fn a_cross_site_form_follows_only_the_strict_post_rules() {
+    let mut s = scope(&[]);
+    let post = |s: &mut SignInScope, target: &str, from: Option<&str>, method: &str| {
+        decide(s, target, NavigationKind::Form, from, method, None, true)
+    };
+    // never a GET, never without a source page
+    assert_eq!(
+        post(&mut s, SSO, Some(EXAM), "GET"),
+        Verdict::Block(BlockReason::ThirdSiteForm)
+    );
+    assert_eq!(
+        post(&mut s, SSO, None, "POST"),
+        Verdict::Block(BlockReason::ThirdSiteForm)
+    );
+    // only from the exam origin or a confirmed-chain host: a page nobody reached is no source
+    for unrelated in [
+        "https://random.example/page",
+        "https://idp.uni.example/saml",
+        "https://quiz.example.edu.evil.example/quiz",
+    ] {
+        assert_eq!(
+            post(&mut s, "https://other.example/", Some(unrelated), "POST"),
+            Verdict::Block(BlockReason::ThirdSiteForm),
+            "{unrelated}"
+        );
+    }
+    // never to a redirect-only tenant host from the exam page
+    for tenant in [
+        DUO,
+        "https://evil.okta.com/",
+        "https://evil.instructure.com/",
+    ] {
+        assert_eq!(
+            post(&mut s, tenant, Some(EXAM), "POST"),
+            Verdict::Block(BlockReason::ThirdSiteForm)
+        );
+    }
+    assert_eq!(s.form_host_count(), 0);
+    // the SAML POST binding from the exam page still works, and the hosts it enters are capped
+    for host in ["a", "b", "c"] {
+        assert_eq!(
+            post(
+                &mut s,
+                &format!("https://{host}.idp.example/s"),
+                Some(EXAM),
+                "POST"
+            ),
+            Verdict::Allow
+        );
+    }
+    assert_eq!(s.form_host_count(), 3);
+    assert_eq!(
+        post(&mut s, "https://d.idp.example/s", Some(EXAM), "POST"),
+        Verdict::Block(BlockReason::ThirdSiteForm)
+    );
+    // an already entered host stays reachable from the exam page
+    assert_eq!(
+        post(&mut s, "https://a.idp.example/s", Some(EXAM), "POST"),
+        Verdict::Allow
+    );
+    assert_eq!(s.form_host_count(), 3);
+}

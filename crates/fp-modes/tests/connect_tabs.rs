@@ -177,7 +177,6 @@ fn own_sign_in_step_is_box_only_chain_only_and_only_while_on_box_or_the_chain() 
         "https://account.box.com/login",
         "https://sso.services.box.net/sp/startSSO.ping?PartnerIdpId=x",
         "https://shib.oit.duke.edu/idp/profile/SAML2/Redirect/SSO",
-        "https://api-1a2b3c4d.duosecurity.com/oidc/v1/authorize",
     ];
     let on_box_or_chain = [
         None,
@@ -211,6 +210,13 @@ fn own_sign_in_step_is_box_only_chain_only_and_only_while_on_box_or_the_chain() 
                 "{target} from {current}"
             );
         }
+    }
+    // Duo is not a sign-in step of Box: its hand-over is the sign-in scope's rule.
+    for current in on_box_or_chain {
+        assert!(!boxtab.is_own_sign_in_step(
+            &url("https://api-1a2b3c4d.duosecurity.com/oidc/v1/authorize"),
+            current.map(url).as_ref()
+        ));
     }
     for target in [
         "https://duke.account.box.com/settings",
