@@ -929,8 +929,10 @@ fn execute(mode: Mode) -> Result<i32> {
     match profile.cleanup(browser_stopped) {
         Ok(()) if mode != Mode::Development => println!("Private profile cleanup passed."),
         Ok(()) => {}
-        Err(_) => {
-            eprintln!("The private development browser profile could not be safely removed.");
+        Err(error) => {
+            eprintln!(
+                "The private development browser profile could not be safely removed ({error})."
+            );
             result = 1;
         }
     }
