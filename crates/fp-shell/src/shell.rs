@@ -1246,6 +1246,15 @@ impl Shell {
         let weak = Rc::downgrade(&wipe.pane);
         let shell = self.me.borrow().clone();
         let pane_id = wipe.pane.id;
+        crate::diagnostics::write(
+            "webview",
+            &format!(
+                "profile wipe: cleanup controller requested {} ms after the wipe request",
+                Instant::now()
+                    .saturating_duration_since(wipe.deadline - Duration::from_secs(10))
+                    .as_millis()
+            ),
+        );
         let owner = self.me.borrow().upgrade();
         let done: Box<dyn FnOnce(bool)> = Box::new(move |ok| {
             if let Some(shell) = shell.upgrade() {
@@ -1326,6 +1335,7 @@ impl Shell {
         let slot = Rc::new(RefCell::new(Some(done)));
         let slot_cb = slot.clone();
         let requested = Cell::new(false);
+        let controller_requested_at = Instant::now();
         let result = (|| -> Result<()> {
             let environment = environment.cast::<ICoreWebView2Environment10>()?;
             unsafe {
@@ -1341,6 +1351,14 @@ impl Shell {
                     &options,
                     &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                         move |status, controller| {
+                            crate::diagnostics::write(
+                                "webview",
+                                &format!(
+                                    "profile wipe: cleanup controller ready after {} ms (ok={})",
+                                    controller_requested_at.elapsed().as_millis(),
+                                    status.is_ok()
+                                ),
+                            );
                             if let Some(shell) = weak.upgrade() {
                                 shell.complete_profile_cleanup_request(
                                     &slot_cb, status, controller, deadline, clear_only,
