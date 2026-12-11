@@ -11,7 +11,7 @@
 
 use crate::app::{App, TimerId};
 use crate::ports::ReleaseAuthority;
-use fp_lockdown::lockdown::LockOptions;
+use fp_lockdown::lockdown::{LockError, LockOptions};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,8 +36,33 @@ pub enum LockRefusal {
     Busy,
     /// The pinned helper is missing or not ready: nothing was changed.
     HelperNotReady,
-    /// The lockdown refused (keyboard hook): nothing was changed.
+    /// The lockdown refused for another reason: nothing was changed.
     Refused,
+    /// Windows refused the keyboard hook. The hook is mandatory (Mac: no keyboard tap, no lock): nothing was
+    /// changed.
+    KeyboardHook,
+    /// The separate exam screen is not available here. There is no lock on the normal desktop (Mac: a lock
+    /// that cannot be confirmed is not kept): nothing was changed.
+    NoExamScreen,
+}
+
+/// What the student reads when a refusal ends an exam start. The words follow the Mac app
+/// (`ExamLock.strictFailedText`, `ExamLock.message(for: .exitNotReachable)`).
+pub const KEYBOARD_LOCK_TEXT: &str =
+    "FairPlay could not start its keyboard lock, so it did not lock. Your PC is not locked.";
+pub const EXAM_SCREEN_TEXT: &str =
+    "FairPlay could not open its secure exam screen, so it did not lock. Your PC is not locked.";
+
+impl LockRefusal {
+    /// The Mac-worded sentence for the refusals that follow a Mac rule (no keyboard lock, no confirmed
+    /// lock screen); the others keep the sentence of the flow that asked.
+    pub fn student_text(self) -> Option<&'static str> {
+        match self {
+            Self::KeyboardHook => Some(KEYBOARD_LOCK_TEXT),
+            Self::NoExamScreen => Some(EXAM_SCREEN_TEXT),
+            Self::Busy | Self::HelperNotReady | Self::Refused => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -78,6 +103,13 @@ impl App {
         {
             return Err(LockRefusal::Busy);
         }
+        if !self.p.lock.exam_screen_ready() {
+            self.log(
+                "lock",
+                "the separate exam screen is not available: the exam is refused, nothing is locked",
+            );
+            return Err(LockRefusal::NoExamScreen);
+        }
         let generation = self
             .lockctl
             .generation
@@ -88,12 +120,7 @@ impl App {
             self.log("lock", "the safety helper did not answer ready: no lock");
             return Err(LockRefusal::HelperNotReady);
         }
-        if self
-            .p
-            .lock
-            .lock_with_generation(options, generation)
-            .is_err()
-        {
+        if let Err(error) = self.p.lock.lock_with_generation(options, generation) {
             if self.p.lock.status().restore_pending {
                 self.schedule_restore_retry("the lock never started");
             } else if started_here {
@@ -102,7 +129,15 @@ impl App {
                     .helper
                     .release(&ReleaseAuthority::new("the lock never started"));
             }
-            return Err(LockRefusal::Refused);
+            return Err(if error == LockError::KeyboardHookRefused {
+                self.log(
+                    "lock",
+                    "the keyboard hook was refused: nothing is locked (the hook is mandatory)",
+                );
+                LockRefusal::KeyboardHook
+            } else {
+                LockRefusal::Refused
+            });
         }
         self.lockctl.generation = generation;
         self.lockctl.owner = Some(owner);

@@ -75,6 +75,9 @@ impl App {
             }
             Err(refusal) => {
                 self.log("lock", format!("the exam lock was refused: {refusal:?}"));
+                if let Some(text) = refusal.student_text() {
+                    self.notice(text, true);
+                }
                 self.srv.session.lock_result(false)
             }
         };
@@ -93,6 +96,9 @@ impl App {
                     "lock",
                     format!("the pre-exam lock was refused: {refusal:?}"),
                 );
+                if let Some(text) = refusal.student_text() {
+                    self.notice(text, true);
+                }
                 self.srv.pre_lock_exam = None;
                 self.srv.session.pre_lock_result(false)
             }

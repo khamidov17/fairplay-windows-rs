@@ -267,6 +267,9 @@ impl App {
                 Some(&lock_id),
                 "Windows did not allow the exam lock to start.",
             ),
+            Err(refusal @ (LockRefusal::KeyboardHook | LockRefusal::NoExamScreen)) => {
+                self.oj_start_failed(Some(&lock_id), refusal.student_text().unwrap_or_default())
+            }
         }
     }
 

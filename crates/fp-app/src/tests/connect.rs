@@ -1795,3 +1795,149 @@ fn a_generic_tab_page_follows_the_strict_form_post_rules() {
     }
     assert!(!post(&mut rig, "https://d.idp.example/s", site, "POST"));
 }
+
+// ---- Mac parity (owner decision 2026-12-12: "the same as what Mac is doing right now") ----
+
+#[test]
+fn a_refused_keyboard_hook_never_locks_and_the_student_gets_the_mac_words() {
+    // Mac: ExamLock.startStrict -> "FairPlay could not start its keyboard lock, so it did not lock." The attempt that
+    // was made is left like any leave before answering, nothing is locked, no ticket is asked.
+    let mut rig = Rig::new();
+    server(&rig, PAGE);
+    rig.lock.0.lock().unwrap().fail_lock = true;
+    rig.net
+        .when("/leave", |_| Err(crate::ports::NetFailure::Unreachable));
+    begin(&mut rig, PAGE);
+    assert!(!rig.lock.is_locked());
+    assert_eq!(rig.app.lock_owner(), None);
+    assert!(rig.net.seen_to("/ticket").is_empty());
+    assert!(rig.view_of(ViewKind::ConnectExam).is_none());
+    let pending = rig.stores.0.lock().unwrap().pending.clone();
+    assert_eq!(pending.len(), 1, "the attempt is left, not forgotten");
+    assert_eq!(pending[0].reason, LeaveReason::BeforeAnswering);
+    assert_eq!(
+        rig.helper.0.lock().unwrap().released,
+        1,
+        "the helper this start made is released"
+    );
+    assert!(rig.saw(|command| matches!(command,
+        UiCommand::ShowStart { notice: Some(notice), .. }
+            if notice == "FairPlay could not start its keyboard lock, so it did not lock. Your PC is not locked.")));
+}
+
+#[test]
+fn begin_lock_names_a_refused_keyboard_hook_for_every_kind_of_exam() {
+    use crate::lockctl::LockRefusal;
+    for owner in [
+        LockOwner::Connect,
+        LockOwner::Native,
+        LockOwner::Managed,
+        LockOwner::PreLock,
+        LockOwner::Generic,
+        LockOwner::Canvas,
+    ] {
+        let mut rig = Rig::new();
+        rig.lock.0.lock().unwrap().fail_lock = true;
+        assert_eq!(
+            rig.app.begin_lock(owner, Default::default()),
+            Err(LockRefusal::KeyboardHook),
+            "{owner:?}"
+        );
+        assert!(!rig.lock.is_locked());
+        assert_eq!(rig.app.lock_owner(), None);
+    }
+}
+
+#[test]
+fn without_the_separate_exam_screen_the_exam_is_refused_at_once_before_anything_is_asked_or_closed()
+{
+    // Mac: a lock that cannot be confirmed is not kept and the student is told; here nothing is even started:
+    // no question, no app closed, no attempt, no helper, no lock.
+    let mut rig = Rig::new();
+    server(&rig, PAGE);
+    app_in_the_way(&rig);
+    rig.lock.0.lock().unwrap().no_exam_screen = true;
+    begin(&mut rig, PAGE);
+    assert!(rig.dialogs.is_empty(), "no 'Close other apps?' question");
+    assert!(!rig.saw(|c| matches!(c, UiCommand::ShowDialog { .. })));
+    assert!(
+        rig.net.seen().is_empty(),
+        "no attempt and no request of any kind"
+    );
+    assert_eq!(rig.helper.0.lock().unwrap().started, 0);
+    assert!(!rig.lock.is_locked());
+    let calls = rig.lock.calls();
+    assert!(
+        !calls.iter().any(|c| c.starts_with("lock")
+            || c.starts_with("polite_prepare")
+            || c.starts_with("quit")),
+        "{calls:?}"
+    );
+    assert!(!rig.app.connect_busy());
+    assert!(rig.saw(|c| matches!(c, UiCommand::Notice { text, error: true }
+        if text == "FairPlay could not open its secure exam screen, so it did not lock. Your PC is not locked.")));
+}
+
+#[test]
+fn the_lock_itself_also_refuses_every_exam_without_the_exam_screen_and_changes_nothing() {
+    use crate::lockctl::LockRefusal;
+    for owner in [
+        LockOwner::Connect,
+        LockOwner::Native,
+        LockOwner::Managed,
+        LockOwner::PreLock,
+        LockOwner::Generic,
+        LockOwner::Canvas,
+    ] {
+        let mut rig = Rig::new();
+        rig.lock.0.lock().unwrap().no_exam_screen = true;
+        assert_eq!(
+            rig.app.begin_lock(owner, Default::default()),
+            Err(LockRefusal::NoExamScreen),
+            "{owner:?}"
+        );
+        assert_eq!(
+            rig.helper.0.lock().unwrap().started,
+            0,
+            "{owner:?}: no helper was started"
+        );
+        assert!(!rig.lock.calls().iter().any(|c| c.starts_with("lock")));
+    }
+}
+
+#[test]
+fn unlocked_browsing_does_not_need_the_exam_screen() {
+    let mut rig = Rig::new();
+    rig.lock.0.lock().unwrap().no_exam_screen = true;
+    rig.app.start();
+    rig.pump();
+    rig.send(Event::Toolbar(ToolbarAction::Address(
+        "school.test/quizzes/42".into(),
+    )));
+    rig.ready_views();
+    assert!(
+        rig.view_of(ViewKind::Site).is_some(),
+        "the site browser opens on the normal desktop"
+    );
+}
+
+#[test]
+fn a_connect_exam_arms_the_unlocked_relaunch_and_the_native_exam_arms_lock_first() {
+    use fp_core::watchdog::RestartMode;
+    // Mac Watchdog.run: a Connect exam (no attempt token in its marker) comes back through `open`, unlocked and
+    // unreported; only the native lock is reopened with --relock. Windows: Site mode for Connect, Native for the OJ.
+    let (rig, _view, _state) = running(PAGE);
+    assert_eq!(
+        rig.helper.0.lock().unwrap().restart_mode,
+        Some(RestartMode::Site)
+    );
+    let mut native = Rig::new();
+    native
+        .app
+        .begin_lock(LockOwner::Native, Default::default())
+        .unwrap();
+    assert_eq!(
+        native.helper.0.lock().unwrap().restart_mode,
+        Some(RestartMode::Native)
+    );
+}

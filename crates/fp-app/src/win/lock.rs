@@ -38,6 +38,8 @@ pub struct WinLock {
     marker: UpdateLockMarker,
     vpn: super::vpn::VpnHost,
     operation: ManuallyDrop<Mutex<Option<OperationGuard>>>,
+    /// An exam needs the separate exam desktop (always in release; in development unless it is turned off).
+    exam_screen_required: bool,
 }
 
 fn release_idle_operation(
@@ -99,6 +101,16 @@ impl WinLock {
         } else {
             Vec::new()
         };
+        let exam_screen_required = config.require_separate_desktop()
+            || fp_lockdown::exam_desktop::separate_desktop_enabled(
+                config.is_dev(),
+                if config.is_dev() {
+                    std::env::var("FAIRPLAY_SEPARATE_DESKTOP").ok()
+                } else {
+                    None
+                }
+                .as_deref(),
+            );
         let cfg = LockdownConfig {
             state_dir,
             allow_vm_for_dev: config.is_dev(),
@@ -137,6 +149,7 @@ impl WinLock {
             marker: UpdateLockMarker::new(lease.identity()),
             vpn: super::vpn::VpnHost::default(),
             operation: ManuallyDrop::new(Mutex::new(None)),
+            exam_screen_required,
         })
     }
 }
@@ -180,6 +193,11 @@ impl LockHost for WinLock {
                 .is_some_and(|outcome| outcome.restored_something()),
             clean,
         }
+    }
+
+    fn exam_screen_ready(&self) -> bool {
+        !self.exam_screen_required
+            || fp_lockdown::win::exam_desktop::is_current_process_on_exam_desktop()
     }
 
     fn lock(&self, options: LockOptions) -> Result<(), LockError> {

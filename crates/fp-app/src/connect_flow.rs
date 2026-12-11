@@ -163,6 +163,16 @@ impl App {
         if !self.update_exam_allowed() {
             return;
         }
+        // Mac: nothing is asked, closed or locked when the lock cannot be taken in full. Without the separate exam
+        // screen there is no exam on this PC: refused at once, before any app is asked about or an attempt is made.
+        if !self.p.lock.exam_screen_ready() {
+            self.log(
+                "lock",
+                "the separate exam screen is not available: the exam is refused before anything is closed or locked",
+            );
+            self.notice(crate::lockctl::EXAM_SCREEN_TEXT, true);
+            return;
+        }
         if self.connect_session().is_err() {
             self.notice(
                 "FairPlay could not read your previous exit. The exam has not started.",
@@ -391,10 +401,10 @@ impl App {
     }
 
     fn connect_lock(&mut self) {
-        if self
+        let refusal = self
             .begin_lock(LockOwner::Connect, LockOptions::default())
-            .is_err()
-        {
+            .err();
+        if let Some(refusal) = refusal {
             let now = self.now();
             let wall = self.p.clock.server_ms() / 1000;
             let saved = self
@@ -403,7 +413,9 @@ impl App {
                 .as_mut()
                 .is_some_and(|s| s.abandon_before_lock(wall, now).is_ok());
             self.connect_start_failed(if saved {
-                "FairPlay could not lock this PC. Your PC is not locked."
+                refusal
+                    .student_text()
+                    .unwrap_or("FairPlay could not lock this PC. Your PC is not locked.")
             } else {
                 "FairPlay could not lock this PC or save the cancelled start. Retry Exit before starting another exam."
             });

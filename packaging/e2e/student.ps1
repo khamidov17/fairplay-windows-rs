@@ -156,7 +156,7 @@ function Journal-Files { @(Get-ChildItem -LiteralPath $data -File -ErrorAction S
 function Locked-State { [FpProbe]::EventState("Local\FairPlay.ExamDesktop.Locked") }
 
 # the chords that the keyboard hook swallows while locked (fp-core input.rs should_swallow); `a` is the control
-$lockedChords = "win=LWIN;alt-tab=ALT+TAB;alt-esc=ALT+ESCAPE;ctrl-esc=CONTROL+ESCAPE;alt-f4=ALT+F4;apps=APPS;print-screen=SNAPSHOT;ctrl-c=CONTROL+C;ctrl-v=CONTROL+V;a=A"
+$lockedChords = "win=LWIN;alt-tab=ALT+TAB;alt-esc=ALT+ESCAPE;ctrl-esc=CONTROL+ESCAPE;ctrl-shift-esc=CONTROL+SHIFT+ESCAPE;alt-f4=ALT+F4;apps=APPS;print-screen=SNAPSHOT;ctrl-c=CONTROL+C;ctrl-v=CONTROL+V;a=A"
 $safeChords = "apps=APPS;ctrl-c=CONTROL+C;ctrl-v=CONTROL+V;a=A"
 
 function Quit-App([string]$tag) {
@@ -254,7 +254,7 @@ function Assert-Locked([string]$tag, $baseline) {
     Check "$tag injected keys are dropped while locked (a plain key stays up)" ($result["a"] -eq "up") $keys
     $counted = Wait-Until { try { (Get-Content -LiteralPath (Join-Path $data "logs\fairplay-diag.log") -Raw -ErrorAction Stop) -match "synthetic_input: injected input events: [1-9]" } catch { $false } } 20
     Check "$tag the app counted the injected input and reported it" $counted ""
-    foreach ($chord in @("win", "alt-tab", "alt-esc", "ctrl-esc", "alt-f4", "apps", "print-screen", "ctrl-c", "ctrl-v")) {
+    foreach ($chord in @("win", "alt-tab", "alt-esc", "ctrl-esc", "ctrl-shift-esc", "alt-f4", "apps", "print-screen", "ctrl-c", "ctrl-v")) {
         Check "$tag keyboard hook swallows $chord" ($result[$chord] -eq "up") $keys
     }
     # --- the registry policy set
@@ -279,6 +279,10 @@ function Assert-Locked([string]$tag, $baseline) {
     } else {
         Check "$tag the app reports no policy failure" ($diagText -notmatch "policy apply failed") ""
     }
+    # Mac parity (docs/mac-parity-1212.md): Mac drops the presentation options the system refuses and keeps the lock, because
+    # the keyboard tap carries it; Windows does the same with the policy values a standard account cannot write. The lock
+    # must stay on and the hook must swallow the keys those values would have covered (Win keys, Ctrl+Shift+Esc = Task Manager).
+    Check "$tag the lock stays on and the keyboard hook covers the Win keys and Task Manager chord ($($refused.Count) policy values refused by Windows)" (((Locked-State) -eq 1) -and ($result["win"] -eq "up") -and ($result["ctrl-shift-esc"] -eq "up")) $keys
     # --- clipboard: the pre-lock text is gone, and a copy made while locked is wiped
     Check "$tag clipboard text from before the lock was wiped" ((Wait-Until { [FpProbe]::ClipboardFormats() -eq 0 } 15)) ("formats=$([FpProbe]::ClipboardFormats())")
     $set = [FpProbe]::SetClipboardText("copied while locked")
@@ -408,6 +412,38 @@ try {
     [void](Quit-App "exam1")
     Assert-Restored "exam1-after-quit" $baseline
 
+    # ---------------------------------------------------------------- 2b. the separate exam screen is unavailable (Mac: a lock that cannot be confirmed is not kept)
+    # Development builds can run without the exam desktop (FAIRPLAY_SEPARATE_DESKTOP=0) while an exam still requires it
+    # (FAIRPLAY_REQUIRE_SEPARATE_DESKTOP=1): that is the "no exam screen here" case. The exam must be refused at once:
+    # no question, no app closed, no attempt, no lock, no hook, no policy change, and the student is told.
+    $attemptsBefore = [int](Srv).attempt_count
+    $env:FAIRPLAY_SERVER = $base; $env:FAIRPLAY_APP_KEY = $Key
+    $env:FAIRPLAY_REQUIRE_SEPARATE_DESKTOP = "1"; $env:FAIRPLAY_SEPARATE_DESKTOP = "0"
+    $env:FAIRPLAY_DEV_KEEP = "windowsterminal,openconsole,wt,cmd,conhost,pwsh,powershell,python,pythonw,python3"
+    $inTheWay = Start-Process -FilePath "$env:SystemRoot\System32\notepad.exe" -PassThru
+    $logPath = Join-Path $data "logs\fairplay-diag.log"
+    $linesBefore = try { @(Get-Content -LiteralPath $logPath -ErrorAction Stop).Count } catch { 0 }
+    $link = "fairplay://open?url=" + [uri]::EscapeDataString("$base/exam/e2e-1")
+    $noScreen = Start-Process -FilePath $exe -ArgumentList $link -WorkingDirectory (Split-Path $exe) -PassThru
+    Log "noscreen started FairPlay.Shell.exe pid=$($noScreen.Id) on the normal desktop (separate desktop off, exam screen required)"
+    $refusedAtOnce = Wait-Until { try { (@(Get-Content -LiteralPath $logPath -ErrorAction Stop) | Select-Object -Skip $linesBefore) -match "the separate exam screen is not available" } catch { $false } } 90
+    Check "noscreen the app refuses the exam at once and says why in its log" $refusedAtOnce ""
+    Start-Sleep -Seconds 3
+    Check "noscreen no attempt was made on the server" ([int](Srv).attempt_count -eq $attemptsBefore) ("attempts $attemptsBefore -> $((Srv).attempt_count)")
+    Check "noscreen the exam desktop was never opened and the normal desktop stays the input desktop" ([FpProbe]::InputDesktopName() -eq "Default") ([FpProbe]::InputDesktopName())
+    Check "noscreen nothing is locked (no locked event, no lock marker)" (((Locked-State) -ne 1) -and (@(Journal-Files | Where-Object { $_ -match 'marker' }).Count -eq 0)) ((Journal-Files) -join ",")
+    Check "noscreen the app in the way was not closed (nothing is closed before a lock)" (-not $inTheWay.HasExited) ("exited=$($inTheWay.HasExited)")
+    Check "noscreen no per-user policy value was changed" ((Diff-Policies $baseline (Get-Policies)).Count -eq 0) ((Diff-Policies $baseline (Get-Policies)) -join "; ")
+    Assert-KeysFree "noscreen"
+    foreach ($line in [FpProbe]::WindowsOn("Default")) {
+        $f = $line.Split("|")
+        if ($f.Count -ge 4 -and $f[2] -eq "1" -and (Fp-Only | Where-Object { "$($_.ProcessId)" -eq $f[3] })) { [void][FpProbe]::CloseWindow([long]$f[0]) }
+    }
+    if (-not (Wait-Until { (Fp-Only).Count -eq 0 } 40)) { Show-Procs "noscreen-quit-failed"; Kill-Fp (Fp-Only) }
+    if (-not $inTheWay.HasExited) { Stop-Process -Id $inTheWay.Id -Force -ErrorAction SilentlyContinue }
+    Remove-Item Env:\FAIRPLAY_SEPARATE_DESKTOP -ErrorAction SilentlyContinue
+    Save-AppLogs "noscreen"
+
     # ---------------------------------------------------------------- 3. exam 2: the app process is killed mid-exam
     $process = Start-Exam "crash1"
     if ((Wait-Locked "crash1") -and (Wait-ExamPage "crash1")) {
@@ -431,6 +467,9 @@ try {
         Save-AppLogs "crash1-recovered"
         $status = Srv
         Check "crash1 the attempt is still open on the server (a crash is not a leave)" ($status.attempt.state -eq "progress") ($status.attempt.state)
+        # Mac parity (Watchdog.run for a Connect exam): the app comes back unlocked, the attempt is left open and the crash is
+        # not reported through the watchdog (its marker holds no attempt token); nothing was sent as a leave either.
+        Check "crash1 no leave and no watchdog crash report reached the server for the Connect exam" (@($status.paths | Where-Object { $_ -match '/leave$|/events$|killed' }).Count -eq 0) (($status.paths | Select-Object -Last 8) -join ",")
     }
     [void](Quit-App "crash1")
 

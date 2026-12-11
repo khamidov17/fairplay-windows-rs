@@ -136,13 +136,13 @@ pub fn start(args: &[String], config: &AppConfig) -> Startup {
                     Startup::Exit(0)
                 }
                 HostResult::Unavailable => {
-                    // Not silent: the app continues on the normal desktop for its start page and updates, but an
-                    // exam cannot lock there when the separate desktop is required (the lock's own check blocks it
-                    // with "could not open the secure exam screen" and reports client_lock_fallback).
+                    // Not silent: the app continues on the normal desktop for its start page, unlocked browsing and
+                    // updates, but an exam is refused there at once ("could not open its secure exam screen, so it
+                    // did not lock"): no attempt, no app closed, nothing locked (`LockHost::exam_screen_ready`).
                     crate::diagnostics::write(
                         "desktop",
                         &format!(
-                            "the exam desktop is unavailable; continuing on the normal desktop (separate desktop required: {})",
+                            "the exam desktop is unavailable; continuing on the normal desktop without exams (they are refused here; separate desktop required: {})",
                             config.require_separate_desktop()
                         ),
                     );

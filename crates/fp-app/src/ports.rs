@@ -82,6 +82,12 @@ pub trait LockHost: Send + Sync {
     ) -> Result<(), LockError> {
         self.lock(options)
     }
+    /// True when this process can show the exam on the screen the lock needs (the separate exam desktop), or
+    /// when no separate screen is required. Asked before anything is closed, asked or locked; when it is false
+    /// the exam is refused at once (Mac: a lock that cannot be confirmed is not kept).
+    fn exam_screen_ready(&self) -> bool {
+        true
+    }
     /// Take the lock off. Only an authorised release; the real adapter never unlocks from `Drop`.
     fn unlock(&self, authority: ReleaseAuthority);
     fn is_locked(&self) -> bool;

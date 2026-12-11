@@ -199,6 +199,8 @@ pub struct LockLog {
     pub previewing: bool,
     pub fail_lock: bool,
     pub fail_lock_pending: bool,
+    /// The process is not on the separate exam screen (the exam must be refused before anything changes).
+    pub no_exam_screen: bool,
     pub restore_pending: bool,
     pub apps: Vec<AppInWay>,
     pub preflight: fp_lockdown::process_guard::PreflightApps,
@@ -240,6 +242,9 @@ impl LockHost for FakeLock {
         }
         log.locked = true;
         Ok(())
+    }
+    fn exam_screen_ready(&self) -> bool {
+        !self.0.lock().unwrap().no_exam_screen
     }
     fn unlock(&self, authority: ReleaseAuthority) {
         let mut log = self.0.lock().unwrap();

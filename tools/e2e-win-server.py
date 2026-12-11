@@ -111,6 +111,7 @@ class Server:
         self.beats = []
         self.rejected = []
         self.requests = 0
+        self.paths = []
         self.loads = []
         self.cookie_requests = 0
         self.session_history = []
@@ -196,6 +197,7 @@ def make_handler(server):
             server.origin = f"http://{self.headers.get('Host')}"
             with server.lock:
                 server.requests += 1
+                server.paths = (server.paths + [path])[-400:]
                 server.log(event="request", method=method, path=path)
                 self.dispatch(method, path, query)
 
@@ -334,6 +336,7 @@ def make_handler(server):
                     "last_beat_age": round(time.time() - server.beats[-1], 2) if server.beats else None,
                     "requests": server.requests, "handin_armed": server.handin_armed,
                     "loads": server.loads, "cookie_requests": server.cookie_requests,
+                    "attempt_count": len(server.attempts), "paths": server.paths,
                 })
             if path == "/test/answer" and method == "POST":
                 body = self.body_json() or {}

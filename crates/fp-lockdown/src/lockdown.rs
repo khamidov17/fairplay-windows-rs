@@ -1609,6 +1609,8 @@ mod tests {
         log: Log,
         pending: Arc<AtomicBool>,
         restore_ok: Arc<AtomicBool>,
+        /// Windows refuses to write the protected Policies values (a standard account).
+        refuse_apply: Arc<AtomicBool>,
     }
     impl RegistryPolicy for Reg {
         fn apply_default(&self) -> Result<(), String> {
@@ -1618,6 +1620,9 @@ mod tests {
         }
         fn apply_generation(&self, generation: u64) -> Result<(), String> {
             note(&self.log, &format!("registry.generation {generation}"));
+            if self.refuse_apply.load(Ordering::SeqCst) {
+                return Err("6 policies could not be applied".into());
+            }
             self.apply_default()
         }
         fn restore(&self) -> bool {
@@ -1688,6 +1693,7 @@ mod tests {
         clock: Arc<FakeClock>,
         pending: Arc<AtomicBool>,
         restore_ok: Arc<AtomicBool>,
+        reg_refuse: Arc<AtomicBool>,
         host_running: Arc<AtomicBool>,
         dir: PathBuf,
         emergency: Arc<AtomicU32>,
@@ -1731,6 +1737,7 @@ mod tests {
         procs.add(entry(1, 0, "fairplay.exe", 10));
         let pending = Arc::new(AtomicBool::new(false));
         let restore_ok = Arc::new(AtomicBool::new(true));
+        let reg_refuse = Arc::new(AtomicBool::new(false));
         let host_running = Arc::new(AtomicBool::new(true));
         let dir = temp_dir("lockdown");
         let emergency = Arc::new(AtomicU32::new(0));
@@ -1752,6 +1759,7 @@ mod tests {
                 log: log.clone(),
                 pending: pending.clone(),
                 restore_ok: restore_ok.clone(),
+                refuse_apply: reg_refuse.clone(),
             }),
             settings: Arc::new(Settings(log.clone(), elevated)),
             exam_desktop: Arc::new(Link {
@@ -1796,6 +1804,7 @@ mod tests {
             clock,
             pending,
             restore_ok,
+            reg_refuse,
             host_running,
             dir,
             emergency,
@@ -1965,6 +1974,43 @@ mod tests {
             "no policy, no surface, no link was touched"
         );
         assert!(!r.pending.load(Ordering::SeqCst));
+    }
+
+    /// Mac: presentation options the system refuses are dropped one by one and the lock goes on (a note in the local
+    /// log only); the keyboard tap is what a lock cannot do without. The six per-user policy values a standard
+    /// account cannot write are the same kind of best-effort effect: the lock is taken, nothing is reported to the
+    /// teacher, and the keyboard hook (which already swallows the Win keys and Ctrl+Shift+Esc) carries the rest.
+    #[test]
+    fn policy_values_windows_refuses_never_refuse_the_lock_nor_reach_the_teacher() {
+        let r = rig(false, false);
+        r.reg_refuse.store(true, Ordering::SeqCst);
+        r.lock.lock(OPTS).unwrap();
+        assert!(r.lock.is_locked());
+        {
+            let hook = r.kb.lock().unwrap();
+            assert!(
+                hook.policy.is_some() && !hook.stopped,
+                "the keyboard hook is running"
+            );
+        }
+        assert_eq!(r.events.of(events::LOCK_STARTED).len(), 1);
+        assert!(r.events.of(events::TAP_UNAVAILABLE).is_empty());
+        // The teacher is told only what an ordinary lock tells (the check cycle runs on its own thread, so
+        // which of these kinds has arrived by now varies): nothing about the refused values.
+        let known = [
+            "lock_started",
+            "client_lock_mode",
+            "client_machine_policy",
+            "client_lock_fallback",
+        ];
+        for (kind, detail) in r.events.all() {
+            assert!(
+                known.contains(&kind.as_str()),
+                "unexpected teacher event {kind}: {detail}"
+            );
+        }
+        r.lock.unlock();
+        assert!(!r.lock.is_locked());
     }
 
     #[test]

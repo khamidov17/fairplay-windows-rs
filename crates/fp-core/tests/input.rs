@@ -32,6 +32,58 @@ fn windows_escape_chords_and_screenshots_are_blocked() {
     }
 }
 
+/// Mac parity (docs/mac-parity-1212.md): the six per-user policy values (Task Manager, lock, change password,
+/// Win keys, logoff, shutdown) are best effort, like Mac's kiosk presentation options; the keyboard hook is the
+/// part a lock cannot do without. It already covers the Win keys and Ctrl+Shift+Esc whatever the other flags say.
+#[test]
+fn the_hook_covers_what_the_unwritable_policy_values_would_have() {
+    let ctrl_shift = modifiers(1 | 4);
+    for (copy_paste, native, reload) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        assert!(should_swallow(
+            ESCAPE, ctrl_shift, copy_paste, native, reload
+        ));
+        assert!(should_swallow(
+            ESCAPE,
+            modifiers(1),
+            copy_paste,
+            native,
+            reload
+        ));
+        assert!(should_swallow(
+            LWIN,
+            modifiers(0),
+            copy_paste,
+            native,
+            reload
+        ));
+        assert!(should_swallow(
+            RWIN,
+            modifiers(0),
+            copy_paste,
+            native,
+            reload
+        ));
+        assert!(should_swallow(
+            b'D',
+            modifiers(8),
+            copy_paste,
+            native,
+            reload
+        ));
+        assert!(should_swallow(
+            b'L',
+            modifiers(8),
+            copy_paste,
+            native,
+            reload
+        ));
+    }
+}
+
 #[test]
 fn clipboard_policy_covers_legacy_chords_and_preserves_typing() {
     for key in [b'C', b'V', b'X', INSERT] {
