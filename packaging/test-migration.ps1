@@ -143,11 +143,14 @@ function Rotate-Log([string]$tag) {
         Remove-Item -LiteralPath $serverLog -Force -ErrorAction SilentlyContinue
     }
 }
+# Browser files that exist only while a process runs (metrics, lock, rename temp files, caches): never user data.
+$script:volatile = '\.tmp$|BrowserMetrics|(^|/)(Crashpad|GPUCache|Code Cache|ShaderCache|GrShaderCache|DawnGraphiteCache|DawnWebGPUCache|Cache)/|(^|/)(LOCK|lockfile|SingletonLock|SingletonCookie|SingletonSocket)$|^logs/|\.pma$'
 function Inventory {
     $map = @{}
     if (Test-Path -LiteralPath $data) {
         Get-ChildItem -LiteralPath $data -File -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            $map[[IO.Path]::GetRelativePath($data, $_.FullName).Replace('\', '/')] = Hash $_.FullName
+            $relative = [IO.Path]::GetRelativePath($data, $_.FullName).Replace('\', '/')
+            if ($relative -notmatch $script:volatile) { $map[$relative] = Hash $_.FullName }
         }
     }
     return $map
@@ -305,7 +308,9 @@ function Build-Packages([hashtable]$tls) {
         NativeExitPublicKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         NativeLockSigningPublicKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         RequireSignedVerdicts = $true
-        RequireSeparateDesktop = $true
+        # False like the C# build default: on the elevated runner the exam desktop cannot host WebView2 (0x80070578) and
+        # both apps fall back to the normal desktop, which is what the C# app does here as well.
+        RequireSeparateDesktop = $false
     }
     foreach ($version in @($VersionA, $VersionB)) {
         $env:FAIRPLAY_BUILD_JSON = ($config | ConvertTo-Json -Compress)
@@ -377,7 +382,8 @@ function Patch-CSharpConfig {
     Require "embedded configuration length prefix is plausible" ($length -gt 20 -and $length -lt 65536 -and ($start + $length) -le $bytes.Length) "length $length"
     $json = [Text.UTF8Encoding]::new($false).GetString($bytes, $start, $length).TrimStart([char]0xFEFF).Trim()
     $config = $json | ConvertFrom-Json -AsHashtable
-    $summary = [ordered]@{ server_host = ([Uri]$config.ServerUrl).Host; pin_count = @($config.Pins).Count; keys = @($config.Keys | Sort-Object) }
+    $summary = [ordered]@{ server_host = ([Uri]$config.ServerUrl).Host; pin_count = @($config.Pins).Count; keys = @($config.Keys | Sort-Object)
+        RequireSeparateDesktop = $config["RequireSeparateDesktop"]; RequireSignedVerdicts = $config["RequireSignedVerdicts"] }
     $summary | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $validation "csharp-embedded-config-summary.json") -Encoding utf8
     $config.ServerUrl = "https://127.0.0.1:$Port"
     $config.Pins = @($script:pin)
@@ -410,6 +416,8 @@ function Assert-Migrated([string]$label, [string]$expectedVersion, [hashtable]$p
     $uninstall = if ($entry -and $entry.PSObject.Properties["UninstallString"]) { [string]$entry.UninstallString } else { "" }
     Check "${label}: Settings > Apps entry exists and its uninstaller exists on disk" ($uninstall -ne "" -and ($uninstall -match '"?([^"]+?\.exe)"?' ) -and (Test-Path -LiteralPath $Matches[1])) $uninstall
     $after = Inventory
+    $pre.Keys | Sort-Object | ForEach-Object { "$_ $($pre[$_])" } | Set-Content -LiteralPath (Join-Path $validation "inventory-$label-before.txt") -Encoding utf8
+    $after.Keys | Sort-Object | ForEach-Object { "$_ $($after[$_])" } | Set-Content -LiteralPath (Join-Path $validation "inventory-$label-after.txt") -Encoding utf8
     $lost = @($pre.Keys | Where-Object { -not $after.ContainsKey($_) })
     Check "${label}: every data file of the C# run is still there" ($lost.Count -eq 0) ($lost -join ", ")
     $changed = @($script:seededHash.Keys | Where-Object { (Hash (Join-Path $data $_)) -ne $script:seededHash[$_] })

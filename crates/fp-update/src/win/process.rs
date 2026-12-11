@@ -38,6 +38,26 @@ impl ShellExclusion {
     }
 }
 
+impl ShellExclusion {
+    /// Like [`Self::acquire`], but a running shell that is closing gets up to `wait` to exit. The C# app starts
+    /// `Setup.exe --silent` and only then shuts itself down, so the installer is always started a moment before
+    /// the old app is gone; refusing at once would turn every such update into an error box.
+    pub(crate) fn acquire_within(name: &str, wait: Duration) -> io::Result<Self> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match Self::acquire(name) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
 pub struct WinLauncher;
 
 pub struct Spawned(OwnedHandle, Option<OwnedHandle>);
