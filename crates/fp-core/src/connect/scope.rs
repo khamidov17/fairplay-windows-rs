@@ -18,6 +18,11 @@ pub const SIGN_IN_DEFAULTS: &[&str] = &[
 pub const REDIRECT_ONLY: &[&str] = &["*.okta.com", "*.instructure.com"];
 pub const MAX_FORM_HOSTS: usize = 3;
 pub const MAX_SCOPE_HOSTS: usize = 16;
+/// Longest server-redirect chain of one navigation that may leave the exam site. The real chains
+/// (Duke NetID + Duo, Box + Duke SSO + Duo) take 3 to 8 hops; the margin is deliberate.
+pub const MAX_REDIRECT_HOPS: usize = 12;
+/// Most distinct hosts one redirect chain may visit (the longest real chain visits 5).
+pub const MAX_REDIRECT_HOSTS: usize = 8;
 
 pub fn is_duo_api_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
@@ -167,6 +172,10 @@ pub enum BlockReason {
     ThirdSiteFrame,
     ThirdSitePopup,
     BadScheme,
+    /// A redirect hop to a host that is neither declared nor a sign-in host.
+    RedirectNotAllowed,
+    /// A redirect chain longer than `MAX_REDIRECT_HOPS` or wider than `MAX_REDIRECT_HOSTS`.
+    RedirectLimit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +195,7 @@ pub struct SignInScope {
     redirect_hosts: HashSet<String>,
     form_hosts: HashSet<String>,
     first_origin: HashMap<u64, String>,
+    chains: HashMap<u64, (usize, HashSet<String>)>,
     visited_hosts: BTreeSet<String>,
     wipe_base: BTreeSet<String>,
 }
@@ -209,6 +219,7 @@ impl SignInScope {
             redirect_hosts: HashSet::new(),
             form_hosts: HashSet::new(),
             first_origin: HashMap::new(),
+            chains: HashMap::new(),
             visited_hosts: BTreeSet::new(),
             wipe_base,
         }
@@ -260,10 +271,29 @@ impl SignInScope {
             && self.started.contains(&nav)
             && self.started_allowed.contains(&nav)
         {
-            self.pending.entry(nav).or_default().insert(url.clone());
-            return Verdict::AllowPending;
+            return self.decide_redirect_hop(nav, url);
         }
         self.decide_strict(action)
+    }
+    /// A server-redirect hop of a navigation that began on an allowed page. It never widens the
+    /// browsing area: only a declared host (signed list, default sign-in host, Duo, a redirect-only
+    /// tenant) or a host already in this chain's scope is admitted, within the hop and host bounds.
+    /// An undeclared target is refused and never reaches `scope`.
+    fn decide_redirect_hop(&mut self, nav: u64, url: &Url) -> Verdict {
+        if !(self.site.is_declared(url) || self.in_scope(url)) {
+            return Verdict::Block(BlockReason::RedirectNotAllowed);
+        }
+        let Some(host) = url.host_str() else {
+            return Verdict::Block(BlockReason::RedirectNotAllowed);
+        };
+        let chain = self.chains.entry(nav).or_default();
+        chain.0 += 1;
+        chain.1.insert(host.to_ascii_lowercase());
+        if chain.0 > MAX_REDIRECT_HOPS || chain.1.len() > MAX_REDIRECT_HOSTS {
+            return Verdict::Block(BlockReason::RedirectLimit);
+        }
+        self.pending.entry(nav).or_default().insert(url.clone());
+        Verdict::AllowPending
     }
     fn decide_strict(&mut self, action: &NavigationAction<'_>) -> Verdict {
         let target = urls::origin(action.url);
@@ -416,7 +446,13 @@ impl SignInScope {
             if self.site.is_exam(&url) {
                 continue;
             }
+            if !self.site.is_declared(&url) && !self.in_scope(&url) {
+                continue;
+            }
             if let Some(origin) = urls::origin(&url) {
+                if self.scope.len() >= MAX_SCOPE_HOSTS && !self.scope.contains(&origin) {
+                    continue;
+                }
                 self.scope.insert(origin.clone());
                 if !from_form {
                     self.redirect_hosts.insert(origin);
@@ -452,6 +488,7 @@ impl SignInScope {
         self.pending.remove(&nav);
         self.confirmed.remove(&nav);
         self.first_origin.remove(&nav);
+        self.chains.remove(&nav);
     }
     pub fn hosts_for_wipe(&self) -> Vec<String> {
         self.wipe_base.union(&self.visited_hosts).cloned().collect()

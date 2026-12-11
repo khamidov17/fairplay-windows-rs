@@ -234,3 +234,65 @@ fn own_sign_in_step_is_box_only_chain_only_and_only_while_on_box_or_the_chain() 
         );
     }
 }
+#[test]
+fn redirected_tab_hops_never_reach_undeclared_hosts() {
+    let generic = Spec {
+        entry: "docs.python.org".into(),
+        start: url("https://docs.python.org/reference/"),
+    };
+    let oj = Spec {
+        entry: "oj.dukekunshan.edu.cn".into(),
+        start: url("https://oj.dukekunshan.edu.cn/"),
+    };
+    let boxtab = Spec {
+        entry: "duke.app.box.com".into(),
+        start: url("https://duke.app.box.com/"),
+    };
+    for tab in [&generic, &oj, &boxtab] {
+        for target in [
+            "https://evil.example/landing",
+            "https://tenant.okta.com.evil.example/",
+            "https://okta.com.evil.example/login",
+            "http://tenant.okta.com/login",
+        ] {
+            assert!(
+                !tab.allows_page(&url(target), Some(&tab.start), true),
+                "{} -> {target}",
+                tab.entry
+            );
+            // ... and from a sign-in page of the chain.
+            assert!(
+                !tab.allows_page(
+                    &url(target),
+                    Some(&url("https://tenant.okta.com/login")),
+                    true
+                ),
+                "{} chain -> {target}",
+                tab.entry
+            );
+        }
+    }
+    // The scope of a tab refuses an open redirect of the tab's own site as well.
+    let mut scope = generic.sign_in_scope().unwrap();
+    scope.note_first_request(1, &generic.start);
+    scope.did_start(1);
+    let hop = |scope: &mut fp_core::connect::scope::SignInScope, target: &str| {
+        scope.decide(&fp_core::connect::scope::NavigationAction {
+            url: &url(target),
+            main_frame: true,
+            kind: fp_core::connect::scope::NavigationKind::Other,
+            navigation_id: Some(1),
+            source: None,
+            source_origin: None,
+            method: "GET",
+        })
+    };
+    assert!(matches!(
+        hop(&mut scope, "https://evil.example/"),
+        fp_core::connect::scope::Verdict::Block(_)
+    ));
+    assert_eq!(
+        hop(&mut scope, "https://tenant.okta.com/login"),
+        fp_core::connect::scope::Verdict::AllowPending
+    );
+}

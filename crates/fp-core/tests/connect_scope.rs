@@ -195,7 +195,7 @@ fn tenants_cannot_be_entered_by_planted_links_forms_scripts_or_reload() {
 
 #[test]
 fn declared_site_links_require_exam_or_confirmed_chain_source() {
-    let mut s = scope(&["calc.example.org"]);
+    let mut s = scope(&["calc.example.org", "idp.uni.example"]);
     let target = "https://calc.example.org/";
     assert_eq!(
         decide(
@@ -241,9 +241,12 @@ fn declared_site_links_require_exam_or_confirmed_chain_source() {
         ),
         Verdict::AllowPending
     );
-    assert!(!s.response_allowed(&u(SSO), Some(1)));
+    // Declared hosts answer even before the hop is confirmed; an undeclared one never does.
+    assert!(!s.response_allowed(&u("https://undeclared.example/"), Some(1)));
+    assert!(!s.in_scope(&u(SSO)));
     s.did_redirect(1);
     assert!(s.response_allowed(&u(SSO), Some(1)));
+    assert!(s.in_scope(&u(SSO)));
     s.did_commit(&u(SSO), Some(1));
     s.did_end(1);
     assert_eq!(
@@ -381,7 +384,7 @@ fn form_entered_saml_chain_may_hop_to_declared_idp_then_duo_with_three_host_cap(
 
 #[test]
 fn redirect_from_form_entered_host_does_not_gain_chain_authority() {
-    let mut s = scope(&[]);
+    let mut s = scope(&["idp.uni.example", "duo-side.example"]);
     assert_eq!(
         decide(
             &mut s,
@@ -426,7 +429,7 @@ fn redirect_from_form_entered_host_does_not_gain_chain_authority() {
 
 #[test]
 fn confirmed_exam_sso_duo_chain_can_return_to_exam_and_records_wipe_hosts() {
-    let mut s = scope(&[]);
+    let mut s = scope(&["idp.uni.example"]);
     s.note_first_request(1, &u(EXAM));
     s.did_start(1);
     for target in [SSO, DUO, "https://idp.uni.example/done"] {
@@ -792,4 +795,182 @@ fn a_cross_site_form_follows_only_the_strict_post_rules() {
         Verdict::Allow
     );
     assert_eq!(s.form_host_count(), 3);
+}
+
+fn started(s: &mut SignInScope, nav: u64) {
+    s.note_first_request(nav, &u(EXAM));
+    s.did_start(nav);
+}
+fn hop(s: &mut SignInScope, nav: u64, target: &str) -> Verdict {
+    decide(
+        s,
+        target,
+        NavigationKind::Other,
+        None,
+        "GET",
+        Some(nav),
+        true,
+    )
+}
+
+#[test]
+fn open_redirect_from_the_exam_site_cannot_reach_an_undeclared_host() {
+    let mut s = scope(&["idp.uni.example"]);
+    started(&mut s, 1);
+    assert_eq!(
+        hop(&mut s, 1, "https://evil.example/landing"),
+        Verdict::Block(BlockReason::RedirectNotAllowed)
+    );
+    s.did_redirect(1);
+    assert!(!s.in_scope(&u("https://evil.example/landing")));
+    assert!(!s.response_allowed(&u("https://evil.example/landing"), Some(1)));
+    s.did_end(1);
+    // Browsing evil.example afterwards is refused by every kind of navigation.
+    for kind in [
+        NavigationKind::Link,
+        NavigationKind::Other,
+        NavigationKind::Reload,
+        NavigationKind::BackForward,
+    ] {
+        assert!(
+            matches!(
+                decide(
+                    &mut s,
+                    "https://evil.example/",
+                    kind,
+                    Some(EXAM),
+                    "GET",
+                    None,
+                    true
+                ),
+                Verdict::Block(_)
+            ),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn redirect_to_an_undeclared_host_from_a_sign_in_page_is_refused() {
+    let mut s = scope(&["idp.uni.example"]);
+    started(&mut s, 1);
+    assert_eq!(hop(&mut s, 1, SSO), Verdict::AllowPending);
+    assert_eq!(
+        hop(&mut s, 1, "https://evil.example/"),
+        Verdict::Block(BlockReason::RedirectNotAllowed)
+    );
+    s.did_end(1);
+    assert!(!s.in_scope(&u("https://evil.example/")));
+    // The admitted tenant is a chain page only: it cannot link on to the undeclared host.
+    assert_eq!(
+        decide(
+            &mut s,
+            "https://evil.example/",
+            NavigationKind::Link,
+            Some(SSO),
+            "GET",
+            None,
+            true
+        ),
+        Verdict::Block(BlockReason::ThirdSiteLink)
+    );
+}
+
+#[test]
+fn default_sign_in_and_redirect_only_tenants_are_admitted_only_by_chain_redirects() {
+    let mut s = scope(&[]);
+    started(&mut s, 1);
+    for target in [
+        "https://login.microsoftonline.com/x",
+        "https://school.okta.com/app",
+        "https://school.instructure.com/login",
+        "https://accounts.google.com/o/oauth2",
+        DUO,
+    ] {
+        assert_eq!(hop(&mut s, 1, target), Verdict::AllowPending, "{target}");
+    }
+    // An exam navigation that was never started on an allowed page gets no redirect admission.
+    assert!(matches!(
+        hop(&mut s, 9, "https://school.okta.com/app"),
+        Verdict::Block(_)
+    ));
+}
+
+#[test]
+fn redirect_chains_are_bounded_in_hops_and_in_distinct_hosts() {
+    let long: Vec<String> = (0..MAX_REDIRECT_HOSTS + 2)
+        .map(|n| format!("sso{n}.uni.example"))
+        .collect();
+    let refs: Vec<&str> = long.iter().map(String::as_str).collect();
+    let mut s = scope(&refs);
+    started(&mut s, 1);
+    for n in 0..MAX_REDIRECT_HOSTS {
+        assert_eq!(
+            hop(&mut s, 1, &format!("https://sso{n}.uni.example/")),
+            Verdict::AllowPending,
+            "{n}"
+        );
+    }
+    assert_eq!(
+        hop(
+            &mut s,
+            1,
+            &format!("https://sso{MAX_REDIRECT_HOSTS}.uni.example/")
+        ),
+        Verdict::Block(BlockReason::RedirectLimit)
+    );
+    s.did_end(1);
+    // A chain of one host that bounces back and forth hits the hop bound.
+    let mut s = scope(&["idp.uni.example", "idp2.uni.example"]);
+    started(&mut s, 2);
+    for n in 0..MAX_REDIRECT_HOPS {
+        let target = if n % 2 == 0 {
+            SSO
+        } else {
+            "https://idp2.uni.example/"
+        };
+        assert_eq!(hop(&mut s, 2, target), Verdict::AllowPending, "{n}");
+    }
+    assert_eq!(
+        hop(&mut s, 2, SSO),
+        Verdict::Block(BlockReason::RedirectLimit)
+    );
+    // The limit belongs to one navigation: a new one starts afresh.
+    started(&mut s, 3);
+    assert_eq!(hop(&mut s, 3, SSO), Verdict::AllowPending);
+}
+
+#[test]
+fn a_real_length_duke_box_chain_fits_in_the_bounds() {
+    let mut s = scope(&[
+        "duke.app.box.com",
+        "duke.account.box.com",
+        "sso.services.box.net",
+        "shib.oit.duke.edu",
+    ]);
+    started(&mut s, 1);
+    for target in [
+        "https://duke.account.box.com/login",
+        "https://sso.services.box.net/sp/startSSO.ping",
+        "https://shib.oit.duke.edu/idp/profile/SAML2/Redirect/SSO",
+        "https://shib.oit.duke.edu/idp/profile/SAML2/Redirect/SSO?execution=e1s1",
+        "https://shib.oit.duke.edu/idp/profile/SAML2/Redirect/SSO?execution=e1s2",
+        DUO,
+        "https://shib.oit.duke.edu/idp/profile/SAML2/Redirect/SSO?execution=e1s3",
+        "https://sso.services.box.net/sp/ACS.saml2",
+    ] {
+        assert_eq!(hop(&mut s, 1, target), Verdict::AllowPending, "{target}");
+    }
+}
+
+#[test]
+fn admitted_hops_leave_scope_when_the_exam_page_commits_again() {
+    let mut s = scope(&["idp.uni.example"]);
+    started(&mut s, 1);
+    assert_eq!(hop(&mut s, 1, SSO), Verdict::AllowPending);
+    s.did_redirect(1);
+    assert!(s.in_scope(&u(SSO)));
+    s.did_commit(&u(EXAM), Some(1));
+    s.did_end(1);
+    assert!(!s.in_scope(&u(SSO)));
 }
