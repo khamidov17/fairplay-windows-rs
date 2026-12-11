@@ -701,7 +701,7 @@ try {
             $clicked = Wait-Until { Click-AppButton "Download and restart" } 150 3000
             Check "S3: the update offer appeared and was accepted" $clicked
             $rolled = Wait-Until {
-                try { $j = Get-Content -LiteralPath (Join-Path $root "update-journal.json") -Raw | ConvertFrom-Json; $j.state -match "roll" -or ($j.to -eq $VersionC -and $j.state -ne "swapped") } catch { $false }
+                try { $j = Get-Content -LiteralPath (Join-Path $root "update-journal.json") -Raw | ConvertFrom-Json; $j.state -eq "rolledback" -and $j.to -eq $VersionC -and $j.from -eq $VersionB } catch { $false }
             } 240
             Check "S3: the journal records the rollback" $rolled ((Get-Content -LiteralPath (Join-Path $root "update-journal.json") -Raw -ErrorAction SilentlyContinue))
             Check "S3: B is the installed exe again" (Wait-Until { (Hash $mainExe) -eq $bHash } 120)
