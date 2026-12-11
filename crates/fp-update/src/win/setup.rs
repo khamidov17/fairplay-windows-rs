@@ -76,7 +76,12 @@ pub struct SetupEnv {
     /// Run the WebView2 bootstrapper (tests skip it: it needs the network and installs system software).
     pub run_bootstrapper: bool,
     pub instance_mutex: String,
+    /// How long a still-closing app may take to exit before setup refuses (the C# updater starts setup first, then exits).
+    pub shell_exit_wait: Duration,
 }
+
+/// The old app needs a moment after it starts the installer; a PC under load may need more.
+const SHELL_EXIT_WAIT: Duration = Duration::from_secs(60);
 
 impl SetupEnv {
     pub fn real() -> std::io::Result<Self> {
@@ -91,6 +96,7 @@ impl SetupEnv {
             launch: true,
             run_bootstrapper: true,
             instance_mutex: SHELL_INSTANCE_MUTEX.into(),
+            shell_exit_wait: SHELL_EXIT_WAIT,
         })
     }
 }
@@ -192,7 +198,7 @@ fn install_flow_inner(
     let now = unix_now();
     let installed = {
         *phase = "exclude running shell";
-        let _instance = ShellExclusion::acquire(&env.instance_mutex)?;
+        let _instance = ShellExclusion::acquire_within(&env.instance_mutex, env.shell_exit_wait)?;
         *phase = "acquire exam/update gate";
         let _gate = fp_windows::lock_marker::OperationGuard::acquire(&env.layout.data_dir())?;
         *phase = "install payload";
@@ -497,6 +503,7 @@ mod tests {
             launch: false,
             run_bootstrapper: false,
             instance_mutex: format!(r"Local\{instance_name}"),
+            shell_exit_wait: Duration::ZERO,
         }
     }
 
@@ -1074,6 +1081,40 @@ mod tests {
         );
         env.registry.delete_prefix().unwrap();
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn setup_waits_for_a_closing_app_to_exit_and_refuses_when_it_never_does() {
+        let base = scratch("shell-exit-wait");
+        let setup = build_setup(&base, "0.9.0", false);
+        let mut env = env_in(&base, setup, Box::new(HasWebView), Recorder::default());
+        env.shell_exit_wait = Duration::from_secs(20);
+        let shell = ShellExclusion::acquire(&env.instance_mutex).unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            drop(shell);
+        });
+        let started = Instant::now();
+        assert_eq!(run_with(&mut env, &["--quiet".into()]), 0);
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        closer.join().unwrap();
+        assert!(env.layout.main_exe().is_file());
+        assert_eq!(
+            run_with(&mut env, &["--uninstall".into(), "--quiet".into()]),
+            0
+        );
+        env.registry.delete_prefix().unwrap();
+
+        let setup = build_setup(&base, "0.9.1", false);
+        let mut env = env_in(&base, setup, Box::new(HasWebView), Recorder::default());
+        env.shell_exit_wait = Duration::from_millis(700);
+        let _shell = ShellExclusion::acquire(&env.instance_mutex).unwrap();
+        let started = Instant::now();
+        assert_eq!(run_with(&mut env, &["--quiet".into()]), 1);
+        assert!(started.elapsed() >= Duration::from_millis(600));
+        assert!(!env.layout.main_exe().exists());
+        env.registry.delete_prefix().unwrap();
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

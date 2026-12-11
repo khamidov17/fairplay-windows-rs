@@ -91,6 +91,26 @@ pub fn static_route(url: &Url, proxy: &str, bypass: &str) -> Result<ProxyRoute, 
     )
 }
 
+/// Loopback destinations never go through a proxy (WinHTTP and the C# handler both bypass them).
+pub fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Route to use when automatic proxy discovery (WPAD or PAC) failed. Like the C# HttpClient and WinHTTP,
+/// a failed discovery is not fatal: use the statically configured proxy if there is a usable one,
+/// otherwise connect directly.
+pub fn route_after_failed_discovery(url: &Url, proxy: &str, bypass: &str) -> ProxyRoute {
+    static_route(url, proxy, bypass).unwrap_or(ProxyRoute::Direct)
+}
+
 pub fn resolved_route(proxy: &str) -> Result<ProxyRoute, ProxyConfigError> {
     validate_config(proxy)?;
     let first = proxy
@@ -204,4 +224,67 @@ fn wildcard(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    fn url(raw: &str) -> Url {
+        target(raw).unwrap()
+    }
+
+    #[test]
+    fn loopback_hosts_are_detected() {
+        for raw in [
+            "https://127.0.0.1:18444/x",
+            "https://127.5.6.7/",
+            "https://[::1]:8443/",
+            "https://localhost/",
+            "https://LOCALHOST./",
+            "https://app.localhost/",
+        ] {
+            assert!(is_loopback(&url(raw)), "{raw}");
+        }
+        for raw in [
+            "https://example.test/",
+            "https://notlocalhost/",
+            "https://10.0.0.1/",
+            "https://localhost.example.test/",
+        ] {
+            assert!(!is_loopback(&url(raw)), "{raw}");
+        }
+    }
+
+    #[test]
+    fn failed_discovery_without_static_proxy_is_direct() {
+        let u = url("https://api.example.test/");
+        assert_eq!(route_after_failed_discovery(&u, "", ""), ProxyRoute::Direct);
+    }
+
+    #[test]
+    fn failed_discovery_with_garbage_static_proxy_is_direct() {
+        let u = url("https://api.example.test/");
+        assert_eq!(
+            route_after_failed_discovery(&u, "socks=bad:1", ""),
+            ProxyRoute::Direct
+        );
+    }
+
+    #[test]
+    fn failed_discovery_keeps_explicit_static_proxy() {
+        let u = url("https://api.example.test/");
+        let expected = ProxyRoute::HttpConnect {
+            host: "proxy.example.test".into(),
+            port: 3128,
+        };
+        assert_eq!(
+            route_after_failed_discovery(&u, "proxy.example.test:3128", ""),
+            expected
+        );
+        assert_eq!(
+            route_after_failed_discovery(&u, "proxy.example.test:3128", "*.example.test"),
+            ProxyRoute::Direct
+        );
+    }
 }

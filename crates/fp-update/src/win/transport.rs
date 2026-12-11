@@ -39,9 +39,15 @@ pub struct PinnedApi {
     client: Client,
     version: String,
     cancel: Cancellation,
+    last_error: std::sync::Mutex<Option<String>>,
 }
 
 impl PinnedApi {
+    /// Why the last request got no reply (for the diagnostic log).
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|e| e.clone())
+    }
+
     pub fn cancel_handle(&self) -> Cancellation {
         self.cancel.clone()
     }
@@ -51,6 +57,7 @@ impl PinnedApi {
             client: Client::Release(ApiClient::from_release(config)),
             version: version.to_owned(),
             cancel: Cancellation::default(),
+            last_error: std::sync::Mutex::new(None),
         }
     }
 
@@ -59,6 +66,7 @@ impl PinnedApi {
             client: Client::Development(DevelopmentApiClient::from_development(config).ok()?),
             version: version.to_owned(),
             cancel: Cancellation::default(),
+            last_error: std::sync::Mutex::new(None),
         })
     }
 }
@@ -81,6 +89,11 @@ impl ApiSource for PinnedApi {
             Client::Release(c) => c.execute(request, &self.cancel),
             Client::Development(c) => c.execute(request, &self.cancel),
         }
+        .map_err(|error| {
+            if let Ok(mut last) = self.last_error.lock() {
+                *last = Some(error.to_string());
+            }
+        })
         .ok()?
         .into_response();
         Some(ApiReply {
@@ -95,7 +108,7 @@ impl ApiSource for PinnedApi {
 #[derive(Clone, Default)]
 pub struct StopHandle {
     flag: Arc<AtomicBool>,
-    socket: Arc<Mutex<Option<TcpStream>>>,
+    socket: Arc<Mutex<Option<Arc<TcpStream>>>>,
 }
 
 impl StopHandle {
@@ -114,7 +127,7 @@ impl StopHandle {
 }
 
 pub(super) struct IdleStream {
-    socket: TcpStream,
+    socket: Arc<TcpStream>,
     stop: StopHandle,
 }
 
@@ -133,7 +146,7 @@ impl Read for IdleStream {
             }
             self.socket
                 .set_read_timeout(Some(left.min(Duration::from_millis(100))))?;
-            match self.socket.read(out) {
+            match (&*self.socket).read(out) {
                 Ok(n) => {
                     // A shutdown by the stop handle can surface as a clean end of stream.
                     if self.stop.is_stopped() {
@@ -161,11 +174,11 @@ impl Write for IdleStream {
             return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "stopped"));
         }
         self.socket.set_write_timeout(Some(IDLE_TIMEOUT))?;
-        self.socket.write(input)
+        (&*self.socket).write(input)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.socket.flush()
+        (&*self.socket).flush()
     }
 }
 
@@ -332,12 +345,14 @@ pub(super) fn connect_socket(
                 return Err(SourceError::Cancelled);
             }
             if let Ok(socket) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-                let clone = socket.try_clone().map_err(|_| SourceError::Transient)?;
+                // One handle shared by the reader and the stopping thread. Never `try_clone`: Winsock duplicates a
+                // socket by opening this process with PROCESS_DUP_HANDLE, which the hardened process DACL refuses.
+                let socket = Arc::new(socket);
                 let mut pending = stop.socket.lock().map_err(|_| SourceError::Transient)?;
                 if stop.is_stopped() {
                     return Err(SourceError::Cancelled);
                 }
-                *pending = Some(clone);
+                *pending = Some(socket.clone());
                 drop(pending);
                 return Ok(IdleStream {
                     socket,

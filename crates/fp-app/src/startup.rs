@@ -434,6 +434,12 @@ impl App {
 
     fn schedule_update_check(&mut self, first: bool) {
         if self.p.update.is_none() || self.first_start_pending() {
+            let reason = if self.p.update.is_none() {
+                "this copy has no updater (not the installed layout)"
+            } else {
+                "the first start of a new version is not confirmed yet"
+            };
+            self.log("update", format!("update check not scheduled: {reason}"));
             return;
         }
         let random = unit_random();
@@ -447,19 +453,40 @@ impl App {
         } else {
             recheck_delay(random)
         };
+        self.log(
+            "update",
+            format!(
+                "update check scheduled in {} s ({})",
+                delay.as_secs(),
+                if first { "first" } else { "regular" }
+            ),
+        );
         self.after(delay, |app| app.update_check());
     }
 
     /// The background check. Nothing is asked or downloaded while a lock, an exam or a device preview runs.
     pub(crate) fn update_check(&mut self) {
         if self.startup_update_pending() || self.first_start_pending() {
+            self.log(
+                "update",
+                "update check skipped: an update recovery or first start is pending",
+            );
             return;
         }
         let Some(update) = self.p.update.clone() else {
+            self.log("update", "update check skipped: no updater");
             return;
         };
         let context = self.update_context();
         if !context.may_check() || self.startup.checking || self.startup.download.is_some() {
+            self.log(
+                "update",
+                format!(
+                    "update check postponed: {context:?} checking={} downloading={}",
+                    self.startup.checking,
+                    self.startup.download.is_some()
+                ),
+            );
             self.schedule_update_check(false);
             return;
         }
@@ -467,6 +494,7 @@ impl App {
             self.offer_update(version);
             return;
         }
+        self.log("update", "update check started");
         self.startup.checking = true;
         let stop = Arc::new(AtomicBool::new(false));
         self.startup.stop = stop.clone();
@@ -496,7 +524,8 @@ impl App {
                             app.offer_update(version);
                         }
                     }
-                    Ok(UpdateCheck::NoUpdate) => {
+                    Ok(UpdateCheck::NoUpdate(why)) => {
+                        app.log("update", format!("check finished: no update ({why})"));
                         app.startup.candidate = None;
                         app.srv.session.set_update_version(None);
                         app.server_send(app.srv.session.state_message());
@@ -510,6 +539,10 @@ impl App {
                         url,
                         sha256,
                     }) => {
+                        app.log(
+                            "update",
+                            format!("check finished: manual install of {version}"),
+                        );
                         if install_requested {
                             app.update_page_failed("no_update");
                         }

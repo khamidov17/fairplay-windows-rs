@@ -8,10 +8,6 @@ on:
       version:
         description: "Package version (must be newer than the C# 0.9.0 for the migration test)"
         default: "0.10.0"
-      fixture_sha256:
-        description: "SHA-256 of the local C# setup on team/pack-csharp-fixture; enables isolated migration tests"
-        required: false
-        default: ""
 
 permissions:
   contents: read
@@ -147,25 +143,42 @@ jobs:
           retention-days: 14
 
   migration:
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.fixture_sha256 != ''
-    needs: package
+    # The real upgrade path of a student: the published C# 0.9.4 (SHA-256 pinned in the script) -> Rust -> next Rust,
+    # and a broken update that must leave the working version in place. It builds its own test-configured Rust
+    # packages (server on 127.0.0.1 over TLS) from this commit, so it does not wait for the `package` job.
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: fairplay-rust-windows-package
-          path: out/packaging
-      - uses: actions/checkout@v4
-        with:
-          ref: team/pack-csharp-fixture
-          path: fixture
-      - name: Migrate from the pinned local C# install
+      - name: Check the migration scripts parse
         shell: pwsh
-        env:
-          FIXTURE_SHA256: ${{ github.event.inputs.fixture_sha256 }}
-        run: ./packaging/test-migration.ps1 -FixtureSetup fixture/FairPlay-Windows-Setup.exe -FixtureSha256 $env:FIXTURE_SHA256
+        run: |
+          foreach ($f in "packaging/test-migration.ps1") {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Host $_ }; exit 1 }
+          }
+          python -B -m py_compile packaging/test/migration-server.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare stable Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mig-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            mig-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Migrate from the public C# 0.9.4, update Rust to Rust, roll back a broken update
+        shell: pwsh
+        run: ./packaging/test-migration.ps1
       - name: Preserve migration evidence
         if: always()
         uses: actions/upload-artifact@v4
