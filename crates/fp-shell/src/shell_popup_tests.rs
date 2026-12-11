@@ -105,6 +105,9 @@ fn source(pane: &Rc<Pane>) -> String {
 /// one fixture at a time owns the browser for its whole COM apartment.
 static NATIVE_BROWSER: Mutex<()> = Mutex::new(());
 
+#[path = "shell_profile_tests.rs"]
+mod profile_tests;
+
 struct ApartmentFixture(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl ApartmentFixture {
