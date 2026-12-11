@@ -99,6 +99,52 @@ jobs:
           path: out/validation/
           if-no-files-found: ignore
           retention-days: 14
+      # Memory comparison (a measurement, not a gate). Runs last: it rebuilds the app with a fixture configuration,
+      # which must never leak into the package above.
+      - name: Memory, C# 0.9.4 first screen (installed)
+        id: memory_csharp
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $url = "https://github.com/avazbekkhamidovedu-creator/fairplay-download/releases/download/v0.9.4/FairPlay-Windows-Setup.exe"
+          New-Item -ItemType Directory -Force out/csharp | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile out/csharp/FairPlay-Windows-Setup.exe
+          ./packaging/measure-memory-compare.ps1 -Mode csharp -Setup out/csharp/FairPlay-Windows-Setup.exe -ExpectedSha256 490b82661c58e3198ffc06572a425c1e8bf1b103009e0896f153a78daa474925
+      - name: Build the Rust fixture (test configuration, profile dist)
+        id: memory_fixture
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:FAIRPLAY_BUILD_JSON = [ordered]@{
+            ServerUrl = "https://127.0.0.1:18443"
+            AppKey = "offline-memory-fixture-key-not-for-exams"
+            Pins = @("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            NativeExitPublicKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            NativeLockSigningPublicKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            RequireSignedVerdicts = $true
+            RequireSeparateDesktop = $true
+          } | ConvertTo-Json -Compress
+          ./packaging/build.ps1 -Version $env:PACKAGE_VERSION -Out out/memory-fixture -SkipVelopack -BuildProfile dist
+          if (-not $?) { throw "Fixture build failed." }
+      - name: Memory, Rust first screen (installed)
+        id: memory_rust
+        if: steps.memory_fixture.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ./packaging/measure-memory-compare.ps1 -Mode rust -Setup out/memory-fixture/FairPlay-Windows-Setup.exe -Version $env:PACKAGE_VERSION
+      - name: Memory comparison table
+        if: always()
+        shell: pwsh
+        run: ./packaging/measure-memory-compare.ps1 -Mode report
+      - name: Preserve memory comparison evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fairplay-memory-comparison
+          path: |
+            out/validation/memory-compare*
+          if-no-files-found: ignore
+          retention-days: 14
 
   migration:
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.fixture_sha256 != ''

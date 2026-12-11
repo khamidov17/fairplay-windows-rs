@@ -315,6 +315,8 @@ impl Stores for IsolatedPorts {
 
 #[test]
 fn real_host_drives_webview_start_navigation_home_and_parked_reuse() {
+    // Starts a full WebView2 browser: never alongside another native browser test.
+    let _browser = crate::native_test_lock::acquire();
     let mut version = PWSTR::null();
     let available =
         unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version) };
