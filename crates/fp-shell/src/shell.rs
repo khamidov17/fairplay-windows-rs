@@ -37,8 +37,11 @@ use windows::core::{Error, HSTRING, Interface, PCWSTR, Result, w};
 
 pub const WM_ADDRESS: u32 = WM_APP + 1;
 pub const WM_ADDRESS_CANCEL: u32 = WM_APP + 4;
-/// EXPERIMENT: long budget to measure how long a stalled profile clear really takes.
-const PROFILE_WIPE_BUDGET: Duration = Duration::from_secs(60);
+/// How long a private profile clear plus delete may take before it is abandoned (the profile then stays in the
+/// ledger and is swept at the next start). Measured on GitHub windows-latest, standard user: 1.6-3.4 s typical,
+/// with a tail of 4.3, 6.0, 7.5 and 11.7 s, and one clear that had not answered after 10 s. 10 s abandoned
+/// cleanups that were merely slow; 30 s is 2.5 times the worst answer seen.
+const PROFILE_WIPE_BUDGET: Duration = Duration::from_secs(30);
 const TICK: usize = 1;
 const INIT: usize = 2;
 const TAB_BASE: u16 = 400;
