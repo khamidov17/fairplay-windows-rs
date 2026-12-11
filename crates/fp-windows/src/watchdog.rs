@@ -207,6 +207,24 @@ impl ParentMonitor {
         self.recover_with_intent(directory, |lease, _| additional(lease))
     }
 
+    /// Run `act` with the application lease while the parent is proven dead and recovery is authorised,
+    /// without restoring anything. The lease is released when `act` returns.
+    pub fn with_recovery_lease<R>(
+        &mut self,
+        directory: &Path,
+        act: impl FnOnce(&ApplicationLease, Option<fp_core::watchdog::RestartMode>) -> R,
+    ) -> Result<R, RecoveryError> {
+        if !self.recovery_ready
+            || self.poll().map_err(|_| RecoveryError::Unavailable)?
+                != Step::RestoreAndRequireRestart
+        {
+            return Err(RecoveryError::OwnerNotAuthorized);
+        }
+        let intent = self.watch.restart_mode();
+        let lease = ApplicationLease::acquire(directory).map_err(|_| RecoveryError::Unavailable)?;
+        Ok(act(&lease, intent))
+    }
+
     pub fn recover_with_intent(
         &mut self,
         directory: &Path,

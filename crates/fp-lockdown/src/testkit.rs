@@ -224,7 +224,28 @@ pub fn entry(pid: u32, parent: u32, image: &str, start: u64) -> ProcessEntry {
         original_name: None,
         description: None,
         product: None,
+        evidence: Default::default(),
     }
+}
+
+/// An entry whose image is proven: a Microsoft-signed file in a system folder.
+pub fn system_entry(pid: u32, parent: u32, image: &str, start: u64) -> ProcessEntry {
+    let mut e = entry(pid, parent, image, start);
+    e.evidence = fp_core::process_trust::Evidence {
+        class: fp_core::process_trust::ImageClass::System,
+        microsoft_signed: true,
+    };
+    e
+}
+
+/// An entry that looks like the WebView2 runtime (signed, in the runtime folder).
+pub fn webview_entry(pid: u32, parent: u32, start: u64) -> ProcessEntry {
+    let mut e = entry(pid, parent, "msedgewebview2.exe", start);
+    e.evidence = fp_core::process_trust::Evidence {
+        class: fp_core::process_trust::ImageClass::WebView2Runtime,
+        microsoft_signed: true,
+    };
+    e
 }
 
 impl FakeProcesses {
@@ -377,6 +398,7 @@ impl crate::ports::ProcessRules for FakeRules {
         has_window: bool,
         teacher_allowed: &[String],
         extra_keep: &[String],
+        identity: fp_core::process_trust::Identity,
     ) -> fp_core::process_consent::AppAction {
         use fp_core::process_consent::AppAction;
         let name = name.to_lowercase();
@@ -388,12 +410,18 @@ impl crate::ports::ProcessRules for FakeRules {
         {
             return AppAction::Keep;
         }
-        if !has_window
-            || teacher_allowed
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case(&name))
+        if teacher_allowed
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&name))
         {
             return AppAction::Keep;
+        }
+        if !has_window {
+            return if identity.newcomer && !identity.trust.is_verified() {
+                AppAction::Close
+            } else {
+                AppAction::Keep
+            };
         }
         AppAction::Close
     }
