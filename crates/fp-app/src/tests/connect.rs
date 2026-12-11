@@ -1290,72 +1290,94 @@ fn companion_nav(
 }
 
 #[test]
-fn box_companion_duo_requires_a_chain_and_return_to_either_box_origin_clears_it() {
+fn box_companion_follows_the_fixed_sign_in_chain_by_link_script_form_or_redirect() {
     use fp_core::connect::scope::NavigationKind::*;
     let (mut rig, _, tab) = running_companion("duke.box.com");
     let bx = "https://duke.app.box.com/";
-    let idp = "https://shib.oit.duke.edu/idp";
-    let duo = "https://api-a.duosecurity.com/auth";
-    for source in [bx, idp] {
-        assert!(!companion_nav(
+    let login = "https://duke.account.box.com/login";
+    let sso = "https://sso.services.box.net/sp/startSSO.ping?PartnerIdpId=x";
+    let idp = "https://shib.oit.duke.edu/idp/profile/SAML2/Redirect/SSO";
+    let duo = "https://api-1a2b3c4d.duosecurity.com/oidc/v1/authorize?client_id=x";
+    let back = "https://duke.account.box.com/sso/ping_federate?from=box&redirect_url=%2F";
+    let id = std::cell::Cell::new(500_u64);
+    let hop = |rig: &mut Rig, target: &str, source: &str, kind, request| {
+        id.set(id.get() + 1);
+        companion_nav(rig, tab, id.get(), target, source, kind, request)
+    };
+    // The page of Box (and a tab that has shown nothing yet) may go to Box's login by script.
+    assert!(hop(&mut rig, login, "", Other, ("GET", false)));
+    assert!(hop(&mut rig, login, bx, Other, ("GET", false)));
+    // Box's own login page moves to sso.services.box.net by script, link or form POST, not only
+    // by a server redirect (the owner's "sso.services.box.net is not allowed").
+    for (kind, method) in [(Other, "GET"), (Link, "GET"), (Form, "POST")] {
+        assert!(hop(&mut rig, sso, login, kind, (method, false)), "{kind:?}");
+    }
+    // ... on to Duke's single sign-on, and back to Box, whatever moves the tab. The steps join the
+    // chain like confirmed redirects.
+    for (kind, method) in [(Other, "GET"), (Link, "GET"), (Form, "POST")] {
+        assert!(
+            hop(&mut rig, idp, sso, kind, (method, false)),
+            "idp {kind:?}"
+        );
+        assert!(
+            hop(&mut rig, back, idp, kind, (method, false)),
+            "back {kind:?}"
+        );
+    }
+    // Duo is not a Box sign-in step: from Duke's page it is reached by a server redirect or a form
+    // POST (script or link also work from a chain page, never a form GET), and Duo hands back to
+    // Duke by script, link or form POST.
+    assert!(hop(&mut rig, idp, sso, Other, ("GET", false)));
+    assert!(companion_nav(
+        &mut rig,
+        tab,
+        id.get(),
+        duo,
+        idp,
+        Other,
+        ("GET", true)
+    ));
+    for (kind, method) in [(Other, "GET"), (Link, "GET"), (Form, "POST")] {
+        assert!(hop(&mut rig, idp, sso, Other, ("GET", false)));
+        assert!(
+            hop(&mut rig, duo, idp, kind, (method, false)),
+            "duo {kind:?}"
+        );
+        assert!(
+            hop(&mut rig, idp, duo, kind, (method, false)),
+            "idp from duo {kind:?}"
+        );
+    }
+    assert!(
+        !hop(&mut rig, duo, idp, Form, ("GET", false)),
+        "form GET to Duo"
+    );
+    // Duo straight from Box's own pages is refused, by script, link or form.
+    for source in [bx, login, sso] {
+        for (kind, method) in [(Other, "GET"), (Link, "GET"), (Form, "POST")] {
+            let fresh = running_companion("duke.box.com");
+            let (mut rig, tab) = (fresh.0, fresh.2);
+            assert!(
+                !companion_nav(&mut rig, tab, 1, duo, source, kind, (method, false)),
+                "duo from {source} {kind:?}"
+            );
+        }
+    }
+    // A server redirect hop of a started navigation along the chain.
+    assert!(hop(&mut rig, sso, login, Other, ("GET", false)));
+    for (target, source) in [(idp, sso), (back, idp)] {
+        assert!(companion_nav(
             &mut rig,
             tab,
-            500,
-            duo,
+            id.get(),
+            target,
             source,
             Other,
-            ("GET", false)
+            ("GET", true)
         ));
     }
-    assert!(companion_nav(
-        &mut rig,
-        tab,
-        501,
-        idp,
-        bx,
-        Other,
-        ("GET", false)
-    ));
-    assert!(!companion_nav(
-        &mut rig,
-        tab,
-        502,
-        duo,
-        idp,
-        Other,
-        ("GET", false)
-    ));
-    assert!(companion_nav(
-        &mut rig,
-        tab,
-        503,
-        idp,
-        bx,
-        Form,
-        ("POST", false)
-    ));
-    assert!(companion_nav(
-        &mut rig,
-        tab,
-        504,
-        duo,
-        idp,
-        Other,
-        ("GET", false)
-    ));
-    assert_eq!(
-        rig.app.query(
-            tab,
-            &Query::Resource {
-                method: Some("GET".into()),
-                url: duo.into(),
-                source: idp.into(),
-                kind: ResourceKind::Document
-            }
-        ),
-        Answer::Allow(true)
-    );
-    for target in [idp, duo] {
+    // A window.open from a Box page to the chain never opens a window; it loads in this tab.
+    for target in [idp, sso] {
         rig.take();
         assert_eq!(
             rig.app.query(
@@ -1368,47 +1390,154 @@ fn box_companion_duo_requires_a_chain_and_return_to_either_box_origin_clears_it(
             ),
             Answer::NewWindow(NewWindowDecision::Refuse)
         );
+        rig.pump();
+        let commands = rig.take();
         assert!(
-            !rig.take()
-                .iter()
-                .any(|c| matches!(c, UiCommand::Navigate { .. }))
+            commands.iter().any(|c| matches!(c, UiCommand::Navigate { view, url } if *view == tab && url.as_str() == target)),
+            "{target}: {commands:?}"
         );
     }
+    // ... but never to Duo from there.
+    rig.take();
+    assert_eq!(
+        rig.app.query(
+            tab,
+            &Query::NewWindow {
+                url: duo.into(),
+                source: bx.into(),
+                user_initiated: true
+            }
+        ),
+        Answer::NewWindow(NewWindowDecision::Refuse)
+    );
+    rig.pump();
+    assert!(
+        !rig.take()
+            .iter()
+            .any(|c| matches!(c, UiCommand::Navigate { .. }))
+    );
+    // Back on Box's own site the chain is still open (the page is on Box).
     let returned = "https://duke.box.com/s/123";
-    assert!(companion_nav(
-        &mut rig,
-        tab,
-        505,
-        returned,
-        duo,
-        Other,
-        ("GET", false)
-    ));
-    rig.send(Event::NavigationCompleted {
-        view: tab,
-        nav_id: 505,
-        ok: true,
-        url: returned.into(),
-        http_status: Some(200),
-    });
-    assert!(!companion_nav(
-        &mut rig,
-        tab,
-        506,
-        duo,
-        idp,
-        Other,
-        ("GET", false)
-    ));
-    assert!(!companion_nav(
-        &mut rig,
-        tab,
-        507,
-        "https://account.box.com/account",
-        returned,
-        Other,
-        ("GET", false)
-    ));
+    assert!(hop(&mut rig, returned, back, Other, ("GET", false)));
+    assert!(hop(&mut rig, sso, returned, Link, ("GET", false)));
+}
+
+#[test]
+fn box_companion_sign_in_steps_have_limits() {
+    use fp_core::connect::scope::NavigationKind::*;
+    let (mut rig, main, tab) = running_companion("duke.box.com");
+    let bx = "https://duke.app.box.com/";
+    let login = "https://duke.account.box.com/login";
+    let sso = "https://sso.services.box.net/sp/startSSO.ping?PartnerIdpId=x";
+    let mut id = 700;
+    let mut hop = |rig: &mut Rig, target: &str, source: &str, kind, request| {
+        id += 1;
+        companion_nav(rig, tab, id, target, source, kind, request)
+    };
+    for (kind, method) in [(Other, "GET"), (Link, "GET"), (Form, "POST")] {
+        for target in [
+            // Box's account settings: only /login and /sso/ping_federate of the account hosts
+            "https://duke.account.box.com/settings",
+            "https://duke.account.box.com/login/../settings",
+            "https://account.box.com/account",
+            // plain http, another port, a user name, a look-alike host, a punycode label
+            "http://sso.services.box.net/sp/startSSO.ping",
+            "https://sso.services.box.net:8443/sp/startSSO.ping",
+            "https://user@sso.services.box.net/sp/startSSO.ping",
+            "https://sso.services.box.net.evil.example/",
+            "https://api-1.duosecurity.com.evil.example/x",
+            "https://xn--sso-services.box.net/",
+            // other sites, Box's marketing site and the other sign-in hosts of other tabs
+            "https://www.box.com/",
+            "https://evil.example/",
+            "https://acme.okta.com/x",
+        ] {
+            for source in [bx, login, sso] {
+                assert!(
+                    !hop(&mut rig, target, source, kind, (method, false)),
+                    "{target} from {source} {kind:?}"
+                );
+            }
+        }
+    }
+    // Once the tab is on another site the chain is over, whatever moved it there.
+    for source in ["https://example.org/", "https://www.box.com/"] {
+        for (kind, method) in [(Other, "GET"), (Link, "GET"), (Form, "POST")] {
+            assert!(
+                !hop(&mut rig, sso, source, kind, (method, false)),
+                "{source} {kind:?}"
+            );
+            assert!(
+                !hop(&mut rig, login, source, kind, (method, false)),
+                "{source} {kind:?}"
+            );
+        }
+    }
+    // The exam page itself never gets the chain.
+    for (kind, method) in [(Other, "GET"), (Link, "GET"), (Form, "POST")] {
+        if kind == Form {
+            continue; // the exam page's own form-post sign-in hop is the generic scope's, unchanged
+        }
+        let answer = rig.app.query(
+            main,
+            &Query::Navigation(NavInfo {
+                kind,
+                view: main,
+                nav_id: 800,
+                url: sso.into(),
+                source: PAGE.into(),
+                user_initiated: kind == Link,
+                redirected: false,
+                method: method.into(),
+                open_tabs: 2,
+            }),
+        );
+        assert_ne!(answer, Answer::Nav(NavDecision::Allow), "{kind:?}");
+    }
+    // A window.open from a page that left the chain opens nothing and loads nothing.
+    rig.take();
+    assert_eq!(
+        rig.app.query(
+            tab,
+            &Query::NewWindow {
+                url: sso.into(),
+                source: "https://example.org/".into(),
+                user_initiated: true
+            }
+        ),
+        Answer::NewWindow(NewWindowDecision::Refuse)
+    );
+    rig.pump();
+    assert!(
+        !rig.take()
+            .iter()
+            .any(|c| matches!(c, UiCommand::Navigate { .. }))
+    );
+}
+
+#[test]
+fn only_a_box_tab_follows_boxs_sign_in_pages() {
+    use fp_core::connect::scope::NavigationKind::*;
+    for entry in ["docs.python.org", "oj.dukekunshan.edu.cn"] {
+        let (mut rig, _, tab) = running_companion(entry);
+        let site = format!("https://{entry}/");
+        let mut id = 900;
+        for target in [
+            "https://duke.account.box.com/login",
+            "https://sso.services.box.net/sp/startSSO.ping",
+            "https://api-1a2b3c4d.duosecurity.com/oidc/v1/authorize",
+        ] {
+            // (a form POST from a site page to another host is the generic sign-in scope's own
+            // decision, unchanged by Box's rule)
+            for (kind, method) in [(Other, "GET"), (Link, "GET")] {
+                id += 1;
+                assert!(
+                    !companion_nav(&mut rig, tab, id, target, &site, kind, (method, false)),
+                    "{entry} -> {target} {kind:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1612,4 +1741,39 @@ fn companion_block_notice_names_only_the_host_for_navigation_and_popup() {
     rig.pump();
     assert!(rig.saw(|c| matches!(c, UiCommand::Notice { text, error: true } if text == expected)));
     assert!(!rig.saw(|c| matches!(c, UiCommand::Navigate { .. })));
+}
+
+#[test]
+fn a_generic_tab_page_follows_the_strict_form_post_rules() {
+    use fp_core::connect::scope::NavigationKind::*;
+    let (mut rig, _, tab) = running_companion("docs.python.org");
+    let site = "https://docs.python.org/";
+    let idp = "https://idp.uni.example/saml";
+    let id = std::cell::Cell::new(1000_u64);
+    let post = |rig: &mut Rig, target: &str, source: &str, method: &str| {
+        id.set(id.get() + 1);
+        companion_nav(rig, tab, id.get(), target, source, Form, (method, false))
+    };
+    // never a GET, never from a page that is not the tab's site or a chain host, never to a tenant
+    assert!(!post(&mut rig, idp, site, "GET"));
+    for source in ["https://random.example/", "https://other.example/login"] {
+        assert!(!post(&mut rig, idp, source, "POST"), "{source}");
+    }
+    for tenant in [
+        "https://api-1a2b3c4d.duosecurity.com/auth",
+        "https://evil.okta.com/",
+        "https://evil.instructure.com/",
+    ] {
+        assert!(!post(&mut rig, tenant, site, "POST"), "{tenant}");
+    }
+    // a SAML POST binding from the tab's own page is followed, and the hosts it enters are capped
+    for host in ["a", "b", "c"] {
+        assert!(post(
+            &mut rig,
+            &format!("https://{host}.idp.example/s"),
+            site,
+            "POST"
+        ));
+    }
+    assert!(!post(&mut rig, "https://d.idp.example/s", site, "POST"));
 }
