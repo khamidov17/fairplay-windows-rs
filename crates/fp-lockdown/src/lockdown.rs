@@ -1253,9 +1253,9 @@ impl Shared {
             seen.sort();
             seen.dedup();
             let facts = format!(
-                "{} windowed_pids={:?}",
-                self.ports.desktop.diagnose(),
-                self.ports.desktop.app_window_pids()
+                "windowed_pids={:?} {}",
+                self.ports.desktop.app_window_pids(),
+                self.ports.desktop.diagnose()
             );
             let text = format!("{} | {facts}", seen.join(", "));
             let mut state = self.state();

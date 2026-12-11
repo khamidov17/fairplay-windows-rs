@@ -336,6 +336,11 @@ impl DesktopHost for WindowsDesktopHost {
                 CloseDesktop(desk);
             }
         }
+        text.push_str(&format!(
+            " all_windows={} inner_pids={:?}",
+            self.all_windows().len(),
+            self.app_window_pids()
+        ));
         text
     }
 
