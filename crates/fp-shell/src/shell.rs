@@ -37,6 +37,11 @@ use windows::core::{Error, HSTRING, Interface, PCWSTR, Result, w};
 
 pub const WM_ADDRESS: u32 = WM_APP + 1;
 pub const WM_ADDRESS_CANCEL: u32 = WM_APP + 4;
+/// How long a private profile clear plus delete may take before it is abandoned (the profile then stays in the
+/// ledger and is swept at the next start). Measured on GitHub windows-latest, standard user: 1.6-3.4 s typical,
+/// with a tail of 4.3, 6.0, 7.5 and 11.7 s, and one clear that had not answered after 10 s. 10 s abandoned
+/// cleanups that were merely slow; 30 s is 2.5 times the worst answer seen.
+const PROFILE_WIPE_BUDGET: Duration = Duration::from_secs(30);
 const TICK: usize = 1;
 const INIT: usize = 2;
 const TAB_BASE: u16 = 400;
@@ -1224,7 +1229,7 @@ impl Shell {
         }
         let wipe = PendingProfileWipe {
             pane: pane.clone(),
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline: Instant::now() + PROFILE_WIPE_BUDGET,
             clear_only,
             done,
         };
@@ -1246,6 +1251,15 @@ impl Shell {
         let weak = Rc::downgrade(&wipe.pane);
         let shell = self.me.borrow().clone();
         let pane_id = wipe.pane.id;
+        crate::diagnostics::write(
+            "webview",
+            &format!(
+                "profile wipe: cleanup controller requested {} ms after the wipe request",
+                Instant::now()
+                    .saturating_duration_since(wipe.deadline - PROFILE_WIPE_BUDGET)
+                    .as_millis()
+            ),
+        );
         let owner = self.me.borrow().upgrade();
         let done: Box<dyn FnOnce(bool)> = Box::new(move |ok| {
             if let Some(shell) = shell.upgrade() {
@@ -1291,7 +1305,7 @@ impl Shell {
                     shell.sweep_next_profile();
                 }
             }),
-            Instant::now() + Duration::from_secs(10),
+            Instant::now() + PROFILE_WIPE_BUDGET,
         );
     }
 
@@ -1326,6 +1340,7 @@ impl Shell {
         let slot = Rc::new(RefCell::new(Some(done)));
         let slot_cb = slot.clone();
         let requested = Cell::new(false);
+        let controller_requested_at = Instant::now();
         let result = (|| -> Result<()> {
             let environment = environment.cast::<ICoreWebView2Environment10>()?;
             unsafe {
@@ -1341,6 +1356,14 @@ impl Shell {
                     &options,
                     &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                         move |status, controller| {
+                            crate::diagnostics::write(
+                                "webview",
+                                &format!(
+                                    "profile wipe: cleanup controller ready after {} ms (ok={})",
+                                    controller_requested_at.elapsed().as_millis(),
+                                    status.is_ok()
+                                ),
+                            );
                             if let Some(shell) = weak.upgrade() {
                                 shell.complete_profile_cleanup_request(
                                     &slot_cb, status, controller, deadline, clear_only,

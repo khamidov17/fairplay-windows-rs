@@ -162,6 +162,7 @@ pub struct Deletion {
     close_confirmed: Cell<bool>,
     deletion_acknowledged: Cell<bool>,
     deadline: Instant,
+    started: Instant,
 }
 
 impl Deletion {
@@ -242,6 +243,7 @@ impl Deletion {
             close_confirmed: Cell::new(false),
             deletion_acknowledged: Cell::new(false),
             deadline,
+            started: Instant::now(),
         });
         if deletion.poll() {
             return deletion;
@@ -294,6 +296,19 @@ impl Deletion {
             profile.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(
                 move |result| {
                     if let Some(deletion) = weak.upgrade() {
+                        crate::diagnostics::write(
+                            "webview",
+                            &format!(
+                                "profile data clear answered after {} ms (clear_only={}, ok={}, budget left {} ms)",
+                                deletion.started.elapsed().as_millis(),
+                                deletion.clear_only,
+                                result.is_ok(),
+                                deletion
+                                    .deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .as_millis()
+                            ),
+                        );
                         if let Err(error) = &result {
                             crate::diagnostics::write(
                                 "webview",
@@ -482,7 +497,8 @@ impl Deletion {
 
     pub(crate) fn diagnostic_state(&self) -> String {
         format!(
-            "result={:?},clear_only={},clear_accepted={},clear_acknowledged={:?},delete_requested={},accepted={},acknowledged={},closed={},expired={}",
+            "since_start_ms={},result={:?},clear_only={},clear_accepted={},clear_acknowledged={:?},delete_requested={},accepted={},acknowledged={},closed={},expired={}",
+            self.started.elapsed().as_millis(),
             self.result.get(),
             self.clear_only,
             self.clear_accepted.get(),
@@ -583,6 +599,7 @@ mod tests {
                 } else {
                     Instant::now() + Duration::from_secs(10)
                 },
+                started: Instant::now(),
             };
             deletion.complete_clear(cleared);
             deletion.complete_clear(true);
@@ -630,6 +647,7 @@ mod tests {
                 close_confirmed: Cell::new(false),
                 deletion_acknowledged: Cell::new(false),
                 deadline: Instant::now() + Duration::from_secs(10),
+                started: Instant::now(),
             });
             let weak = Rc::downgrade(&deletion);
             *deletion.close_controller.borrow_mut() = Some(Box::new(move || {
@@ -707,6 +725,7 @@ mod tests {
                 close_confirmed: Cell::new(false),
                 deletion_acknowledged: Cell::new(false),
                 deadline: Instant::now() + Duration::from_secs(10),
+                started: Instant::now(),
             };
             if synchronous {
                 deletion.complete_clear(cleared);
@@ -784,6 +803,7 @@ mod tests {
                 close_confirmed: Cell::new(false),
                 deletion_acknowledged: Cell::new(false),
                 deadline,
+                started: Instant::now(),
             });
             *slot.borrow_mut() = Rc::downgrade(&deletion);
             deletion.complete_clear(true);
@@ -971,6 +991,7 @@ mod tests {
             close_confirmed: Cell::new(true),
             deletion_acknowledged: Cell::new(false),
             deadline: Instant::now(),
+            started: Instant::now(),
         };
         deletion.acknowledge();
         assert!(!deletion.finished());
@@ -1020,6 +1041,7 @@ mod tests {
                 close_confirmed: Cell::new(true),
                 deletion_acknowledged: Cell::new(false),
                 deadline: Instant::now(),
+                started: Instant::now(),
             };
             if requested {
                 deletion.acknowledge();
@@ -1077,6 +1099,7 @@ mod tests {
                 close_confirmed: Cell::new(false),
                 deletion_acknowledged: Cell::new(false),
                 deadline: Instant::now() + Duration::from_secs(if acknowledged { 10 } else { 1 }),
+                started: Instant::now(),
             };
             deletion.request_delete_with(|| {
                 if synchronous {
@@ -1141,6 +1164,7 @@ mod tests {
             close_confirmed: Cell::new(true),
             deletion_acknowledged: Cell::new(false),
             deadline: Instant::now() + Duration::from_secs(10),
+            started: Instant::now(),
         };
         deletion.acknowledge();
         assert!(deletion.finished());
@@ -1187,6 +1211,7 @@ mod tests {
             close_confirmed: Cell::new(true),
             deletion_acknowledged: Cell::new(false),
             deadline: Instant::now() + Duration::from_secs(10),
+            started: Instant::now(),
         };
         deletion.acknowledge();
         assert!(deletion.finished());
@@ -1231,6 +1256,7 @@ mod tests {
                 close_confirmed: Cell::new(false),
                 deletion_acknowledged: Cell::new(false),
                 deadline: Instant::now() + Duration::from_secs(10),
+                started: Instant::now(),
             });
             deletion.acknowledge();
             assert_eq!(ledger.names(), [NAME]);
@@ -1291,6 +1317,7 @@ mod tests {
             close_confirmed: Cell::new(false),
             deletion_acknowledged: Cell::new(false),
             deadline: Instant::now(),
+            started: Instant::now(),
         };
         deletion.acknowledge();
         assert_eq!(closed.get(), 1);
@@ -1331,6 +1358,7 @@ mod tests {
             close_confirmed: Cell::new(true),
             deletion_acknowledged: Cell::new(false),
             deadline: Instant::now(),
+            started: Instant::now(),
         };
         assert!(deletion.poll());
         assert!(deletion.poll());

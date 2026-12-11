@@ -181,6 +181,8 @@ fn screen_selftest_renders_real_webview_on_hidden_desktop_and_cleans_its_profile
         .cloned()
         .collect::<Vec<_>>()
         .join("\n");
+    // Always show the child's diagnostics, so the timing lines of a passing run are visible in the CI log too.
+    eprintln!("screen-check diagnostics (ok={ok}):\n{evidence}");
     assert!(ok, "{detail}\n{evidence}");
     assert!(
         screen_check_completed_after(&lines, &marker),
