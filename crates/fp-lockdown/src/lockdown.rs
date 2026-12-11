@@ -249,6 +249,8 @@ struct CheckState {
     summary: String,
     blocking: Option<String>,
     last_synthetic: u64,
+    /// Development builds only: what the process guard last classified as not kept (see `run_checks`).
+    last_candidates: String,
 }
 
 /// State the worker threads share.
@@ -1225,7 +1227,29 @@ impl Shared {
         let input_desktop_ours = self.ports.probe.input_desktop_is_ours();
 
         let guard = self.processes_lock().clone();
-        let finding = guard.map(|g| g.sweep(false, false)).unwrap_or_default();
+        let finding = guard
+            .as_ref()
+            .map(|g| g.sweep(false, false))
+            .unwrap_or_default();
+        if self.cfg.allow_vm_for_dev
+            && let Some(g) = guard.as_ref()
+        {
+            // Development builds only: say in the diagnostic log what the guard sees, so an app it does not act
+            // on is explained (name, policy action, whether it is in this session).
+            let mut seen: Vec<String> = g
+                .scan(&self.teacher.current())
+                .iter()
+                .filter(|e| e.action != fp_core::process_consent::AppAction::Keep)
+                .map(|e| format!("{}:{:?}:own_session={}", e.name, e.action, e.own_session))
+                .collect();
+            seen.sort();
+            let text = seen.join(", ");
+            let mut state = self.state();
+            if state.last_candidates != text {
+                self.log("lock", &format!("guard sees: [{text}]"));
+                state.last_candidates = text;
+            }
+        }
         self.next_wake_ms
             .store(finding.next_wake_ms.unwrap_or(0), Ordering::SeqCst);
 

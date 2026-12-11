@@ -1870,6 +1870,9 @@ impl Shell {
         native_relock: bool,
     ) -> std::result::Result<(), String> {
         let surface = Arc::new(crate::surface::NativeSurface::new(self.hwnd));
+        if config.is_dev() {
+            crate::surface::spawn_ui_probe(self.hwnd.0 as isize);
+        }
         let poster = fp_app::host::Poster::new();
         let ports = fp_app::win::platform(&config, surface.clone(), poster.clone())
             .map_err(|error| error.to_string())?;
@@ -3471,11 +3474,15 @@ impl Shell {
     }
 
     fn on_tick(self: &Rc<Self>) {
+        crate::surface::stage(1);
         crate::asset_server::poll();
+        crate::surface::stage(2);
         self.poll_profile_deletions();
         if self.stopping.get() {
+            crate::surface::stage(0);
             return;
         }
+        crate::surface::stage(3);
         let queued: Vec<String> = {
             let mut q = self.links.lock().unwrap_or_else(|e| e.into_inner());
             q.drain(..).collect()
@@ -3485,6 +3492,7 @@ impl Shell {
                 self.ask(|b| b.fairplay_link(&target));
             }
         }
+        crate::surface::stage(4);
         if let Some(browser) = self.native_browser.borrow().as_ref() {
             for request in browser.take() {
                 let host = self.brain.borrow().application();
@@ -3504,7 +3512,9 @@ impl Shell {
                 }
             }
         }
+        crate::surface::stage(5);
         self.ask(|b| b.tick());
+        crate::surface::stage(6);
         let expired: Vec<_> = self
             .pending_popups
             .borrow()
@@ -3519,6 +3529,7 @@ impl Shell {
                 reason: "popup creation timed out".into(),
             });
         }
+        crate::surface::stage(7);
         if self.brain.borrow().application().is_some() {
             let mut processes = std::collections::BTreeSet::new();
             let mut environments: Vec<_> = self.env.borrow().clone().into_iter().collect();
@@ -3550,6 +3561,7 @@ impl Shell {
                     }
                 }
             }
+            crate::surface::stage(8);
             for window in crate::browser_windows::observe(&processes) {
                 self.application_event(fp_app::api::Event::BrowserWindow {
                     handle: window.handle,
@@ -3572,6 +3584,7 @@ impl Shell {
                 self.set_overlay(&view, next);
             }
         }
+        crate::surface::stage(9);
         let now = Instant::now();
         let mut redraw = false;
         for view in self.views() {
@@ -3596,6 +3609,7 @@ impl Shell {
         if redraw {
             self.layout();
         }
+        crate::surface::stage(0);
     }
 
     fn on_close_request(self: &Rc<Self>) {
