@@ -117,7 +117,9 @@ if ($Mode -eq "report") {
 }
 
 if ($env:GITHUB_ACTIONS -ne "true" -or $env:RUNNER_OS -ne "Windows") { throw "Restricted to disposable GitHub Windows runners." }
-foreach ($path in @($root, $data)) { if (Test-Path -LiteralPath $path) { throw "Refusing to overwrite an existing installation: $path" } }
+if (Test-Path -LiteralPath $root) { throw "Refusing to overwrite an existing installation: $root" }
+# Earlier steps of the same disposable job leave app data behind; a first screen is measured from a clean profile.
+if (Test-Path -LiteralPath $data) { Remove-Item -LiteralPath $data -Recurse -Force }
 if (-not $Setup) { throw "-Setup is required." }
 $setupPath = (Resolve-Path -LiteralPath $Setup).Path
 if ($Mode -eq "csharp") {
