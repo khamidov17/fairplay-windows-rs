@@ -3726,6 +3726,13 @@ impl Shell {
                 self.on_address();
                 Some(LRESULT(0))
             }
+            crate::surface::WM_LOCK_SURFACE => {
+                let surface = self.application_surface.borrow().clone();
+                if let Some(surface) = surface {
+                    surface.apply(wparam.0 != 0);
+                }
+                Some(LRESULT(0))
+            }
             WM_ADDRESS_CANCEL => {
                 if let Some(view) = self.site_view()
                     && let Some(p) = view.active_pane()

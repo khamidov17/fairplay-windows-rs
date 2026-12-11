@@ -72,8 +72,12 @@ pub fn spawn_ui_probe(hwnd: isize) {
         });
 }
 
+/// Posted to the main window: apply (wparam 1) or undo (wparam 0) the locked window mode on the UI thread.
+pub const WM_LOCK_SURFACE: u32 = WM_APP + 60;
+
 pub struct NativeSurface {
     hwnd: isize,
+    locked_flag: std::sync::atomic::AtomicBool,
     saved: Mutex<Option<(isize, WINDOWPLACEMENT)>>,
     blocking: Mutex<Option<String>>,
 }
@@ -82,6 +86,7 @@ impl NativeSurface {
     pub fn new(hwnd: HWND) -> Self {
         Self {
             hwnd: hwnd.0 as isize,
+            locked_flag: std::sync::atomic::AtomicBool::new(false),
             saved: Mutex::new(None),
             blocking: Mutex::new(None),
         }
@@ -95,10 +100,28 @@ impl NativeSurface {
     }
 
     pub fn locked(&self) -> bool {
-        self.saved
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        self.locked_flag.load(Ordering::SeqCst)
+    }
+
+    /// Runs on the UI thread when [`WM_LOCK_SURFACE`] arrives.
+    pub fn apply(&self, enter: bool) {
+        if enter {
+            self.apply_enter();
+        } else {
+            self.apply_exit();
+        }
+    }
+
+    fn post(&self, enter: bool) {
+        self.locked_flag.store(enter, Ordering::SeqCst);
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(self.hwnd as *mut _)),
+                WM_LOCK_SURFACE,
+                WPARAM(enter as usize),
+                LPARAM(0),
+            );
+        }
     }
 }
 
@@ -107,7 +130,28 @@ impl LockSurface for NativeSurface {
         self.hwnd
     }
 
+    /// Posts to the UI thread and returns: the lock calls this while the application thread holds the
+    /// application mutex, and the UI thread may be waiting for that mutex (page callbacks), so a window
+    /// call that waits for the UI thread here deadlocks both.
     fn enter_locked_mode(&self) {
+        self.post(true);
+    }
+
+    fn exit_locked_mode(&self) {
+        self.post(false);
+    }
+
+    fn show_blocking(&self, reason: &str, _can_close: bool) {
+        *self.blocking.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.into());
+    }
+
+    fn hide_blocking(&self) {
+        *self.blocking.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl NativeSurface {
+    fn apply_enter(&self) {
         let hwnd = HWND(self.hwnd as *mut _);
         let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
@@ -138,7 +182,7 @@ impl LockSurface for NativeSurface {
         }
     }
 
-    fn exit_locked_mode(&self) {
+    fn apply_exit(&self) {
         let hwnd = HWND(self.hwnd as *mut _);
         let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((style, placement)) = saved.take() {
@@ -156,13 +200,5 @@ impl LockSurface for NativeSurface {
                 );
             }
         }
-    }
-
-    fn show_blocking(&self, reason: &str, _can_close: bool) {
-        *self.blocking.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.into());
-    }
-
-    fn hide_blocking(&self) {
-        *self.blocking.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
