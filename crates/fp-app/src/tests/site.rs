@@ -276,6 +276,40 @@ fn a_challenged_response_ends_the_loading_bar() {
 }
 
 #[test]
+fn after_the_lock_the_site_browser_shows_its_page_again_or_the_start_page_when_it_has_none() {
+    let mut rig = started();
+    typed(&mut rig, "school.test/quiz");
+    let view = site_view(&rig);
+    rig.send(Event::SourceChanged {
+        view,
+        url: "https://school.test/quiz".into(),
+    });
+    rig.take();
+    rig.app.site_park_for_lock();
+    rig.pump();
+    assert!(rig.saw(|c| matches!(c, UiCommand::ParkView { view: v, resume: true } if *v == view)));
+    rig.take();
+    rig.app
+        .site_show_after_lock(Some("The exam has ended.".into()));
+    rig.pump();
+    assert!(rig.saw(|c| matches!(c, UiCommand::ShowView { view: v } if *v == view)));
+    assert!(!rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })));
+
+    // No page was ever committed: the start page.
+    let mut rig = started();
+    typed(&mut rig, "school.test/quiz");
+    let view = site_view(&rig);
+    rig.take();
+    rig.app.site_park_for_lock();
+    rig.pump();
+    assert!(rig.saw(|c| matches!(c, UiCommand::ParkView { view: v, resume: false } if *v == view)));
+    rig.take();
+    rig.app.site_show_after_lock(None);
+    rig.pump();
+    assert!(rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })));
+}
+
+#[test]
 fn a_challenge_for_another_origin_is_refused_and_nothing_starts() {
     let mut rig = started();
     typed(&mut rig, "school.test/quiz");
@@ -321,7 +355,7 @@ fn a_parked_browser_is_wiped_after_fifteen_minutes() {
     let view = site_view(&rig);
     rig.take();
     rig.send(Event::Toolbar(ToolbarAction::Home));
-    assert!(rig.saw(|c| matches!(c, UiCommand::ParkView { view: v } if *v == view)));
+    assert!(rig.saw(|c| matches!(c, UiCommand::ParkView { view: v, .. } if *v == view)));
     assert!(rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })));
     rig.take();
     rig.advance(Duration::from_secs(60), 14);

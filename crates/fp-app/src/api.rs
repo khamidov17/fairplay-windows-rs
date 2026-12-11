@@ -405,6 +405,8 @@ pub enum UiCommand {
     /// Keep the view alive but blank and hidden (the parked unlocked browser).
     ParkView {
         view: ViewId,
+        /// Show the page it had again when the view is shown (parked for an exam lock).
+        resume: bool,
     },
     CoverView {
         view: ViewId,

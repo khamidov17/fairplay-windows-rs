@@ -148,6 +148,8 @@ pub struct Pane {
     challenge_gate: RefCell<Option<crate::challenge_gate::ChallengeGate>>,
     /// Failed completions still owed to navigations the gate cancelled (not page errors).
     cancelled_completions: Cell<u32>,
+    /// The page the pane showed when it was parked for an exam lock; shown again on unpark.
+    resume_url: RefCell<Option<String>>,
     #[cfg(test)]
     gate_log: RefCell<Vec<GateEvent>>,
 }
@@ -292,6 +294,7 @@ impl Pane {
                 gated: spec.challenge_gate,
                 challenge_gate: RefCell::new(None),
                 cancelled_completions: Cell::new(0),
+                resume_url: RefCell::new(None),
                 #[cfg(test)]
                 gate_log: RefCell::new(Vec::new()),
             });
@@ -1720,7 +1723,22 @@ impl Pane {
     }
 
     pub fn park(&self) -> Result<()> {
+        self.park_resuming(false)
+    }
+
+    /// Parks the pane. With `resume`, the http(s) page it shows is remembered and shown again on
+    /// unpark (the unlocked browser while an exam lock is up). A cancelled challenged navigation never
+    /// changed the document, so the remembered page is never the challenged one.
+    pub fn park_resuming(&self, resume: bool) -> Result<()> {
         let (controller, webview) = self.pair()?;
+        if !self.parked.get() {
+            *self.resume_url.borrow_mut() = if resume {
+                source_of(&webview)
+                    .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+            } else {
+                None
+            };
+        }
         let generation = self
             .navigation_generation
             .get()
@@ -1741,6 +1759,17 @@ impl Pane {
         let (controller, webview) = self.pair()?;
         crate::parking::native::resume(&controller, &webview)?;
         self.parked.set(false);
+        let resume = self.resume_url.borrow_mut().take();
+        if let Some(url) = resume {
+            if self.blank_pending.get() || self.blank_id.get() != 0 {
+                // The blank page is still loading: a plain navigation is the only safe way back.
+                self.navigate(&url)?;
+            } else {
+                // Replace the blank entry so the return adds no history entry.
+                let script = format!("location.replace({})", serde_json::Value::String(url));
+                self.eval(&script, Box::new(|_| {}));
+            }
+        }
         Ok(())
     }
 

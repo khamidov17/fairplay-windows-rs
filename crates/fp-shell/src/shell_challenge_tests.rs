@@ -409,14 +409,19 @@ fn native_challenge_gate_cancels_challenged_pages_and_passes_everything_else() {
         &site.at("/challenge"),
         |site| site.pane.navigate(&site.at("/challenge")).unwrap(),
     );
-    pane.park().unwrap();
+    pane.park_resuming(true).unwrap();
     pump_until("parked blank", || {
         pane.core().is_some_and(|core| {
             let mut source = windows::core::PWSTR::null();
             unsafe { core.Source(&mut source).is_ok() && take_pwstr(source) == "about:blank" }
         })
     });
+    settle("blank page finishes", 500);
     pane.unpark().unwrap();
+    pump_until("the page from before the lock returns", || {
+        source(&pane) == site.at("/prior")
+    });
+    assert_eq!(evaluate(&pane, "location.pathname"), "/prior");
     site.mark("/prior");
     site.challenged(
         "challenge after the unlock",

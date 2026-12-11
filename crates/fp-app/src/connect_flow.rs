@@ -713,11 +713,11 @@ impl App {
                     app.connect.scope = None;
                     app.connect.covering = false;
                     crate::site::StateLeaveMarker(app.p.state.clone()).clear();
-                    app.site_show_start(Some(text.into()));
+                    app.site_show_after_lock(Some(text.into()));
                 }
             });
         } else {
-            self.site_show_start(Some(text.into()));
+            self.site_show_after_lock(Some(text.into()));
         }
         self.connect_replay_pending();
     }

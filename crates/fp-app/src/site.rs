@@ -116,6 +116,10 @@ pub(crate) struct SiteState {
     /// that page is never recorded as a visit (C# `_examPageInFlight`). Cleared by the next
     /// navigation start (a redirect hop starts one too).
     challenged_page: bool,
+    /// The site view showed an http(s) page (a source change was seen) since it was last discarded.
+    resume_page: bool,
+    /// The view was parked for an exam lock and asked to show its page again.
+    lock_parked: bool,
     /// Test builds record the exams the site browser handed to the Connect flow.
     #[cfg(test)]
     pub(crate) begun: Vec<(String, String)>,
@@ -135,6 +139,8 @@ impl SiteState {
             connected: None,
             park_timer: None,
             challenged_page: false,
+            resume_page: false,
+            lock_parked: false,
             #[cfg(test)]
             begun: Vec::new(),
         }
@@ -209,6 +215,9 @@ impl App {
                 }
             }
             Event::SourceChanged { view, url } if self.site.mine(*view) => {
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    self.site.resume_page = true;
+                }
                 self.site.address = Some(short_address(url));
                 if let Ok(parsed) = Url::parse(url) {
                     let now = self.site_now();
@@ -526,7 +535,10 @@ impl App {
     /// Home: the view stays alive but blank and hidden for 15 minutes.
     fn site_park(&mut self) {
         if let Some(view) = self.site.view {
-            self.emit(UiCommand::ParkView { view });
+            self.emit(UiCommand::ParkView {
+                view,
+                resume: false,
+            });
             if let Some(timer) = self.site.park_timer.take() {
                 self.cancel(timer);
             }
@@ -554,6 +566,8 @@ impl App {
         if let Some(view) = self.site.view.take() {
             self.close_view(view, true);
         }
+        self.site.resume_page = false;
+        self.site.lock_parked = false;
         self.site.bar.reset();
         self.site.connected = None;
         self.site.address = None;
@@ -568,7 +582,32 @@ impl App {
             if let Some(timer) = self.site.park_timer.take() {
                 self.cancel(timer);
             }
-            self.emit(UiCommand::ParkView { view });
+            // 2026-12-11: the page the student was on comes back after the unlock (Mac parity).
+            self.site.lock_parked = self.site.resume_page && self.site.screen == Screen::Site;
+            self.emit(UiCommand::ParkView {
+                view,
+                resume: self.site.lock_parked,
+            });
+        }
+    }
+
+    /// The exam lock ended: the site browser shows the page it was parked on; with none, the start page.
+    pub(crate) fn site_show_after_lock(&mut self, notice: Option<String>) {
+        let resumable = std::mem::take(&mut self.site.lock_parked);
+        let view = self
+            .site
+            .view
+            .filter(|_| resumable && !self.site.coord.is_parked());
+        let Some(view) = view else {
+            self.site_show_start(notice);
+            return;
+        };
+        self.site.screen = Screen::Site;
+        self.site.bar.reset();
+        self.emit(UiCommand::ShowView { view });
+        self.site_refresh_toolbar();
+        if let Some(text) = notice {
+            self.notice(text, false);
         }
     }
 

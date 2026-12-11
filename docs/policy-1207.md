@@ -62,6 +62,9 @@ Mac `SiteBrowser.swift` cancels a final main-frame HTTP(S) document response tha
   route is not used on a gated pane, so the challenge has one source.
 - Cancel at the "close these apps" question leaves the site page as it was (the message bar is cleared), as C# does.
 
-Not changed: lock-time parking still blanks the site pane (`about:blank`), so after the unlock the browser shows the
-parked-and-reused (blank) browser or the start page per the existing Home rules, not the page that was open before
-the challenge; the Mac keeps the page because it is not parked there.
+Lock-time parking (coordinator decision of 2026-12-11, Mac parity): the site pane is still parked (hidden, blank,
+nothing running) while the lock is up, but it remembers the http(s) page it showed (`Pane::park_resuming`; a
+cancelled challenged navigation never changed the document, so this is never the challenged URL). When the exam ends
+the app shows the site view again (`site_show_after_lock`) and the pane returns to that page with
+`location.replace`, so the return adds no history entry (a plain navigation is used only if the blank page is still
+loading). With no prior page the start page is shown. Home's park is unchanged and remembers nothing.
