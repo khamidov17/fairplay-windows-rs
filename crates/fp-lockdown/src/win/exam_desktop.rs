@@ -737,6 +737,18 @@ pub fn run_host(config: &HostConfig) -> HostOutcome {
 
     match wait_any(ready.raw(), child.handle.raw(), logic::READY_TIMEOUT) {
         Some(0) => {}
+        Some(1) if exit_code_of(child.handle.raw()) == 0 => {
+            // The app was closed normally before its first page (the student quit while it started): that is
+            // the end, not a failed start. Falling back would open a second app on the normal desktop that
+            // nobody asked for and that outlives the quit.
+            log(
+                "app closed normally before its first page; not falling back to the normal desktop",
+            );
+            return HostOutcome {
+                result: HostResult::Finished,
+                exit_code: 0,
+            };
+        }
         other => {
             let why = if other == Some(1) {
                 format!(

@@ -1239,14 +1239,17 @@ impl Shared {
             let mut seen: Vec<String> = g
                 .scan(&self.teacher.current())
                 .iter()
-                .filter(|e| e.action != fp_core::process_consent::AppAction::Keep)
                 .map(|e| format!("{}:{:?}:own_session={}", e.name, e.action, e.own_session))
                 .collect();
             seen.sort();
+            seen.dedup();
             let text = seen.join(", ");
             let mut state = self.state();
             if state.last_candidates != text {
-                self.log("lock", &format!("guard sees: [{text}]"));
+                self.log(
+                    "lock",
+                    &format!("guard sees {} processes: [{text}]", seen.len()),
+                );
                 state.last_candidates = text;
             }
         }
