@@ -299,6 +299,80 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
+    /// A standard (non-elevated-privilege) caller: the runner is an administrator whose token has
+    /// SeDebugPrivilege, and that privilege bypasses every process DACL by design. A real student
+    /// (or malware running as the student) never has it, so the probe runs on this thread under a
+    /// copy of the token with every privilege except SeChangeNotify removed.
+    struct StandardToken;
+    impl StandardToken {
+        fn enter() -> Self {
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::Security::{
+                CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx,
+                SecurityImpersonation, TOKEN_DUPLICATE, TOKEN_QUERY, TokenImpersonation,
+            };
+            use windows_sys::Win32::System::Threading::{OpenProcessToken, SetThreadToken};
+            unsafe {
+                let mut token: HANDLE = null_mut();
+                assert_ne!(
+                    OpenProcessToken(
+                        GetCurrentProcess(),
+                        TOKEN_DUPLICATE | TOKEN_QUERY,
+                        &mut token
+                    ),
+                    0,
+                    "OpenProcessToken {}",
+                    GetLastError()
+                );
+                let mut restricted: HANDLE = null_mut();
+                assert_ne!(
+                    CreateRestrictedToken(
+                        token,
+                        DISABLE_MAX_PRIVILEGE,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        &mut restricted,
+                    ),
+                    0,
+                    "CreateRestrictedToken {}",
+                    GetLastError()
+                );
+                let mut impersonation: HANDLE = null_mut();
+                assert_ne!(
+                    DuplicateTokenEx(
+                        restricted,
+                        0xF01FF,
+                        std::ptr::null(),
+                        SecurityImpersonation,
+                        TokenImpersonation,
+                        &mut impersonation,
+                    ),
+                    0,
+                    "DuplicateTokenEx {}",
+                    GetLastError()
+                );
+                assert_ne!(
+                    SetThreadToken(std::ptr::null(), impersonation),
+                    0,
+                    "SetThreadToken {}",
+                    GetLastError()
+                );
+            }
+            StandardToken
+        }
+    }
+    impl Drop for StandardToken {
+        fn drop(&mut self) {
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadToken(std::ptr::null(), null_mut());
+            }
+        }
+    }
+
     #[test]
     fn a_same_user_process_cannot_read_write_inject_duplicate_or_terminate_but_can_still_watch() {
         use std::io::{BufRead, BufReader};
@@ -348,6 +422,8 @@ mod tests {
         );
         assert_eq!(self_read.unwrap(), "true");
         let pid = child.0.id();
+        let diagnostics_text = diagnostics(pid);
+        let _standard = StandardToken::enter();
         for (name, right) in [
             ("VM_READ", PROCESS_VM_READ),
             ("VM_WRITE", PROCESS_VM_WRITE),
@@ -362,8 +438,7 @@ mod tests {
             let handle = unsafe { OpenProcess(right, 0, pid) };
             assert!(
                 handle.is_null(),
-                "{name} must be refused for a same-user process\n{}",
-                diagnostics(pid)
+                "{name} must be refused for a same-user process\n{diagnostics_text}"
             );
             assert_eq!(unsafe { GetLastError() }, 5, "{name}: access denied");
         }
