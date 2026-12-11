@@ -28,14 +28,14 @@ These rules go beyond the C# app on purpose (owner-approved after an independent
 
 ## 4. Kill = lock first (watchdog)
 
-With the restart armed (Native or Managed), when the app dies during an exam the watchdog:
+With the native restart armed, when the app dies during an exam the watchdog:
 
 1. persists the crash report (lease only, nothing restored),
 2. relaunches the app first (`--relock` for Native, as before) with a one-time confirmation token,
 3. waits at most 20 s for the relaunched app to confirm that it holds the lock (`fp_windows::relock_confirm`, named event, signalled from `fp-app` after `lock_with_generation` succeeds); on confirmation it exits with code 14 and does NOT recover physically (the new app owns the lock and its own recovery),
 4. if there is no confirmation (app died, or timeout), it ends the unconfirmed child, restores the PC exactly as before, relaunches again and reports. A PC is never left locked waiting.
 
-Not armed or released: unchanged (restore as today). Site mode: unchanged recovery path.
+Managed (Connect) restart: unchanged (restore first, then relaunch). A managed app comes back unlocked and locks again only when the student re-enters the exam through the server, so it can never confirm; waiting for it cost a 20 s wait and then the end of the app that had just come back (end-to-end exam, run 48838077286). Not armed or released: unchanged (restore as today). Site mode: unchanged recovery path.
 
 ## 5. Process hardening (`fp_windows::process_hardening`, applied first thing in `fp_shell::prod::run`)
 
@@ -47,3 +47,8 @@ Not armed or released: unchanged (restore as today). Site mode: unchanged recove
 ## Tests
 
 Host: `process_trust`, `process_policy`, `process_guard`, `hider`, lockdown hook cover, watchdog exit-code tests. Native (Windows CI): real System32 svchost kept / renamed copy not kept, our own tree trusted by PID + creation time, injected keys dropped and hook recovery, same-user `OpenProcess` with VM_READ/WRITE/OPERATION, CREATE_THREAD, TERMINATE, DUP_HANDLE refused while query+wait work, relaunch confirmed (exit 14) and unconfirmed (exit 10) watchdog scenarios, production smoke (app + WebView2 still work while hardened).
+
+## Fixes after the merge with the end-to-end exam (2026-12-12)
+
+* The API transport shared its socket with the aborting thread through `TcpStream::try_clone`. Winsock duplicates a socket by opening the process with `PROCESS_DUP_HANDLE`, which the protected DACL refuses, so every native request failed ("FairPlay could not be reached"). One `Arc<TcpStream>` is shared instead; `process_hardening` tests run the real API client in a fully hardened process. Do not use `try_clone` on sockets in a hardened process (`fp-update`'s download transport still does).
+* The command line of the app is unreadable by other processes (no VM_READ), so the end-to-end test tells the exam-desktop app by its window, and asks its administrator side to end processes (a standard user cannot terminate the app, by design).

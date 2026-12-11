@@ -88,6 +88,13 @@ fn lock_first_exit(report_failed: bool, delivered: bool) -> u8 {
     if report_failed || !delivered { 13 } else { 14 }
 }
 
+/// Lock-first recovery waits for the relaunched app to confirm its lock, so it applies only where that app can
+/// lock by itself at start: the native app. A managed app comes back unlocked and can never confirm.
+#[cfg(any(windows, test))]
+fn lock_first(native_restart: bool) -> bool {
+    native_restart
+}
+
 #[cfg(any(windows, test))]
 fn direct_crash_delivery(restart_requested: bool, launch_succeeded: bool) -> bool {
     !restart_requested || !launch_succeeded
@@ -171,9 +178,14 @@ fn run_windows(arguments: Arguments) -> std::io::Result<u8> {
                 let mut report_failed = false;
                 let mut pending_report = None;
                 let mut report_done = false;
-                // Lock first: with the restart armed, the app comes back to a locked screen BEFORE
+                // Lock first: with the native restart armed, the app comes back to a locked screen BEFORE
                 // anything is restored. Only its confirmation lets physical recovery be skipped.
-                if monitor.restart_armed() {
+                // Only the native app can lock on its own at start (`--relock`). A managed (Connect) app comes
+                // back unlocked and takes its lock again only when the student re-enters the exam through the
+                // server, so it can never confirm: waiting for it cost every managed crash a 20 s wait and then
+                // the end of the app that had just come back (seen in the end-to-end exam, run 48838077286).
+                // Managed keeps the ordinary path: restore first, then relaunch.
+                if lock_first(monitor.native_restart()) {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .ok()
@@ -311,6 +323,12 @@ mod tests {
                 assert_eq!(code, if report_failed || !delivered { 13 } else { 10 });
             }
         }
+    }
+
+    #[test]
+    fn only_the_native_app_is_waited_for_because_a_managed_app_comes_back_unlocked() {
+        assert!(lock_first(true));
+        assert!(!lock_first(false));
     }
 
     #[test]

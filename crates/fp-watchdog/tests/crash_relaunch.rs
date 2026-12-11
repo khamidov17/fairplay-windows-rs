@@ -98,9 +98,7 @@ mod windows_test {
         }
         let restart = match mode {
             "site" => Some(RestartMode::Site),
-            "managed" | "managed-confirm" | "managed-tamper" | "managed-disarmed" => {
-                Some(RestartMode::Managed)
-            }
+            "managed" | "managed-tamper" | "managed-disarmed" => Some(RestartMode::Managed),
             "native" | "native-confirm" | "disarmed" => Some(RestartMode::Native),
             "prelock" => None,
             _ => panic!("unknown test mode"),
@@ -237,12 +235,12 @@ mod windows_test {
         assert_eq!(
             snapshot.pending(),
             match mode {
-                "managed" | "managed-confirm" => 1,
+                "managed" => 1,
                 "managed-tamper" => 2,
                 _ => 0,
             }
         );
-        if matches!(mode, "managed" | "managed-confirm" | "managed-tamper") {
+        if matches!(mode, "managed" | "managed-tamper") {
             let decoded: serde_json::Value =
                 serde_json::from_slice(&snapshot.encode().unwrap()).unwrap();
             let events = decoded["entries"].as_array().unwrap();
@@ -270,7 +268,6 @@ mod windows_test {
             "native",
             "native-confirm",
             "managed",
-            "managed-confirm",
             "disarmed",
             "managed-tamper",
             "managed-disarmed",
