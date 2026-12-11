@@ -159,7 +159,11 @@ impl App {
             return;
         }
         if !self.p.lock.status().restore_pending {
-            let _ = self.p.helper.release(&ReleaseAuthority::new(reason));
+            let released = self.p.helper.release(&ReleaseAuthority::new(reason));
+            self.log(
+                "lock",
+                format!("safety helper release: ok={}", released.is_ok()),
+            );
         }
         self.lockctl.owner = None;
         if self.p.lock.status().restore_pending {

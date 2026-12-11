@@ -99,7 +99,24 @@ impl App {
                     }
                     handle(self, &event);
                 }
+                self.idle_close(&event);
             }
+        }
+    }
+
+    /// The window's close button (or Alt+F4) while nothing holds the student in: no lock, no exam, no start in
+    /// progress and no preview. Every flow that owns a state answers `CloseRequested` itself; when none did, the
+    /// app is idle and closing it must work (it did not: the window could never be closed).
+    fn idle_close(&mut self, event: &Event) {
+        if matches!(event, Event::CloseRequested)
+            && !self.terminal()
+            && !self.lock_held()
+            && !self.connect_busy()
+            && !self.external_active()
+            && !self.oj_active()
+            && !self.p.lock.is_previewing()
+        {
+            self.quit(0);
         }
     }
 
@@ -173,6 +190,15 @@ mod tests {
     use super::*;
     use crate::testkit::{Rig, SERVER, reply};
     use serde_json::json;
+
+    #[test]
+    fn closing_an_idle_app_quits() {
+        let mut rig = Rig::new();
+        rig.pump();
+        rig.take();
+        rig.send(Event::CloseRequested);
+        assert!(rig.saw(|command| matches!(command, UiCommand::Quit { code: 0 })));
+    }
 
     #[test]
     fn quit_is_terminal_for_page_events_jobs_timers_and_commands() {

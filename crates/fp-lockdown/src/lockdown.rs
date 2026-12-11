@@ -253,6 +253,8 @@ struct CheckState {
     summary: String,
     blocking: Option<String>,
     last_synthetic: u64,
+    /// Development builds only: what the process guard last classified as not kept (see `run_checks`).
+    last_candidates: String,
 }
 
 /// State the worker threads share.
@@ -500,6 +502,7 @@ impl Lockdown {
 
         // One-off integrity facts at lock (SEB-inspired).
         s.report_lock_facts();
+        s.log("lock", "step: lock facts reported");
 
         let teacher = s.teacher.clone();
         let guard = Arc::new(ProcessGuard::new(
@@ -514,8 +517,10 @@ impl Lockdown {
             Arc::new(move || teacher.current()),
         ));
         *s.processes_lock() = Some(guard);
+        s.log("lock", "step: process guard created");
 
         let hwnd = s.ports.surface.window_handle();
+        s.log("lock", "step: window handle read");
         let sweep_soon = Arc::new(AtomicBool::new(false));
         let foreground = {
             let ev = s.cb.on_event.clone();
@@ -532,8 +537,11 @@ impl Lockdown {
             .with_workers(s.workers.clone())
         };
         s.ports.surface.enter_locked_mode();
+        s.log("lock", "step: window in locked mode");
         s.ports.capture.exclude(hwnd);
+        s.log("lock", "step: window excluded from capture");
         foreground.bring_to_front();
+        s.log("lock", "step: window brought to front");
         control.foreground = Some(foreground);
         if let Some(foreground) = control.foreground.as_mut() {
             foreground.start();
@@ -1303,7 +1311,47 @@ impl Shared {
         let input_desktop_ours = self.ports.probe.input_desktop_is_ours();
 
         let guard = self.processes_lock().clone();
-        let finding = guard.map(|g| g.sweep(false, false)).unwrap_or_default();
+        let finding = guard
+            .as_ref()
+            .map(|g| g.sweep(false, false))
+            .unwrap_or_default();
+        if self.cfg.allow_vm_for_dev
+            && let Some(g) = guard.as_ref()
+        {
+            // Development builds only: say in the diagnostic log what the guard sees, so an app it does not act
+            // on is explained (name, policy action, whether it is in this session).
+            let mut seen: Vec<String> = g
+                .scan(&self.teacher.current())
+                .iter()
+                .filter(|e| {
+                    !fp_core::process_policy::SYSTEM_KEEP
+                        .contains(&e.name.trim_end_matches(".exe").to_lowercase().as_str())
+                })
+                .map(|e| {
+                    format!(
+                        "{}#{}:{:?}:own={}",
+                        e.name, e.pid, e.action, e.own_session as u8
+                    )
+                })
+                .collect();
+            seen.sort();
+            seen.dedup();
+            let facts = format!(
+                "windowed_pids={:?} {}",
+                self.ports.desktop.app_window_pids(),
+                self.ports.desktop.diagnose()
+            );
+            let text = format!("{} | {facts}", seen.join(", "));
+            let mut state = self.state();
+            if state.last_candidates != text {
+                self.log("lock", &format!("desktop host: {facts}"));
+                self.log(
+                    "lock",
+                    &format!("guard sees {} processes: [{text}]", seen.len()),
+                );
+                state.last_candidates = text;
+            }
+        }
         self.next_wake_ms
             .store(finding.next_wake_ms.unwrap_or(0), Ordering::SeqCst);
 
@@ -1347,6 +1395,17 @@ impl Shared {
                 self.event(
                     events::SYNTHETIC_INPUT,
                     &format!("injected input events: {synthetic}"),
+                );
+            }
+            if state.summary != outcome.summary {
+                self.log(
+                    "lock",
+                    &format!(
+                        "check: {} blocked=[{}] pending=[{}]",
+                        outcome.summary,
+                        finding.still_running.join(", "),
+                        finding.pending.join(", ")
+                    ),
                 );
             }
             state.summary = outcome.summary.clone();
