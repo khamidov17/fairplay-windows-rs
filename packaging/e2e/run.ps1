@@ -76,8 +76,25 @@ $student = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$cmd`"" -Cre
 $logFile = Join-Path $shared "student.log"
 $printed = 0
 $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+$killRequest = Join-Path $shared "kill-request.txt"
+$lastPrint = Get-Date
 while (-not $student.HasExited -and (Get-Date) -lt $deadline) {
-    Start-Sleep -Seconds 5
+    Start-Sleep -Seconds 1
+    # The app protects its own process (docs/hardening-1211.md): a standard user cannot terminate it, which is the point. The
+    # test still has to simulate a crash and clean up, so the student asks this administrator process to end named FairPlay
+    # processes (the way a crash, the system or an administrator would), one process id per line.
+    if (Test-Path -LiteralPath $killRequest) {
+        foreach ($line in @(Get-Content -LiteralPath $killRequest -ErrorAction SilentlyContinue)) {
+            $target = 0
+            if ([int]::TryParse("$line".Trim(), [ref]$target)) {
+                $victim = Get-Process -Id $target -ErrorAction SilentlyContinue
+                if ($victim -and $victim.ProcessName -imatch '^fairplay') { Stop-Process -Id $target -Force -ErrorAction SilentlyContinue }
+            }
+        }
+        Remove-Item -LiteralPath $killRequest -Force -ErrorAction SilentlyContinue
+    }
+    if (((Get-Date) - $lastPrint).TotalSeconds -lt 5) { continue }
+    $lastPrint = Get-Date
     if (Test-Path -LiteralPath $logFile) {
         $lines = @(Get-Content -LiteralPath $logFile -ErrorAction SilentlyContinue)
         if ($lines.Count -gt $printed) { $lines[$printed..($lines.Count - 1)] | ForEach-Object { Write-Host $_ }; $printed = $lines.Count }

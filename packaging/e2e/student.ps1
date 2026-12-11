@@ -119,9 +119,21 @@ function Show-Procs([string]$label) {
         Log ("  [{0}] pid={1} ppid={2} {3} {4}" -f $label, $p.ProcessId, $p.ParentProcessId, $p.Name, $line.Substring(0, [Math]::Min(150, $line.Length)))
     }
 }
+# A standard user cannot end the app (its process is protected on purpose): the administrator side of the test does it.
+function Kill-Fp($procs) {
+    $ids = @($procs | ForEach-Object { "$($_.ProcessId)" })
+    if ($ids.Count -eq 0) { return }
+    $request = Join-Path $Root "kill-request.txt"
+    Set-Content -LiteralPath $request -Value $ids -Encoding ascii
+    [void](Wait-Until { -not (Test-Path -LiteralPath $request) } 30)
+}
 function Fp-Only { @(Get-FpProcs | Where-Object { $_.Name -imatch '^fairplay' }) }
-function Host-Proc { @(Fp-Only | Where-Object { $_.Name -imatch '^FairPlay\.Shell' -and $_.CommandLine -notmatch '--exam-desktop' }) }
-function Child-Proc { @(Fp-Only | Where-Object { $_.Name -imatch '^FairPlay\.Shell' -and $_.CommandLine -match '--exam-desktop' }) }
+# The app's process DACL (docs/hardening-1211.md) refuses other processes the right to read its memory, so Windows can no
+# longer show its command line to anyone: the exam-desktop app is told apart by what it owns, a window on the exam desktop.
+function Shell-Procs { @(Fp-Only | Where-Object { $_.Name -imatch '^FairPlay\.Shell' }) }
+function Exam-Desktop-Pids { @([FpProbe]::WindowsOn("FairPlayExam") | ForEach-Object { $f = $_.Split("|"); if ($f.Count -ge 4) { $f[3] } } | Sort-Object -Unique) }
+function Host-Proc { $exam = Exam-Desktop-Pids; @(Shell-Procs | Where-Object { $exam -notcontains "$($_.ProcessId)" }) }
+function Child-Proc { $exam = Exam-Desktop-Pids; @(Shell-Procs | Where-Object { $exam -contains "$($_.ProcessId)" }) }
 function Watchdog-Proc { @(Fp-Only | Where-Object { $_.Name -imatch 'watchdog' }) }
 
 # BitBlt (and PrintWindow PW_RENDERFULLCONTENT, tried on run 48743770172) both return a flat fill for the GPU-composited
@@ -155,7 +167,7 @@ function Quit-App([string]$tag) {
     }
     $gone = Wait-Until { (Fp-Only).Count -eq 0 } 40
     Check "$tag app closes gracefully and every FairPlay process is gone" $gone ("left: " + ((Fp-Only | ForEach-Object { $_.Name }) -join ","))
-    if (-not $gone) { Show-Procs "quit-failed"; Fp-Only | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; $clean = $false }
+    if (-not $gone) { Show-Procs "quit-failed"; Kill-Fp (Fp-Only); $clean = $false }
     $back = Wait-Until { [FpProbe]::InputDesktopName() -eq "Default" } 20
     Check "$tag original (Default) desktop is the input desktop again" $back ([FpProbe]::InputDesktopName())
     $webview = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'msedgewebview2.exe' -and $_.CommandLine -imatch 'FairPlay' })
@@ -235,7 +247,13 @@ function Assert-Locked([string]$tag, $baseline) {
     Log "$tag keys: $keys"
     $result = @{}
     foreach ($part in $keys.Split(";")) { $kv = $part.Split("="); if ($kv.Count -eq 2) { $result[$kv[0]] = $kv[1] } }
-    Check "$tag key probe is valid (a plain key reaches the system)" ($result["a"] -eq "down") $keys
+    # Owner-approved hardening (docs/hardening-1211.md section 2): while locked, every injected key is dropped and counted, so
+    # a plain key sent by this test (SendInput) no longer reaches the system. The probe is valid when the plain key is
+    # dropped too AND the app counted the injected input (the shortcut checks below can no longer tell the shortcut rule
+    # from the injected-key rule; the shortcut rules themselves are the hook's unit tests).
+    Check "$tag injected keys are dropped while locked (a plain key stays up)" ($result["a"] -eq "up") $keys
+    $counted = Wait-Until { try { (Get-Content -LiteralPath (Join-Path $data "logs\fairplay-diag.log") -Raw -ErrorAction Stop) -match "synthetic_input: injected input events: [1-9]" } catch { $false } } 20
+    Check "$tag the app counted the injected input and reported it" $counted ""
     foreach ($chord in @("win", "alt-tab", "alt-esc", "ctrl-esc", "alt-f4", "apps", "print-screen", "ctrl-c", "ctrl-v")) {
         Check "$tag keyboard hook swallows $chord" ($result[$chord] -eq "up") $keys
     }
@@ -397,7 +415,7 @@ try {
         Show-Procs "before-kill"
         $child = @(Child-Proc)
         Check "crash1 the exam-desktop app process exists to be killed" ($child.Count -eq 1)
-        foreach ($proc in $child) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
+        Kill-Fp $child
         Log "crash1 killed the exam-desktop app process"
         Shot "crash1-after-kill"
         # observed on the first run: the trusted watchdog relaunches the app on the exam desktop and the host adopts it
@@ -442,7 +460,7 @@ try {
     if ((Wait-Locked "crash2") -and (Wait-ExamPage "crash2")) {
         Start-Sleep -Seconds 3
         Show-Procs "before-kill-all"
-        foreach ($proc in (Fp-Only)) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
+        Kill-Fp (Fp-Only)
         Log "crash2 killed every FairPlay process"
         Start-Sleep -Seconds 3
         Log ("crash2 right after: input desktop=" + [FpProbe]::InputDesktopName() + " policies differ: " + ((Diff-Policies $baseline (Get-Policies)).Count))
@@ -469,7 +487,7 @@ try {
 } finally {
     try { Shot "99-end" } catch { }
     try { Save-AppLogs "final" } catch { }
-    foreach ($proc in (Fp-Only)) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
+    Kill-Fp (Fp-Only)
     $failed = @($script:checks | Where-Object { -not $_.passed })
     [ordered]@{
         scope = "installed (development-feature) app, standard user, real WebView2 exam view, real lockdown, real input and clipboard, signed Connect v2 protocol against tools/e2e-win-server.py"
