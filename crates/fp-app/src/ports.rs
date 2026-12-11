@@ -207,7 +207,7 @@ pub trait Stores: Send + Sync {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateCheck {
     /// Nothing to install; the text says why (up to date, refused, no answer ...) for the diagnostic log.
-    NoUpdate(&'static str),
+    NoUpdate(String),
     Available(fp_update::check::Found),
     Manual {
         version: String,

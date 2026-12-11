@@ -85,7 +85,7 @@ impl UpdateHost for FakeUpdate {
             return Ok(manual);
         }
         Ok(self.available.clone().map_or(
-            crate::ports::UpdateCheck::NoUpdate("up to date"),
+            crate::ports::UpdateCheck::NoUpdate("up to date".into()),
             |version| {
                 crate::ports::UpdateCheck::Available(fp_update::check::Found {
                     file_name: fp_core::update::full_package_name(&version),

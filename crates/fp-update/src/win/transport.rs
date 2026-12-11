@@ -39,9 +39,15 @@ pub struct PinnedApi {
     client: Client,
     version: String,
     cancel: Cancellation,
+    last_error: std::sync::Mutex<Option<String>>,
 }
 
 impl PinnedApi {
+    /// Why the last request got no reply (for the diagnostic log).
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|e| e.clone())
+    }
+
     pub fn cancel_handle(&self) -> Cancellation {
         self.cancel.clone()
     }
@@ -51,6 +57,7 @@ impl PinnedApi {
             client: Client::Release(ApiClient::from_release(config)),
             version: version.to_owned(),
             cancel: Cancellation::default(),
+            last_error: std::sync::Mutex::new(None),
         }
     }
 
@@ -59,6 +66,7 @@ impl PinnedApi {
             client: Client::Development(DevelopmentApiClient::from_development(config).ok()?),
             version: version.to_owned(),
             cancel: Cancellation::default(),
+            last_error: std::sync::Mutex::new(None),
         })
     }
 }
@@ -81,6 +89,11 @@ impl ApiSource for PinnedApi {
             Client::Release(c) => c.execute(request, &self.cancel),
             Client::Development(c) => c.execute(request, &self.cancel),
         }
+        .map_err(|error| {
+            if let Ok(mut last) = self.last_error.lock() {
+                *last = Some(error.to_string());
+            }
+        })
         .ok()?
         .into_response();
         Some(ApiReply {
