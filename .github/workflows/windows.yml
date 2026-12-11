@@ -79,12 +79,73 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out/validation | Out-Null
-          cargo test --locked --workspace --no-fail-fast --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath out/validation/windows-tests.log
+          cargo test --locked --workspace --no-fail-fast --target x86_64-pc-windows-msvc -- --skip screen_selftest_renders_real_webview_on_hidden_desktop_and_cleans_its_profile 2>&1 | Tee-Object -FilePath out/validation/windows-tests.log
           $testExit = $LASTEXITCODE
           python -B tools/summarize-windows-tests.py out/validation/windows-tests.log --output out/validation/windows-test-failures.txt
           $summaryExit = $LASTEXITCODE
           if ($testExit -ne 0) { exit $testExit }
           exit $summaryExit
+      - name: Run hidden-screen selftest as a standard non-elevated user
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          # The GitHub runner account is an elevated administrator, and WebView2 then starts its browser process
+          # de-elevated on the Default desktop, which cannot resolve a window on the hidden desktop. Students run
+          # as standard users, so this test runs under a real standard (non-admin) token.
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force out/validation | Out-Null
+          $json = cargo test --locked -p fp-shell --test production_smoke --no-run --target x86_64-pc-windows-msvc --message-format=json 2>$null
+          if ($LASTEXITCODE -ne 0) { throw "cargo could not build the production_smoke test binary" }
+          $exe = $json | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } |
+            Where-Object { $_ -and $_.reason -eq "compiler-artifact" -and $_.target.name -eq "production_smoke" -and $_.executable } |
+            Select-Object -Last 1 -ExpandProperty executable
+          if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { throw "production_smoke test binary not found" }
+          Write-Host "test binary: $exe"
+          $debugDir = Split-Path -Parent (Split-Path -Parent $exe)
+          $userName = "fpstudent"
+          $plain = "Fp!" + [guid]::NewGuid().ToString("N") + "aA1"
+          $secure = ConvertTo-SecureString $plain -AsPlainText -Force
+          if (Get-LocalUser -Name $userName -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $userName }
+          New-LocalUser -Name $userName -Password $secure -PasswordNeverExpires -AccountNeverExpires | Out-Null
+          Add-LocalGroupMember -Group "Users" -Member $userName
+          if (Get-LocalGroupMember -Group "Administrators" | Where-Object { $_.Name -like "*\$userName" }) { throw "$userName must not be an administrator" }
+          $shared = "C:\fp-nonadmin"
+          New-Item -ItemType Directory -Force $shared | Out-Null
+          icacls $shared /grant "${userName}:(OI)(CI)M" | Out-Null
+          icacls $debugDir /grant "${userName}:(OI)(CI)RX" /T /C /Q | Out-Null
+          $log = Join-Path $shared "selftest.log"
+          $exitFile = Join-Path $shared "selftest.exit"
+          $cmd = Join-Path $shared "run.cmd"
+          @(
+            "@echo off",
+            "rem Start-Process hands the parent's environment block to the new logon; point the profile variables at the test user.",
+            "set USERNAME=$userName",
+            "set USERPROFILE=%SystemDrive%\Users\$userName",
+            "set HOMEPATH=\Users\$userName",
+            "set APPDATA=%USERPROFILE%\AppData\Roaming",
+            "set LOCALAPPDATA=%USERPROFILE%\AppData\Local",
+            "set TEMP=%LOCALAPPDATA%\Temp",
+            "set TMP=%LOCALAPPDATA%\Temp",
+            "if not exist `"%TEMP%`" mkdir `"%TEMP%`"",
+            "echo user=%USERNAME% localappdata=%LOCALAPPDATA%",
+            "set RUST_BACKTRACE=1",
+            "set FAIRPLAY_REQUIRE_WEBVIEW2=1",
+            "whoami /groups /fo csv > `"$shared\groups.txt`"",
+            "`"$exe`" --exact screen_selftest_renders_real_webview_on_hidden_desktop_and_cleans_its_profile --nocapture > `"$log`" 2>&1",
+            "echo %ERRORLEVEL% > `"$exitFile`""
+          ) | Set-Content -Encoding ascii $cmd
+          icacls $shared /grant "${userName}:(OI)(CI)M" /T /Q | Out-Null
+          $cred = New-Object System.Management.Automation.PSCredential(".\$userName", $secure)
+          $proc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$cmd`"" -Credential $cred -LoadUserProfile -WorkingDirectory $shared -PassThru -WindowStyle Hidden
+          if (-not $proc.WaitForExit(600000)) { $proc.Kill(); Write-Host "selftest timed out after 600 s" }
+          Write-Host "--- token groups of the test user"
+          if (Test-Path $shared\groups.txt) { Get-Content $shared\groups.txt | Select-String -Pattern "High Mandatory|Medium Mandatory|Administrators" }
+          Write-Host "--- selftest output"
+          if (Test-Path $log) { Get-Content $log -Tail 200 | Tee-Object -FilePath out/validation/screen-selftest-nonadmin.log }
+          $code = if (Test-Path $exitFile) { [int](Get-Content $exitFile -Raw).Trim() } else { -1 }
+          Write-Host "selftest exit code: $code"
+          Remove-LocalUser -Name $userName -ErrorAction SilentlyContinue
+          if ($code -ne 0) { exit 1 }
       - name: Collect isolated screen-check diagnostics
         if: always()
         shell: pwsh
@@ -106,6 +167,7 @@ jobs:
             out/validation/windows-tests.log
             out/validation/windows-test-failures.txt
             out/validation/screen-check-*.log*
+            out/validation/screen-selftest-nonadmin.log
           if-no-files-found: ignore
           retention-days: 14
       - name: Build all Windows crates
