@@ -191,6 +191,15 @@ pub fn set_locked(locked: bool) {
             ResetEvent(event);
         }
     }
+    if locked {
+        // The lock's own check needs the exam desktop to be the input desktop, and the host switches the screen
+        // only after "ready". "Ready" normally comes from the first start-page render, but a deep-link start
+        // can begin its exam (and so its lock) before a cold WebView2 has rendered that page: the lock's check
+        // then waits for a switch the host is still waiting to do, until the host's 60 s timeout kills the app
+        // (seen on the first launch after an install on windows-latest). A taken lock is itself the proof the
+        // window exists: let the host switch now. A no-op when there is no host.
+        signal_ready();
+    }
 }
 
 /// The state of the locked event as the host sees it, or `None` when it does not exist.

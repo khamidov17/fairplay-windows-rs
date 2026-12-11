@@ -643,18 +643,25 @@ impl App {
     }
 
     fn connect_finish(&mut self, release: Release) {
-        if !self
+        let current = self
             .connect
             .session
             .as_ref()
-            .is_some_and(|session| session.is_current_release(&release))
-            || self.lock_owner() != Some(LockOwner::Connect)
-            || self.connect.lock_generation != Some(self.lock_generation())
-        {
+            .is_some_and(|session| session.is_current_release(&release));
+        let owner_ok = self.lock_owner() == Some(LockOwner::Connect);
+        let generation_ok = self.connect.lock_generation == Some(self.lock_generation());
+        if !current || !owner_ok || !generation_ok {
+            self.log(
+                "connect",
+                format!(
+                    "release not applied: current={current} owner_is_connect={owner_ok} generation_matches={generation_ok}"
+                ),
+            );
             return;
         }
         self.release_lock("verified Connect release");
         if self.lock_held() {
+            self.log("connect", "release kept: the lock is still held");
             self.connect.release = Some(release);
             return;
         }

@@ -110,7 +110,9 @@ impl WinLock {
             on_event: {
                 let poster = poster.clone();
                 let generation = generation.clone();
+                let event_log = log.clone();
                 Arc::new(move |kind: &str, detail: &str| {
+                    event_log("event", &format!("{kind}: {detail}"));
                     poster.send(Event::NativeGuardEvent {
                         generation: generation.load(Ordering::SeqCst),
                         kind: kind.to_owned(),

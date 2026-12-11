@@ -85,6 +85,7 @@ function Diff-Policies($expected, $actual) {
 }
 
 # Diagnostics only (never a check): can this standard user write the Policies keys the lock writes, and who owns them?
+$script:protectedPoliciesWritable = $true
 function Probe-PolicyAccess {
     $root = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies"
     foreach ($leaf in @("", "\System", "\Explorer")) {
@@ -100,7 +101,7 @@ function Probe-PolicyAccess {
                 New-ItemProperty -LiteralPath $path -Name "FpAccessProbe" -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
                 Log "policy-access   write as this user: ok"
                 Remove-ItemProperty -LiteralPath $path -Name "FpAccessProbe" -ErrorAction SilentlyContinue
-            } catch { Log "policy-access   write as this user FAILED: $($_.Exception.Message)" }
+            } catch { $script:protectedPoliciesWritable = $false; Log "policy-access   write as this user FAILED: $($_.Exception.Message)" }
             if (-not $existed) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
         }
     }
@@ -232,10 +233,27 @@ function Assert-Locked([string]$tag, $baseline) {
         Check "$tag keyboard hook swallows $chord" ($result[$chord] -eq "up") $keys
     }
     # --- the registry policy set
+    # Windows protects HKCU\...\CurrentVersion\Policies\{System,Explorer}: on this image the key is owned by SYSTEM and a
+    # standard user gets read only (measured by Probe-PolicyAccess before the baseline). The six lock values there
+    # (Task Manager, lock workstation, change password, Win keys, logoff, shutdown) therefore cannot be written by a
+    # student account; the app must still apply the nine it can, and must say in its log that six could not be applied.
     $locked = Get-Policies
     $notApplied = @()
-    foreach ($policy in $policies) { if ($locked[$policy.n] -ne $policy.a) { $notApplied += "$($policy.n)=$($locked[$policy.n]) (want $($policy.a))" } }
-    Check "$tag all fifteen per-user policy values are applied" ($notApplied.Count -eq 0) ($notApplied -join "; ")
+    $refused = @()
+    foreach ($policy in $policies) {
+        $protected = $policy.p -in @($system, $explorer)
+        $want = if ($protected -and -not $script:protectedPoliciesWritable) { $baseline[$policy.n] } else { $policy.a }
+        if ($locked[$policy.n] -ne $want) { $notApplied += "$($policy.n)=$($locked[$policy.n]) (want $want)" }
+        if ($protected -and -not $script:protectedPoliciesWritable) { $refused += $policy.n }
+    }
+    Check "$tag every per-user policy value a standard user may write is applied (refused by Windows: $($refused.Count))" ($notApplied.Count -eq 0) ($notApplied -join "; ")
+    $diagText = ""
+    try { $diagText = (Get-Content -LiteralPath (Join-Path $data "logs\fairplay-diag.log") -Raw -ErrorAction Stop) } catch { }
+    if ($refused.Count -gt 0) {
+        Check "$tag the app reports the $($refused.Count) policies Windows refused instead of silently skipping them" ($diagText -match "policy apply failed: $($refused.Count) policies could not be applied") ""
+    } else {
+        Check "$tag the app reports no policy failure" ($diagText -notmatch "policy apply failed") ""
+    }
     # --- clipboard: the pre-lock text is gone, and a copy made while locked is wiped
     Check "$tag clipboard text from before the lock was wiped" ((Wait-Until { [FpProbe]::ClipboardFormats() -eq 0 } 15)) ("formats=$([FpProbe]::ClipboardFormats())")
     $set = [FpProbe]::SetClipboardText("copied while locked")
@@ -406,6 +424,9 @@ try {
         [void](SrvPost "/test/arm-handin" @{ armed = $true })
         Check "resume the page handed in" (Wait-Until { (Srv).attempt.state -eq "submitted" } 30) ((Srv).attempt.state)
         Check "resume the app unlocked" (Wait-Until { (Locked-State) -ne 1 } 90) ("locked=$(Locked-State)")
+        Start-Sleep -Seconds 5
+        Show-Procs "resume-after-unlock"
+        Save-AppLogs "resume-unlocked"
         Assert-Restored "resume" $baseline
         Wait-CoverEnd "resume"
     }
