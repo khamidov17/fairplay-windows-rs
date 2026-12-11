@@ -1,0 +1,387 @@
+<#
+.SYNOPSIS
+  The student half of the Windows end-to-end exam. Runs as a standard, non-elevated user on a disposable GitHub
+  Windows runner (started by packaging/e2e/run.ps1): installs the packaged app with its own installer, then drives
+  real exams through the installed app against tools/e2e-win-server.py and measures the machine from this
+  helper process after every step.
+
+  Nothing here simulates an effect. Every assertion reads the real machine: the input desktop, the windows on it, the
+  registry policy values, the clipboard, real injected keys against the real keyboard hook, real processes.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][int]$Port,
+    [Parameter(Mandatory = $true)][string]$Key,
+    [Parameter(Mandatory = $true)][string]$Root,
+    [Parameter(Mandatory = $true)][string]$Setup,
+    [string]$Version = "0.9.0"
+)
+$ErrorActionPreference = "Continue"
+$art = Join-Path $Root "artifacts"
+$logFile = Join-Path $Root "student.log"
+New-Item -ItemType Directory -Force -Path $art | Out-Null
+$script:checks = New-Object System.Collections.Generic.List[object]
+$script:exams = 0
+
+function Log([string]$message) {
+    Add-Content -LiteralPath $logFile -Value ("{0:HH:mm:ss.fff} {1}" -f (Get-Date), $message) -Encoding utf8
+}
+function Check([string]$name, $passed, [string]$detail = "") {
+    $ok = [bool]$passed
+    $script:checks.Add([ordered]@{ check = $name; passed = $ok; detail = $detail })
+    Log ("{0}  {1}  {2}" -f $(if ($ok) { "PASS" } else { "FAIL" }), $name, $detail)
+}
+function Wait-Until([scriptblock]$condition, [int]$seconds, [int]$stepMs = 400) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt $seconds) {
+        try { if (& $condition) { return $true } } catch { }
+        Start-Sleep -Milliseconds $stepMs
+    }
+    return $false
+}
+
+Add-Type -Path (Join-Path $PSScriptRoot "Probe.cs")
+
+$base = "http://127.0.0.1:$Port"
+function Srv { try { Invoke-RestMethod -Uri "$base/test/status" -TimeoutSec 5 } catch { $null } }
+function SrvPost([string]$path, $body = @{}) {
+    try { Invoke-RestMethod -Method Post -Uri "$base$path" -TimeoutSec 5 -ContentType "application/json" -Body ($body | ConvertTo-Json -Compress) } catch { $null }
+}
+
+$local = [Environment]::GetFolderPath("LocalApplicationData")
+$installRoot = Join-Path $local "FairPlay.Exam"
+$exe = Join-Path $installRoot "current\FairPlay.Shell.exe"
+$data = Join-Path $local "FairPlay"
+
+# ---- the policy values the lock writes (fp-core recovery.rs), read from HKCU
+$system = "Software\Microsoft\Windows\CurrentVersion\Policies\System"
+$explorer = "Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+$touch = "Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad"
+$policies = @(
+    @{ n = "DisableTaskMgr"; p = $system; a = "1" }, @{ n = "DisableLockWorkstation"; p = $system; a = "1" },
+    @{ n = "DisableChangePassword"; p = $system; a = "1" }, @{ n = "NoWinKeys"; p = $explorer; a = "1" },
+    @{ n = "NoLogoff"; p = $explorer; a = "1" }, @{ n = "NoClose"; p = $explorer; a = "1" },
+    @{ n = "AppCaptureEnabled"; p = "Software\Microsoft\Windows\CurrentVersion\GameDVR"; a = "0" },
+    @{ n = "GameDVR_Enabled"; p = "System\GameConfigStore"; a = "0" },
+    @{ n = "EnableClipboardHistory"; p = "Software\Microsoft\Clipboard"; a = "0" },
+    @{ n = "CloudClipboardAutomaticUpload"; p = "Software\Microsoft\Clipboard"; a = "0" },
+    @{ n = "ToastEnabled"; p = "Software\Microsoft\Windows\CurrentVersion\PushNotifications"; a = "0" },
+    @{ n = "ThreeFingerSlideEnabled"; p = $touch; a = "0" }, @{ n = "FourFingerSlideEnabled"; p = $touch; a = "0" },
+    @{ n = "ThreeFingerTapEnabled"; p = $touch; a = "0" }, @{ n = "FourFingerTapEnabled"; p = $touch; a = "0" }
+)
+function Get-Policies {
+    $values = [ordered]@{}
+    foreach ($policy in $policies) {
+        $value = $null
+        try { $value = (Get-ItemProperty -LiteralPath ("HKCU:\" + $policy.p) -Name $policy.n -ErrorAction Stop).($policy.n) } catch { }
+        $values[$policy.n] = if ($null -eq $value) { "<absent>" } else { "$value" }
+    }
+    return $values
+}
+function Diff-Policies($expected, $actual) {
+    $differences = @()
+    foreach ($name in $expected.Keys) { if ($expected[$name] -ne $actual[$name]) { $differences += "$name expected=$($expected[$name]) actual=$($actual[$name])" } }
+    return $differences
+}
+
+# ---- processes
+function Get-FpProcs {
+    @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -imatch '^fairplay' -or ($_.Name -ieq 'msedgewebview2.exe' -and $_.CommandLine -imatch 'FairPlay')
+    })
+}
+function Show-Procs([string]$label) {
+    foreach ($p in (Get-FpProcs)) {
+        $line = ("$($p.CommandLine)" -replace '\s+', ' ')
+        Log ("  [{0}] pid={1} ppid={2} {3} {4}" -f $label, $p.ProcessId, $p.ParentProcessId, $p.Name, $line.Substring(0, [Math]::Min(150, $line.Length)))
+    }
+}
+function Fp-Only { @(Get-FpProcs | Where-Object { $_.Name -imatch '^fairplay' }) }
+function Host-Proc { @(Fp-Only | Where-Object { $_.Name -imatch '^FairPlay\.Shell' -and $_.CommandLine -notmatch '--exam-desktop' }) }
+function Child-Proc { @(Fp-Only | Where-Object { $_.Name -imatch '^FairPlay\.Shell' -and $_.CommandLine -match '--exam-desktop' }) }
+function Watchdog-Proc { @(Fp-Only | Where-Object { $_.Name -imatch 'watchdog' }) }
+
+function Shot([string]$name) { Log ("screenshot {0}: {1}" -f $name, [FpProbe]::Screenshot((Join-Path $art "$name.bmp"))) }
+function Save-AppLogs([string]$tag) {
+    $target = Join-Path $art "app-logs-$tag"
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    if (Test-Path -LiteralPath (Join-Path $data "logs")) { Copy-Item -LiteralPath (Join-Path $data "logs\*") -Destination $target -Recurse -Force -ErrorAction SilentlyContinue }
+    Set-Content -LiteralPath (Join-Path $target "server-status.json") -Value ((Srv) | ConvertTo-Json -Depth 6) -Encoding utf8
+}
+function Journal-Files { @(Get-ChildItem -LiteralPath $data -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'marker|journal|native-lock' } | ForEach-Object { $_.Name }) }
+function Locked-State { [FpProbe]::EventState("Local\FairPlay.ExamDesktop.Locked") }
+
+# the chords that the keyboard hook swallows while locked (fp-core input.rs should_swallow); `a` is the control
+$lockedChords = "win=LWIN;alt-tab=ALT+TAB;alt-esc=ALT+ESCAPE;ctrl-esc=CONTROL+ESCAPE;alt-f4=ALT+F4;apps=APPS;print-screen=SNAPSHOT;ctrl-c=CONTROL+C;ctrl-v=CONTROL+V;a=A"
+$safeChords = "apps=APPS;ctrl-c=CONTROL+C;ctrl-v=CONTROL+V;a=A"
+
+function Quit-App([string]$tag) {
+    $clean = $true
+    foreach ($line in [FpProbe]::WindowsOn("FairPlayExam")) {
+        $f = $line.Split("|")
+        if ($f.Count -ge 4 -and $f[2] -eq "1" -and (Fp-Only | Where-Object { "$($_.ProcessId)" -eq $f[3] })) { [void][FpProbe]::CloseWindow([long]$f[0]) }
+    }
+    $gone = Wait-Until { (Fp-Only).Count -eq 0 } 40
+    Check "$tag app closes gracefully and every FairPlay process is gone" $gone ("left: " + ((Fp-Only | ForEach-Object { $_.Name }) -join ","))
+    if (-not $gone) { Show-Procs "quit-failed"; Fp-Only | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; $clean = $false }
+    $back = Wait-Until { [FpProbe]::InputDesktopName() -eq "Default" } 20
+    Check "$tag original (Default) desktop is the input desktop again" $back ([FpProbe]::InputDesktopName())
+    $webview = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'msedgewebview2.exe' -and $_.CommandLine -imatch 'FairPlay' })
+    Check "$tag no FairPlay browser process is left" ($webview.Count -eq 0) ("count=$($webview.Count)")
+    return $clean
+}
+
+# ---- starting an exam through the app
+function Start-Exam([string]$tag, [bool]$withLink = $true) {
+    $script:exams++
+    $env:FAIRPLAY_SERVER = $base
+    $env:FAIRPLAY_APP_KEY = $Key
+    $env:FAIRPLAY_REQUIRE_SEPARATE_DESKTOP = "1"
+    $link = "fairplay://open?url=" + [uri]::EscapeDataString("$base/exam/e2e-1")
+    if ($withLink) {
+        $process = Start-Process -FilePath $exe -ArgumentList $link -WorkingDirectory (Split-Path $exe) -PassThru
+    } else {
+        $process = Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
+    }
+    Log "$tag started FairPlay.Shell.exe pid=$($process.Id)"
+    $onExamDesktop = Wait-Until { [FpProbe]::InputDesktopName() -eq "FairPlayExam" } 120
+    Check "$tag the exam desktop becomes the input desktop" $onExamDesktop ([FpProbe]::InputDesktopName())
+    return $process
+}
+
+function Wait-Locked([string]$tag) {
+    $locked = Wait-Until { (Locked-State) -eq 1 } 150
+    if (-not $locked) { Shot "$tag-lock-timeout"; Show-Procs "lock-timeout"; Save-AppLogs "$tag-lock-timeout" }
+    Check "$tag lock engaged (the exam-desktop Locked event is set)" $locked ("state=$(Locked-State)")
+    return $locked
+}
+
+function Wait-ExamPage([string]$tag) {
+    $page = Wait-Until { $s = Srv; $s -and $s.attempt -and $s.attempt.redeemed -and $s.answers.Count -ge 1 } 90
+    $s = Srv
+    Check "$tag signed attempt created, locked ticket redeemed, exam page loaded in the app and answered" $page ($s | ConvertTo-Json -Depth 5 -Compress)
+    Check "$tag the server accepted every signature the app sent" (($s.rejected).Count -eq 0) (($s.rejected) -join ",")
+    return $page
+}
+
+function Assert-Locked([string]$tag, $baseline) {
+    Check "$tag exam desktop is the input desktop" ([FpProbe]::InputDesktopName() -eq "FairPlayExam") ([FpProbe]::InputDesktopName())
+    Check "$tag locked event set" ((Locked-State) -eq 1)
+    # --- processes: the host on the original desktop and the app on the exam desktop, plus the trusted watchdog
+    Show-Procs "locked"
+    Check "$tag one host and one exam-desktop app process" (((Host-Proc).Count -eq 1) -and ((Child-Proc).Count -eq 1)) ("host=$((Host-Proc).Count) child=$((Child-Proc).Count)")
+    Check "$tag watchdog helper is running" ((Watchdog-Proc).Count -ge 1) ("count=$((Watchdog-Proc).Count)")
+    # --- the screen the student has: no taskbar, no foreign window
+    $lines = [FpProbe]::WindowsOn("FairPlayExam")
+    Set-Content -LiteralPath (Join-Path $art "$tag-exam-desktop-windows.txt") -Value $lines -Encoding utf8
+    $allowedPids = @(Get-FpProcs | ForEach-Object { "$($_.ProcessId)" })
+    $taskbar = @($lines | Where-Object { $_ -match '\|(Shell_TrayWnd|Shell_SecondaryTrayWnd|MultitaskingViewFrame|TaskListThumbnailWnd|XamlExplorerHostIslandWindow)\|' })
+    Check "$tag no taskbar, task switcher or Task View window on the exam desktop" ($taskbar.Count -eq 0) ($taskbar -join " ; ")
+    $visible = @($lines | Where-Object { $_ -match '^\d+\|[^|]*\|1\|' })
+    $foreign = @($visible | Where-Object { $allowedPids -notcontains ($_.Split("|")[3]) })
+    Check "$tag every visible window on the exam desktop belongs to FairPlay" ($foreign.Count -eq 0) (($foreign | Select-Object -First 5) -join " ; ")
+    Check "$tag the exam desktop shows a FairPlay window" ($visible.Count -ge 1) ("visible=$($visible.Count)")
+    $defaultLines = [FpProbe]::WindowsOn("Default")
+    $hasTray = @($defaultLines | Where-Object { $_ -match '\|Shell_TrayWnd\|' }).Count -gt 0
+    Log "$tag the original desktop still has its taskbar (so it is the desktop that is out of reach): $hasTray"
+    # --- keyboard hook
+    $keys = [FpProbe]::Keys($lockedChords)
+    Log "$tag keys: $keys"
+    $result = @{}
+    foreach ($part in $keys.Split(";")) { $kv = $part.Split("="); if ($kv.Count -eq 2) { $result[$kv[0]] = $kv[1] } }
+    Check "$tag key probe is valid (a plain key reaches the system)" ($result["a"] -eq "down") $keys
+    foreach ($chord in @("win", "alt-tab", "alt-esc", "ctrl-esc", "alt-f4", "apps", "print-screen", "ctrl-c", "ctrl-v")) {
+        Check "$tag keyboard hook swallows $chord" ($result[$chord] -eq "up") $keys
+    }
+    # --- the registry policy set
+    $locked = Get-Policies
+    $notApplied = @()
+    foreach ($policy in $policies) { if ($locked[$policy.n] -ne $policy.a) { $notApplied += "$($policy.n)=$($locked[$policy.n]) (want $($policy.a))" } }
+    Check "$tag all fifteen per-user policy values are applied" ($notApplied.Count -eq 0) ($notApplied -join "; ")
+    # --- clipboard: the pre-lock text is gone, and a copy made while locked is wiped
+    Check "$tag clipboard text from before the lock was wiped" ((Wait-Until { [FpProbe]::ClipboardFormats() -eq 0 } 15)) ("formats=$([FpProbe]::ClipboardFormats())")
+    $set = [FpProbe]::SetClipboardText("copied while locked")
+    $wiped = Wait-Until { [FpProbe]::ClipboardFormats() -eq 0 } 15
+    Check "$tag clipboard filled while locked is wiped" ($set -and $wiped) ("set=$set formats=$([FpProbe]::ClipboardFormats())")
+    # --- a program started during the lock is refused
+    $notepad = Start-Process -FilePath "$env:SystemRoot\System32\notepad.exe" -PassThru
+    $closed = Wait-Until { $notepad.Refresh(); $notepad.HasExited } 45
+    Check "$tag a program started while locked is closed by the lock" $closed ("exited=$($notepad.HasExited)")
+    if (-not $notepad.HasExited) { Stop-Process -Id $notepad.Id -Force -ErrorAction SilentlyContinue }
+    # --- the lock heartbeat reaches the server
+    $before = (Srv).beats
+    $beating = Wait-Until { (Srv).beats -ge ($before + 2) } 40
+    Check "$tag lock heartbeats keep arriving at the server" $beating ("beats $before -> $((Srv).beats)")
+    Shot "$tag-locked"
+    Save-AppLogs "$tag-locked"
+}
+
+function Assert-Restored([string]$tag, $baseline) {
+    $restored = Wait-Until { (Diff-Policies $baseline (Get-Policies)).Count -eq 0 } 60
+    Check "$tag every per-user policy value is back exactly as before" $restored ((Diff-Policies $baseline (Get-Policies)) -join "; ")
+    Check "$tag locked event cleared" ((Wait-Until { (Locked-State) -ne 1 } 30)) ("state=$(Locked-State)")
+    $watchdogGone = Wait-Until { (Watchdog-Proc).Count -eq 0 } 40
+    Check "$tag watchdog helper has exited" $watchdogGone ("count=$((Watchdog-Proc).Count)")
+    $left = Journal-Files
+    Check "$tag no lock marker or recovery journal is left behind" (($left | Where-Object { $_ -match 'marker|policy-journal|accessib' }).Count -eq 0) ($left -join ",")
+}
+
+function Assert-KeysFree([string]$tag) {
+    $keys = [FpProbe]::Keys($safeChords)
+    Log "$tag keys: $keys"
+    $result = @{}
+    foreach ($part in $keys.Split(";")) { $kv = $part.Split("="); if ($kv.Count -eq 2) { $result[$kv[0]] = $kv[1] } }
+    foreach ($name in @("apps", "ctrl-c", "ctrl-v", "a")) {
+        Check "$tag keyboard hook is gone: $name reaches the system again" ($result[$name] -eq "down") $keys
+    }
+}
+
+function Assert-ClipboardFree([string]$tag) {
+    $set = [FpProbe]::SetClipboardText("copied after the exam")
+    Start-Sleep -Seconds 6
+    Check "$tag clipboard is no longer wiped" ($set -and ([FpProbe]::ClipboardFormats() -gt 0)) ("set=$set formats=$([FpProbe]::ClipboardFormats())")
+    [void][FpProbe]::SetClipboardText("")
+}
+
+$exitCode = 1
+try {
+    Log "student run: user=$env:USERNAME session=$([Diagnostics.Process]::GetCurrentProcess().SessionId) pwsh=$($PSVersionTable.PSVersion)"
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    Check "runs as a standard user, not elevated" (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) $identity.Name
+    Check "the original desktop is the input desktop at the start" ([FpProbe]::InputDesktopName() -eq "Default") ([FpProbe]::InputDesktopName())
+    Check "no FairPlay process exists before the test" ((Get-FpProcs).Count -eq 0)
+    Shot "00-start"
+
+    # ---------------------------------------------------------------- 1. install as a student
+    $installer = Start-Process -FilePath $Setup -ArgumentList @("--quiet", "--no-launch", "--no-desktop-shortcut") -PassThru
+    $finished = $installer.WaitForExit(720000)
+    Check "installer finishes" ($finished -and $installer.ExitCode -eq 0) ("exit=$($installer.ExitCode)")
+    Check "installed application exists" (Test-Path -LiteralPath $exe)
+    $versionOutput = (& $exe --version) 2>&1
+    Check "installed application reports its version" ("$versionOutput".Trim() -eq $Version) "$versionOutput"
+    if (-not (Test-Path -LiteralPath $exe)) { throw "the installation failed; nothing further can run" }
+
+    $baseline = Get-Policies
+    Log ("baseline policy values: " + (($baseline.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join " "))
+    Check "the baseline has none of the lock's values applied" ((($policies | Where-Object { $baseline[$_.n] -eq $_.a -and $_.a -eq "1" }).Count) -eq 0)
+    Check "the clipboard can be filled before the lock" ([FpProbe]::SetClipboardText("secret from before the exam"))
+
+    # ---------------------------------------------------------------- 2. exam 1: the full happy path
+    $process = Start-Exam "exam1"
+    if (Wait-Locked "exam1") {
+        if (Wait-ExamPage "exam1") {
+            Start-Sleep -Seconds 10
+            Assert-Locked "exam1" $baseline
+            $status = Srv
+            Check "exam1 the answer reached the server and the attempt is in progress" (($status.attempt.state -eq "progress") -and (@($status.answers | Where-Object { $_.kind -eq "answer" }).Count -ge 1)) ($status.attempt.state)
+            Check "exam1 the page's browser storage round-trips" (@($status.loads | Where-Object { $_.roundtrip -eq $true }).Count -ge 1) (($status.loads | ConvertTo-Json -Compress))
+            Check "exam1 the exam session cookie is sent back by the exam view" ($status.cookie_requests -ge 1) ("cookie_requests=$($status.cookie_requests)")
+            # hand in: the page does it, the server records it, the app's signed state poll sees it and unlocks
+            [void](SrvPost "/test/arm-handin" @{ armed = $true })
+            $submitted = Wait-Until { (Srv).attempt.state -eq "submitted" } 30
+            Check "exam1 the page handed in" $submitted ((Srv).attempt.state)
+            $unlocked = Wait-Until { (Locked-State) -ne 1 } 90
+            Check "exam1 the app unlocked after the signed submitted state" $unlocked ("locked=$(Locked-State)")
+            Shot "exam1-unlocked"
+            Save-AppLogs "exam1-unlocked"
+            Assert-Restored "exam1" $baseline
+            Assert-KeysFree "exam1"
+            Assert-ClipboardFree "exam1"
+            $notepad = Start-Process -FilePath "$env:SystemRoot\System32\notepad.exe" -PassThru
+            Start-Sleep -Seconds 8
+            $notepad.Refresh()
+            Check "exam1 a program started after the exam is no longer closed" (-not $notepad.HasExited)
+            if (-not $notepad.HasExited) { Stop-Process -Id $notepad.Id -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    [void](Quit-App "exam1")
+    Assert-Restored "exam1-after-quit" $baseline
+
+    # ---------------------------------------------------------------- 3. exam 2: the app process is killed mid-exam
+    $process = Start-Exam "crash1"
+    if ((Wait-Locked "crash1") -and (Wait-ExamPage "crash1")) {
+        Start-Sleep -Seconds 5
+        Show-Procs "before-kill"
+        $child = @(Child-Proc)
+        Check "crash1 the exam-desktop app process exists to be killed" ($child.Count -eq 1)
+        foreach ($proc in $child) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
+        Log "crash1 killed the exam-desktop app process"
+        Shot "crash1-after-kill"
+        $hostGone = Wait-Until { (Host-Proc).Count -eq 0 } 60
+        Show-Procs "after-kill"
+        Check "crash1 the host exits when its app dies and no relaunch happens" $hostGone ("host=$((Host-Proc).Count)")
+        Check "crash1 the screen is handed back to the original desktop" (Wait-Until { [FpProbe]::InputDesktopName() -eq "Default" } 30) ([FpProbe]::InputDesktopName())
+        Assert-Restored "crash1" $baseline
+        Check "crash1 no FairPlay process remains" (Wait-Until { (Fp-Only).Count -eq 0 } 30) ((Fp-Only | ForEach-Object { $_.Name }) -join ",")
+        Assert-KeysFree "crash1"
+        $restore = Start-Process -FilePath $exe -ArgumentList "--restore-only" -PassThru -Wait
+        Check "crash1 the restore command finds a consistent journal and exits 0" ($restore.ExitCode -eq 0) ("exit=$($restore.ExitCode)")
+        Assert-Restored "crash1-after-restore-only" $baseline
+        Save-AppLogs "crash1-recovered"
+        $status = Srv
+        Check "crash1 the attempt is still open on the server (a crash is not a leave)" ($status.attempt.state -eq "progress") ($status.attempt.state)
+    }
+    [void](Quit-App "crash1")
+
+    # ---------------------------------------------------------------- 4. exam 3: relaunch after the crash resumes the same attempt
+    $loadsBefore = @((Srv).loads).Count
+    $process = Start-Exam "resume"
+    if ((Wait-Locked "resume") -and (Wait-Until { @((Srv).loads).Count -gt $loadsBefore -and @((Srv).loads)[-1].roundtrip -ne $null } 90)) {
+        $status = Srv
+        $last = @($status.loads)[-1]
+        Check "resume the server reused the same open attempt for the same device (re-entry)" ($status.attempt.state -in @("progress", "started")) ($status.attempt.state)
+        Check "resume the previous run's cookie was cleared before the first page" ($last.stale_cookie -eq $false) (($status.loads | ConvertTo-Json -Compress))
+        Check "resume the previous run's browser storage was cleared before the first page" ($null -eq $last.prior_marker) (($status.loads | ConvertTo-Json -Compress))
+        Assert-Locked "resume" $baseline
+        [void](SrvPost "/test/arm-handin" @{ armed = $true })
+        Check "resume the page handed in" (Wait-Until { (Srv).attempt.state -eq "submitted" } 30) ((Srv).attempt.state)
+        Check "resume the app unlocked" (Wait-Until { (Locked-State) -ne 1 } 90) ("locked=$(Locked-State)")
+        Assert-Restored "resume" $baseline
+    }
+    [void](Quit-App "resume")
+
+    # ---------------------------------------------------------------- 5. exam 4: everything is killed at once, then the app is started again
+    $process = Start-Exam "crash2"
+    if ((Wait-Locked "crash2") -and (Wait-ExamPage "crash2")) {
+        Start-Sleep -Seconds 3
+        Show-Procs "before-kill-all"
+        foreach ($proc in (Fp-Only)) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
+        Log "crash2 killed every FairPlay process"
+        Start-Sleep -Seconds 3
+        Log ("crash2 right after: input desktop=" + [FpProbe]::InputDesktopName() + " policies differ: " + ((Diff-Policies $baseline (Get-Policies)).Count))
+        Shot "crash2-after-kill"
+        # the next start recovers: policies back, the screen returned, and the app opens normally
+        $process = Start-Exam "crash2-restart" $false
+        Check "crash2 after the restart every per-user policy value is back as before" (Wait-Until { (Diff-Policies $baseline (Get-Policies)).Count -eq 0 } 60) ((Diff-Policies $baseline (Get-Policies)) -join "; ")
+        Check "crash2 the restarted app is not locked" ((Locked-State) -ne 1) ("state=$(Locked-State)")
+        Check "crash2 the restore command finds a consistent journal and exits 0" ((Start-Process -FilePath $exe -ArgumentList "--restore-only" -PassThru -Wait).ExitCode -eq 0)
+        Save-AppLogs "crash2-recovered"
+        Assert-KeysFree "crash2"
+    }
+    [void](Quit-App "crash2")
+    Assert-Restored "final" $baseline
+
+    # ---------------------------------------------------------------- 6. uninstall
+    $uninstaller = Start-Process -FilePath $Setup -ArgumentList @("--uninstall", "--quiet") -PassThru
+    $done = $uninstaller.WaitForExit(300000)
+    Check "uninstaller finishes" ($done -and $uninstaller.ExitCode -eq 0) ("exit=$($uninstaller.ExitCode)")
+    Check "the application folder is removed" (Wait-Until { -not (Test-Path -LiteralPath $installRoot) } 60)
+} catch {
+    Check "the run completed without an unexpected error" $false ($_ | Out-String)
+} finally {
+    try { Shot "99-end" } catch { }
+    try { Save-AppLogs "final" } catch { }
+    foreach ($proc in (Fp-Only)) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
+    $failed = @($script:checks | Where-Object { -not $_.passed })
+    [ordered]@{
+        scope = "installed (development-feature) app, standard user, real WebView2 exam view, real lockdown, real input and clipboard, signed Connect v2 protocol against tools/e2e-win-server.py"
+        passed = $script:checks.Count - $failed.Count
+        failed = $failed.Count
+        checks = $script:checks.ToArray()
+    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $Root "e2e-result.json") -Encoding utf8
+    $exitCode = if ($failed.Count -eq 0 -and $script:checks.Count -gt 0) { 0 } else { 1 }
+    Log "student run finished: checks=$($script:checks.Count) failed=$($failed.Count)"
+    Set-Content -LiteralPath (Join-Path $Root "student.exit") -Value $exitCode -Encoding ascii
+}
+exit $exitCode
