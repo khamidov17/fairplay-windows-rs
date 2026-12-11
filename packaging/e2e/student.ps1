@@ -124,8 +124,10 @@ function Host-Proc { @(Fp-Only | Where-Object { $_.Name -imatch '^FairPlay\.Shel
 function Child-Proc { @(Fp-Only | Where-Object { $_.Name -imatch '^FairPlay\.Shell' -and $_.CommandLine -match '--exam-desktop' }) }
 function Watchdog-Proc { @(Fp-Only | Where-Object { $_.Name -imatch 'watchdog' }) }
 
+# BitBlt (and PrintWindow PW_RENDERFULLCONTENT, tried on run 48743770172) both return a flat fill for the GPU-composited
+# WebView2 exam page on a runner, so screenshots are only evidence for the dialogs and windows GDI can see. What proves the
+# exam page rendered is the server: it saw the page load, the in-page answer and the browser-storage round trip.
 function Shot([string]$name) { Log ("screenshot {0}: {1}" -f $name, [FpProbe]::Screenshot((Join-Path $art "$name.bmp"))) }
-function WinShot([string]$name) { Log ("window screenshot {0}: {1}" -f $name, [FpProbe]::WindowShot("FairPlayWindow", (Join-Path $art "$name-window.bmp"))) }
 function Save-AppLogs([string]$tag) {
     $target = Join-Path $art "app-logs-$tag"
     New-Item -ItemType Directory -Force -Path $target | Out-Null
@@ -277,7 +279,6 @@ function Assert-Locked([string]$tag, $baseline) {
     $beating = Wait-Until { (Srv).beats -ge ($before + 2) } 40
     Check "$tag lock heartbeats keep arriving at the server" $beating ("beats $before -> $((Srv).beats)")
     Shot "$tag-locked"
-    WinShot "$tag-locked"
     Save-AppLogs "$tag-locked"
 }
 
@@ -369,7 +370,6 @@ try {
             $unlocked = Wait-Until { (Locked-State) -ne 1 } 90
             Check "exam1 the app unlocked after the signed submitted state" $unlocked ("locked=$(Locked-State)")
             Shot "exam1-unlocked"
-            WinShot "exam1-unlocked"
             Save-AppLogs "exam1-unlocked"
             Assert-Restored "exam1" $baseline
             Assert-KeysFree "exam1"

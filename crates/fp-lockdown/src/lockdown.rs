@@ -487,6 +487,7 @@ impl Lockdown {
 
         // One-off integrity facts at lock (SEB-inspired).
         s.report_lock_facts();
+        s.log("lock", "step: lock facts reported");
 
         let teacher = s.teacher.clone();
         let guard = Arc::new(ProcessGuard::new(
@@ -501,8 +502,10 @@ impl Lockdown {
             Arc::new(move || teacher.current()),
         ));
         *s.processes_lock() = Some(guard);
+        s.log("lock", "step: process guard created");
 
         let hwnd = s.ports.surface.window_handle();
+        s.log("lock", "step: window handle read");
         let sweep_soon = Arc::new(AtomicBool::new(false));
         let foreground = {
             let ev = s.cb.on_event.clone();
@@ -519,8 +522,11 @@ impl Lockdown {
             .with_workers(s.workers.clone())
         };
         s.ports.surface.enter_locked_mode();
+        s.log("lock", "step: window in locked mode");
         s.ports.capture.exclude(hwnd);
+        s.log("lock", "step: window excluded from capture");
         foreground.bring_to_front();
+        s.log("lock", "step: window brought to front");
         control.foreground = Some(foreground);
         if let Some(foreground) = control.foreground.as_mut() {
             foreground.start();
@@ -1263,6 +1269,17 @@ impl Shared {
                 self.event(
                     events::SYNTHETIC_INPUT,
                     &format!("injected input events: {synthetic}"),
+                );
+            }
+            if state.summary != outcome.summary {
+                self.log(
+                    "lock",
+                    &format!(
+                        "check: {} blocked=[{}] pending=[{}]",
+                        outcome.summary,
+                        finding.still_running.join(", "),
+                        finding.pending.join(", ")
+                    ),
                 );
             }
             state.summary = outcome.summary.clone();
