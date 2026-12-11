@@ -61,6 +61,14 @@ mod windows_test {
                 &root.join("relaunched"),
                 &serde_json::to_vec(&args).unwrap(),
             );
+            // a real app signals once its own lock is in force
+            if mode.ends_with("-confirm") {
+                assert!(
+                    fp_windows::relock_confirm::signal_from_env(),
+                    "the relaunched app was not given a confirmation token"
+                );
+                write_atomic(&root.join("confirmed"), b"1");
+            }
             return;
         }
         assert_eq!(
@@ -90,8 +98,10 @@ mod windows_test {
         }
         let restart = match mode {
             "site" => Some(RestartMode::Site),
-            "managed" | "managed-tamper" | "managed-disarmed" => Some(RestartMode::Managed),
-            "native" | "disarmed" => Some(RestartMode::Native),
+            "managed" | "managed-confirm" | "managed-tamper" | "managed-disarmed" => {
+                Some(RestartMode::Managed)
+            }
+            "native" | "native-confirm" | "disarmed" => Some(RestartMode::Native),
             "prelock" => None,
             _ => panic!("unknown test mode"),
         };
@@ -140,6 +150,8 @@ mod windows_test {
         let mut parent = ChildGuard(
             Command::new(parent_image)
                 .arg("--test-parent")
+                // an unconfirmed relaunch must fall back to ordinary recovery quickly in tests
+                .env("FAIRPLAY_RELOCK_WAIT_MS", "1500")
                 .env(ROOT, &fixture.0)
                 .env(MODE, mode)
                 .stdin(Stdio::null())
@@ -192,7 +204,15 @@ mod windows_test {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(helper.wait_for_exit(Duration::from_secs(10)).unwrap());
-        assert_eq!(helper.exit_code().unwrap(), Some(10));
+        let confirm = mode.ends_with("-confirm");
+        // confirmed: the relaunched app holds the lock, physical recovery is skipped (exit 14);
+        // unconfirmed: ordinary recovery, exit 10 as before
+        assert_eq!(
+            helper.exit_code().unwrap(),
+            Some(if confirm { 14 } else { 10 }),
+            "mode {mode}"
+        );
+        assert_eq!(fixture.0.join("confirmed").exists(), confirm);
         if matches!(mode, "prelock" | "disarmed" | "managed-disarmed") {
             assert!(!fixture.0.join("relaunched").exists());
         } else {
@@ -202,7 +222,7 @@ mod windows_test {
                     .unwrap();
             assert_eq!(
                 args,
-                if mode == "native" {
+                if mode.starts_with("native") {
                     vec!["--relock"]
                 } else {
                     vec![]
@@ -217,12 +237,12 @@ mod windows_test {
         assert_eq!(
             snapshot.pending(),
             match mode {
-                "managed" => 1,
+                "managed" | "managed-confirm" => 1,
                 "managed-tamper" => 2,
                 _ => 0,
             }
         );
-        if matches!(mode, "managed" | "managed-tamper") {
+        if matches!(mode, "managed" | "managed-confirm" | "managed-tamper") {
             let decoded: serde_json::Value =
                 serde_json::from_slice(&snapshot.encode().unwrap()).unwrap();
             let events = decoded["entries"].as_array().unwrap();
@@ -248,7 +268,9 @@ mod windows_test {
             "prelock",
             "site",
             "native",
+            "native-confirm",
             "managed",
+            "managed-confirm",
             "disarmed",
             "managed-tamper",
             "managed-disarmed",

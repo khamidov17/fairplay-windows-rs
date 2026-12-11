@@ -111,6 +111,8 @@ pub struct ProcessDetails {
     pub session_id: u32,
     pub image_path: PathBuf,
     pub version: Result<Option<VersionIdentity>, ObservationError>,
+    /// Where the image is and whether it is Microsoft-signed (`crate::process_trust`).
+    pub evidence: fp_core::process_trust::Evidence,
 }
 
 impl std::fmt::Debug for ProcessDetails {
@@ -156,6 +158,7 @@ pub fn inspect_process(snapshot: &SnapshotProcess) -> Result<ProcessDetails, Obs
         return Err(last_error());
     }
     let version = version_identity(&image_path);
+    let evidence = crate::process_trust::evidence_of(&image_path);
     if process.has_exited().map_err(map_io)? {
         return Err(ObservationError::ChangedProcess);
     }
@@ -164,6 +167,7 @@ pub fn inspect_process(snapshot: &SnapshotProcess) -> Result<ProcessDetails, Obs
         session_id,
         image_path,
         version,
+        evidence,
     })
 }
 
@@ -601,6 +605,7 @@ mod tests {
                 description: Some("private-resource-sentinel".into()),
                 product: Some("private-resource-sentinel".into()),
             })),
+            evidence: Default::default(),
         };
         let debug = format!("{details:?}");
         assert!(!debug.contains("private-path-sentinel"));

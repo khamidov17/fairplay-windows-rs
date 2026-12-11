@@ -1,4 +1,5 @@
 use crate::process_consent::AppAction;
+use crate::process_trust::{Identity, Trust};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,11 +34,48 @@ pub fn is_third_party_ime(name: &str) -> bool {
         || IME_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
+/// Is this name on a keep list at all? The name is only a candidate: for system, WebView2 and FairPlay
+/// names [`is_kept_as`] additionally asks for the matching verified identity.
 pub fn is_kept(name: &str, extra_keep: &[&str]) -> bool {
     let name = normalize(name);
     [SYSTEM_KEEP, ACCESSIBILITY_KEEP, VPN_KEEP, extra_keep]
         .iter()
         .any(|entries| entries.contains(&name.as_str()))
+}
+
+/// The identity a keep-listed name has to prove before it is kept. `None`: the name alone is enough
+/// (VPN clients, third-party accessibility tools, the explicit extra list).
+pub fn required_trust(name: &str) -> Option<Trust> {
+    let name = normalize(name);
+    if FAIRPLAY_NAMES.contains(&name.as_str()) {
+        Some(Trust::FairPlay)
+    } else if name == WEBVIEW2_NAME {
+        Some(Trust::WebView2)
+    } else if SYSTEM_KEEP.contains(&name.as_str())
+        || MICROSOFT_ACCESSIBILITY.contains(&name.as_str())
+    {
+        Some(Trust::MicrosoftSystem)
+    } else {
+        None
+    }
+}
+
+/// [`is_kept`] with identity: a system-name keep is granted only to a Microsoft-signed image in a system
+/// folder, `msedgewebview2` only to the WebView2 runtime started by us, FairPlay's names only to FairPlay
+/// itself. Anything unverified is not kept by name (it is treated like any other application).
+pub fn is_kept_as(name: &str, extra_keep: &[&str], trust: Trust) -> bool {
+    if !is_kept(name, extra_keep) {
+        return false;
+    }
+    let name = normalize(name);
+    if extra_keep.contains(&name.as_str()) {
+        return true;
+    }
+    match required_trust(&name) {
+        None => true,
+        Some(Trust::MicrosoftSystem) => trust == Trust::MicrosoftSystem,
+        Some(required) => trust == required,
+    }
 }
 
 pub fn match_kind(name: &str) -> Kind {
@@ -162,6 +200,7 @@ pub fn decide(
     teacher: &AllowedApps,
     extra_keep: &[&str],
     development: Option<&DevelopmentKeeps>,
+    identity: Identity,
 ) -> AppAction {
     let name = normalize(name);
     let original = original
@@ -174,14 +213,24 @@ pub fn decide(
         .as_ref()
         .is_some_and(|original| original != &name && is_denied(original));
     if !denied_original
-        && (is_kept(&name, extra_keep) || development.is_some_and(|dev| dev.0.contains(&name)))
+        && (is_kept_as(&name, extra_keep, identity.trust)
+            || development.is_some_and(|dev| dev.0.contains(&name)))
     {
         return AppAction::Keep;
     }
     if denied_original || is_denied(&name) {
         return AppAction::Kill;
     }
-    if !has_window || is_teacher_allowed(&name, original.as_deref(), teacher) {
+    if is_teacher_allowed(&name, original.as_deref(), teacher) {
+        return AppAction::Keep;
+    }
+    if !has_window {
+        // A background process that appeared after the lock began and is neither a verified system or
+        // FairPlay process nor an explicitly kept helper is an app in the way (never killed: the
+        // polite policy only asks).
+        if identity.newcomer && !identity.trust.is_verified() {
+            return AppAction::Close;
+        }
         return AppAction::Keep;
     }
     AppAction::Close
@@ -419,6 +468,27 @@ pub const THIRD_PARTY_IME: &[&str] = &[
 ];
 
 pub const IME_PREFIXES: &[&str] = &["sogou", "baidu", "qqpinyin", "iflytek"];
+
+/// Names a FairPlay executable at its exact install path may carry.
+pub const FAIRPLAY_NAMES: &[&str] = &[
+    "fairplay.shell",
+    "fairplay.watchdog",
+    "fairplay-shell-development",
+    "fairplay-watchdog-development",
+];
+
+pub const WEBVIEW2_NAME: &str = "msedgewebview2";
+
+/// The Microsoft tools of [`ACCESSIBILITY_KEEP`] (the rest are third-party screen readers).
+pub const MICROSOFT_ACCESSIBILITY: &[&str] = &[
+    "osk",
+    "magnify",
+    "narrator",
+    "livecaptions",
+    "voiceaccess",
+    "tabtip",
+    "tiptsf",
+];
 
 pub const SYSTEM_KEEP: &[&str] = &[
     "explorer",

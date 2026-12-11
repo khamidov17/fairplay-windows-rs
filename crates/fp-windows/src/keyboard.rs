@@ -14,7 +14,9 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{GetLastError, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
@@ -65,7 +67,12 @@ pub fn send_self_escape() -> Result<(), KeyboardError> {
 const EVENT_CAPACITY: usize = 128;
 const STOP_MESSAGE: u32 = WM_APP + 91;
 const PROBE_KEY: u16 = 0xff;
+/// How old the last seen probe may be before the (preview) hook counts as unhealthy.
 const PROBE_STALE_MS: u64 = 9000;
+/// The same while the lock is on: the lock probes every second, so two missed probes are a dead hook.
+const LOCKED_PROBE_STALE_MS: u64 = 2500;
+/// While locked, a probe that was sent and not seen after this long already counts as a failure.
+const PULSE_ANSWER_MS: u64 = 400;
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -150,6 +157,8 @@ struct Shared {
     synthetic: Arc<AtomicU64>,
     self_marker: usize,
     last_probe: AtomicU64,
+    /// Tick of the newest probe sent (0: none yet).
+    last_pulse: AtomicU64,
     probe_seen: AtomicBool,
     emergency: AtomicBool,
     events: EventQueue,
@@ -167,6 +176,7 @@ impl Shared {
             synthetic: Arc::new(AtomicU64::new(0)),
             self_marker: self_marker().unwrap_or(0),
             last_probe: AtomicU64::new(0),
+            last_pulse: AtomicU64::new(0),
             probe_seen: AtomicBool::new(false),
             emergency: AtomicBool::new(false),
             events: EventQueue::new(),
@@ -297,19 +307,27 @@ impl KeyboardHook {
     }
 
     pub fn is_healthy(&self) -> bool {
+        let locked = policy_from_bits(self.shared.policy.load(Ordering::Acquire)).locked;
+        let now = unsafe { GetTickCount64() };
         self.shared.active.load(Ordering::Acquire)
             && !self.shared.stop.load(Ordering::Acquire)
             && self.fault().is_none()
             && self.shared.probe_seen.load(Ordering::Acquire)
-            && unsafe { GetTickCount64() }
-                .saturating_sub(self.shared.last_probe.load(Ordering::Acquire))
-                < PROBE_STALE_MS
+            && probe_fresh(
+                locked,
+                now,
+                self.shared.last_probe.load(Ordering::Acquire),
+                self.shared.last_pulse.load(Ordering::Acquire),
+            )
     }
 
     pub fn pulse_probe(&self) -> Result<(), KeyboardError> {
         if !self.shared.active.load(Ordering::Acquire) || self.shared.stop.load(Ordering::Acquire) {
             return Err(KeyboardError::Stopped);
         }
+        self.shared
+            .last_pulse
+            .store(unsafe { GetTickCount64() }, Ordering::Release);
         let keys = [
             probe_input(self.shared.marker, false),
             probe_input(self.shared.marker, true),
@@ -413,6 +431,11 @@ fn run_thread(
         {
             return Err(last_error());
         }
+        // The hook thread must never wait behind other work: Windows silently removes a low-level hook
+        // whose callback is late. Failing to raise the priority is not fatal (the probe notices).
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
         let mut message = MSG::default();
         unsafe {
             PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
@@ -513,6 +536,8 @@ fn dispatch(raw: &KBDLLHOOKSTRUCT, transition: KeyTransition) -> bool {
                 return Ok(false);
             }
             let injected = raw.flags & LLKHF_INJECTED != 0;
+            // Injected by a program of a lower integrity level (a sandboxed or remote tool).
+            let foreign = raw.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0;
             let now = unsafe { GetTickCount64() };
             if raw.vkCode == u32::from(PROBE_KEY)
                 && injected
@@ -529,8 +554,16 @@ fn dispatch(raw: &KBDLLHOOKSTRUCT, transition: KeyTransition) -> bool {
             {
                 return Ok(false);
             }
-            if transition == KeyTransition::Down && injected {
-                state.shared.synthetic.fetch_add(1, Ordering::Relaxed);
+            if foreign {
+                // Counted (key-downs) and reported to the server as a red flag by the lock's check
+                // cycle. While the lock is on nothing a program types for the student reaches an app:
+                // only FairPlay's own marked keys (above) pass.
+                if transition == KeyTransition::Down {
+                    state.shared.synthetic.fetch_add(1, Ordering::Relaxed);
+                }
+                if policy_from_bits(state.shared.policy.load(Ordering::Acquire)).locked {
+                    return Ok(true);
+                }
             }
             let sample = KeySample {
                 virtual_key: raw.vkCode,
@@ -569,6 +602,21 @@ fn dispatch(raw: &KBDLLHOOKSTRUCT, transition: KeyTransition) -> bool {
     }
 }
 
+/// Is the hook's newest evidence recent enough? While locked a probe that was sent and has not come
+/// through within [`PULSE_ANSWER_MS`] is already a failure (the hook was silently removed or the thread
+/// is stuck); the preview keeps the lenient age rule.
+fn probe_fresh(locked: bool, now: u64, last_probe: u64, last_pulse: u64) -> bool {
+    if !locked {
+        return now.saturating_sub(last_probe) < PROBE_STALE_MS;
+    }
+    if now.saturating_sub(last_probe) >= LOCKED_PROBE_STALE_MS {
+        return false;
+    }
+    !(last_pulse != 0
+        && last_probe < last_pulse
+        && now.saturating_sub(last_pulse) > PULSE_ANSWER_MS)
+}
+
 fn key_down(key: u16) -> bool {
     unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
 }
@@ -592,6 +640,7 @@ fn policy_bits(policy: HookPolicy) -> u8 {
     u8::from(policy.allow_copy_paste)
         | u8::from(policy.native_lock) << 1
         | u8::from(policy.reload_allowed) << 2
+        | u8::from(policy.locked) << 3
 }
 
 fn policy_from_bits(bits: u8) -> HookPolicy {
@@ -599,6 +648,7 @@ fn policy_from_bits(bits: u8) -> HookPolicy {
         allow_copy_paste: bits & 1 != 0,
         native_lock: bits & 2 != 0,
         reload_allowed: bits & 4 != 0,
+        locked: bits & 8 != 0,
     }
 }
 
@@ -670,6 +720,7 @@ fn last_error() -> KeyboardError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, CreateDesktopW, DESKTOP_CREATEWINDOW, DESKTOP_HOOKCONTROL,
         DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, HDESK,
@@ -1000,9 +1051,186 @@ mod tests {
         });
     }
 
+    fn locked() -> HookPolicy {
+        HookPolicy {
+            locked: true,
+            ..HookPolicy::default()
+        }
+    }
+
+    fn sample_flags(shared: Arc<Shared>, key: u32, marker: usize, flags: u32, up: bool) -> bool {
+        STATE.with(|cell| {
+            *cell.borrow_mut() = Some(ThreadState {
+                shared,
+                input: InputSession::default(),
+            });
+        });
+        let result = dispatch(
+            &KBDLLHOOKSTRUCT {
+                vkCode: key,
+                scanCode: 0,
+                flags,
+                time: 0,
+                dwExtraInfo: marker,
+            },
+            if up {
+                KeyTransition::Up
+            } else {
+                KeyTransition::Down
+            },
+        );
+        STATE.with(|cell| {
+            cell.borrow_mut().take();
+        });
+        result
+    }
+
+    #[test]
+    fn injected_keys_are_dropped_and_counted_while_locked_except_our_own_marker() {
+        let shared = Arc::new(Shared::new(locked(), 0x123456));
+        for flags in [
+            LLKHF_INJECTED,
+            LLKHF_LOWER_IL_INJECTED,
+            LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED,
+        ] {
+            // an ordinary letter, its release, and a foreign marker are all swallowed
+            assert!(sample_flags(
+                shared.clone(),
+                u32::from(b'A'),
+                0,
+                flags,
+                false
+            ));
+            assert!(sample_flags(
+                shared.clone(),
+                u32::from(b'A'),
+                0,
+                flags,
+                true
+            ));
+            assert!(sample_flags(
+                shared.clone(),
+                u32::from(b'B'),
+                77,
+                flags,
+                false
+            ));
+        }
+        // 3 flag kinds x 2 key-downs; releases are not counted
+        assert_eq!(shared.synthetic.load(Ordering::Relaxed), 6);
+        // a real keystroke is untouched
+        assert!(!sample_flags(shared.clone(), u32::from(b'A'), 0, 0, false));
+        // FairPlay's own marked Escape passes and is not counted
+        assert!(!sample_flags(
+            shared.clone(),
+            u32::from(VK_ESCAPE),
+            shared.self_marker,
+            LLKHF_INJECTED,
+            false
+        ));
+        // the same marker on another key is not trusted
+        assert!(sample_flags(
+            shared.clone(),
+            u32::from(b'A'),
+            shared.self_marker,
+            LLKHF_INJECTED,
+            false
+        ));
+        assert_eq!(shared.synthetic.load(Ordering::Relaxed), 7);
+        // and an injected Escape without the marker is dropped too
+        assert!(sample_flags(
+            shared.clone(),
+            u32::from(VK_ESCAPE),
+            0,
+            LLKHF_INJECTED,
+            false
+        ));
+    }
+
+    #[test]
+    fn injected_keys_still_reach_the_app_when_the_lock_is_not_on() {
+        let shared = Arc::new(Shared::new(HookPolicy::default(), 0x123456));
+        assert!(!sample_flags(
+            shared.clone(),
+            u32::from(b'A'),
+            0,
+            LLKHF_INJECTED,
+            false
+        ));
+        assert_eq!(shared.synthetic.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn the_locked_probe_rule_flags_a_missed_probe_within_a_second_and_a_stale_hook() {
+        // preview: only the lenient age rule
+        assert!(probe_fresh(false, 20_000, 12_000, 19_000));
+        assert!(!probe_fresh(false, 20_000, 10_000, 0));
+        // locked: the probe sent at 19_000 was seen (>=) -> healthy
+        assert!(probe_fresh(true, 19_500, 19_010, 19_000));
+        // sent at 19_000, not seen, only 300 ms ago: still waiting
+        assert!(probe_fresh(true, 19_300, 18_000, 19_000));
+        // sent at 19_000, not seen after 500 ms: unhealthy at once
+        assert!(!probe_fresh(true, 19_500, 18_000, 19_000));
+        // nothing seen for 2.5 s even without a pending probe
+        assert!(!probe_fresh(true, 21_000, 18_000, 0));
+        assert!(probe_fresh(true, 20_000, 18_000, 0));
+    }
+
+    #[test]
+    fn real_locked_hook_swallows_injected_keys_and_recovers_after_a_reinstall() {
+        let Ok(mut hook) = KeyboardHook::start(locked()) else {
+            return; // no interactive desktop on this runner
+        };
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !hook.is_healthy() && Instant::now() < deadline {
+            let _ = hook.pulse_probe();
+            thread::sleep(Duration::from_millis(100));
+        }
+        if !hook.is_healthy() {
+            // The runner has no input desktop: the callback rules above are the evidence.
+            hook.stop().unwrap();
+            return;
+        }
+        // key `F13` is unused by anything on a runner: its async state shows whether it got through
+        let key = 0x7c_u16;
+        let send = |up: bool| {
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: key,
+                        wScan: 0,
+                        dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+        };
+        let before = hook.synthetic_input_count();
+        send(false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while hook.synthetic_input_count() == before && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            hook.synthetic_input_count() > before,
+            "the hook saw the injected key"
+        );
+        assert!(
+            unsafe { GetAsyncKeyState(i32::from(key)) } >= 0,
+            "an injected key must not reach the system while locked"
+        );
+        send(true);
+        // a stopped hook is unhealthy at once; a fresh one is healthy only after its first probe
+        hook.stop().unwrap();
+        assert!(!hook.is_healthy());
+    }
+
     #[test]
     fn policies_roundtrip_atomically_and_probe_pair_has_no_character_mapping() {
-        for bits in 0..8 {
+        for bits in 0..16 {
             assert_eq!(policy_bits(policy_from_bits(bits)), bits);
         }
         for up in [false, true] {

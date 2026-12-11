@@ -27,6 +27,7 @@ pub mod outbox;
 pub mod polite;
 pub mod process_consent;
 pub mod process_policy;
+pub mod process_trust;
 pub mod proxy;
 pub mod proxy_auth;
 pub mod recovery;

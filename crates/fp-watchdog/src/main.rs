@@ -64,6 +64,30 @@ fn finish_recovery(
     }
 }
 
+/// How long the relaunched app has to confirm that it holds the lock before physical recovery runs.
+#[cfg(any(windows, test))]
+const RELOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[cfg(any(windows, test))]
+fn relock_wait() -> std::time::Duration {
+    #[cfg(debug_assertions)]
+    if let Some(millis) = std::env::var("FAIRPLAY_RELOCK_WAIT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return std::time::Duration::from_millis(millis);
+    }
+    RELOCK_WAIT
+}
+
+/// The exit code after a lock-first recovery: 14 when the relaunched app confirmed it holds the lock and
+/// no physical recovery ran (13 when its crash report or delivery failed). Unconfirmed is never decided
+/// here: that path runs the ordinary recovery and its own codes.
+#[cfg(any(windows, test))]
+fn lock_first_exit(report_failed: bool, delivered: bool) -> u8 {
+    if report_failed || !delivered { 13 } else { 14 }
+}
+
 #[cfg(any(windows, test))]
 fn direct_crash_delivery(restart_requested: bool, launch_succeeded: bool) -> bool {
     !restart_requested || !launch_succeeded
@@ -146,31 +170,83 @@ fn run_windows(arguments: Arguments) -> std::io::Result<u8> {
             Step::RestoreAndRequireRestart => {
                 let mut report_failed = false;
                 let mut pending_report = None;
+                let mut report_done = false;
+                // Lock first: with the restart armed, the app comes back to a locked screen BEFORE
+                // anything is restored. Only its confirmation lets physical recovery be skipped.
+                if monitor.restart_armed() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+                    if let Ok(outcome) =
+                        monitor.with_recovery_lease(&arguments.directory, |lease, intent| {
+                            now.map(|now| {
+                                reporter.persist_crash(
+                                    lease,
+                                    intent == Some(fp_core::watchdog::RestartMode::Managed),
+                                    now,
+                                    0,
+                                )
+                            })
+                        })
+                    {
+                        report_done = true;
+                        match outcome {
+                            Some(Ok(pending)) => pending_report = pending,
+                            _ => report_failed = true,
+                        }
+                    }
+                    // the lease is released again: the new app must be able to take it
+                    let native = monitor.native_restart();
+                    let confirmed = fp_windows::relock_confirm::Confirmation::create()
+                        .ok()
+                        .and_then(|confirmation| {
+                            let mut child = parent_image
+                                .launch_confirmed(native, exam_desktop, confirmation.token())
+                                .ok()?;
+                            let confirmed = confirmation
+                                .wait(relock_wait(), || child.try_wait().ok().flatten().is_none());
+                            if !confirmed {
+                                // never leave an app that did not lock running beside the recovery
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
+                            Some(confirmed)
+                        })
+                        .unwrap_or(false);
+                    if confirmed {
+                        let delivered = delivery.finish_bounded();
+                        return Ok(lock_first_exit(report_failed, delivered));
+                    }
+                    // unconfirmed: restore the PC as before, relaunch once more, and report
+                }
                 return Ok(
                     match monitor.recover_with_intent(&arguments.directory, |lease, intent| {
                         let restored = fp_lockdown::win::ports::restore_shell_and_machine(lease);
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .ok()
-                            .and_then(|duration| i64::try_from(duration.as_millis()).ok());
-                        report_failed = now.is_none_or(|now| {
-                            match reporter.persist_crash(
-                                lease,
-                                intent == Some(fp_core::watchdog::RestartMode::Managed),
-                                now,
-                                if intent.is_some() {
-                                    0
-                                } else {
-                                    delivery.reserved_until(now)
-                                },
-                            ) {
-                                Ok(pending) => {
-                                    pending_report = pending;
-                                    false
+                        if !report_done {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()
+                                .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+                            report_failed = now.is_none_or(|now| {
+                                match reporter.persist_crash(
+                                    lease,
+                                    intent == Some(fp_core::watchdog::RestartMode::Managed),
+                                    now,
+                                    if intent.is_some() {
+                                        0
+                                    } else {
+                                        delivery.reserved_until(now)
+                                    },
+                                ) {
+                                    Ok(pending) => {
+                                        pending_report = pending;
+                                        false
+                                    }
+                                    Err(_) => true,
                                 }
-                                Err(_) => true,
-                            }
-                        });
+                            });
+                        }
                         if restored {
                             Ok(())
                         } else {
@@ -234,6 +310,20 @@ mod tests {
                 assert!(launched.get());
                 assert_eq!(code, if report_failed || !delivered { 13 } else { 10 });
             }
+        }
+    }
+
+    #[test]
+    fn a_confirmed_lock_skips_recovery_and_has_its_own_exit_codes() {
+        assert_eq!(lock_first_exit(false, true), 14);
+        assert_eq!(lock_first_exit(true, true), 13);
+        assert_eq!(lock_first_exit(false, false), 13);
+        // the confirmation window is bounded: a PC is never left locked waiting for an app
+        assert!(RELOCK_WAIT >= std::time::Duration::from_secs(5));
+        assert!(RELOCK_WAIT <= std::time::Duration::from_secs(60));
+        // none of the lock-first codes collides with the existing recovery codes
+        for code in [0u8, 4, 10, 11, 12, 13] {
+            assert_ne!(lock_first_exit(false, true), code);
         }
     }
 

@@ -2,6 +2,7 @@ use crate::process_observation::{self, ProcessDetails};
 use crate::runtime::{ApplicationLease, ProcessIdentity, ProcessWatch};
 use fp_core::process_consent::{ProcessConsent, ProcessId, ProcessMove};
 use fp_core::process_policy::{self, AllowedApps, DevelopmentKeeps};
+use fp_core::process_trust::Identity;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -204,10 +205,12 @@ impl<'a> ProcessEffects<'a> {
         if identity.pid() == self.lease.owner().pid() {
             return Err(EffectError::Excluded);
         }
-        let row = process_observation::snapshot_processes()
-            .map_err(|_| EffectError::Unavailable)?
-            .into_iter()
+        let rows =
+            process_observation::snapshot_processes().map_err(|_| EffectError::Unavailable)?;
+        let row = rows
+            .iter()
             .find(|row| row.pid == identity.pid())
+            .cloned()
             .ok_or(EffectError::Changed)?;
         let details =
             process_observation::inspect_process(&row).map_err(|_| EffectError::Unavailable)?;
@@ -239,6 +242,11 @@ impl<'a> ProcessEffects<'a> {
             &context.policy.teacher,
             &extra,
             context.policy.development.as_ref(),
+            Identity {
+                trust: crate::process_trust::trust_of(&details, &row, &rows),
+                // the pre-lock question and the consent actions never treat a background process as new
+                newcomer: false,
+            },
         );
         let started_ticks = identity
             .legacy_ticks()

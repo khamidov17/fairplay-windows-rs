@@ -25,6 +25,8 @@ pub const CLIENT_ACCESSIBILITY_HIJACK: &str = "client_accessibility_hijack";
 pub const CLIENT_CUSTOM_CURSOR: &str = "client_custom_cursor";
 pub const CLIENT_MACHINE_POLICY: &str = "client_machine_policy";
 pub const CLIENT_LOCK_MODE: &str = "client_lock_mode";
+/// The keyboard hook failed a probe: the screen was covered and the hook reinstalled.
+pub const CLIENT_KEYBOARD_HOOK_FAILED: &str = "client_keyboard_hook_failed";
 pub const CLIENT_WINDOW_HIDDEN: &str = "client_window_hidden";
 pub const CLIENT_WINDOW_HIDE_FAILED: &str = "client_window_hide_failed";
 pub const WIN_CHECK_ERROR: &str = "win_check_error";

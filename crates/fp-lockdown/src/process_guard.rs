@@ -19,8 +19,11 @@
 use crate::events::{self, EventSink};
 use crate::hider::HiddenApps;
 use crate::polite::{AppInWay, PoliteLock, kept_open_text};
-use crate::ports::{Clock, DesktopHost, ProcessEntry, ProcessHost, ProcessRules};
+use crate::ports::{
+    Clock, DesktopHost, ProcessEntry, ProcessHost, ProcessRules, trust_of_processes,
+};
 use fp_core::process_consent::{AppAction, ProcessId, ProcessMove};
+use fp_core::process_trust::Identity;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -90,6 +93,17 @@ struct State {
     closing: HashMap<(u32, u64), Closing>,
     asked_by_name: HashMap<String, (u64, u64)>,
     disposed: bool,
+    /// The processes that were running when the first sweep of this lock began (pid + start time).
+    baseline: Baseline,
+}
+
+/// The pre-lock process baseline and what one enumeration found that is not in it.
+#[derive(Default)]
+struct Baseline {
+    known: Option<HashSet<(u32, u64)>>,
+    /// Unverified windowless processes of our session that were not in the baseline, of the last
+    /// enumeration: `(friendly name, detail)`.
+    newcomers: Vec<(String, String)>,
 }
 
 type SleepFn = Arc<dyn Fn(u64) + Send + Sync>;
@@ -154,26 +168,55 @@ impl ProcessGuard {
     }
 
     /// What the policy says about every running process except this one.
-    fn enumerate(&self, allowed: &[String]) -> Vec<Entry> {
+    fn enumerate(&self, allowed: &[String], baseline: &mut Baseline) -> Vec<Entry> {
         let me = self.procs.my_pid();
         let my_session = self.procs.my_session();
         let windowed = self.desktop.app_window_pids();
         let mut entries = Vec::new();
-        for p in self.procs.processes() {
+        let processes = self.procs.processes();
+        let trust = trust_of_processes(&processes, me);
+        // The first enumeration is the baseline: everything running then is accepted as it is. Only
+        // what appears later can be a newcomer.
+        let known = baseline.known.get_or_insert_with(|| {
+            processes
+                .iter()
+                .map(|p| (p.pid, p.start_ticks))
+                .collect::<HashSet<_>>()
+        });
+        baseline.newcomers.clear();
+        for p in &processes {
             if p.pid == me || p.name.is_empty() {
                 continue;
             }
             // Identity from the executable's own version resource (OriginalFilename), not only
             // its file name: a renamed AnyDesk is still AnyDesk.
             let has_window = windowed.contains(&p.pid) || self.hidden_apps.contains(p.pid);
+            let trust = trust.get(&p.pid).copied().unwrap_or_default();
+            // A process whose start time cannot be read cannot be matched against the baseline:
+            // it is a newcomer only when it was not known by pid either.
+            let newcomer = !known.contains(&(p.pid, p.start_ticks))
+                && p.session_id == my_session
+                && p.start_ticks != 0;
+            let identity = Identity { trust, newcomer };
             let action = self.rules.decide(
                 &p.name,
                 p.original_name.as_deref(),
                 has_window,
                 allowed,
                 &self.extra_keep,
+                identity,
             );
-            entries.push(self.entry_of(&p, action, my_session));
+            if newcomer && !has_window && !trust.is_verified() && action == AppAction::Close {
+                baseline.newcomers.push((
+                    self.rules.friendly_name(
+                        &p.name,
+                        p.description.as_deref(),
+                        p.product.as_deref(),
+                    ),
+                    p.name.clone(),
+                ));
+            }
+            entries.push(self.entry_of(p, action, my_session));
         }
         entries
     }
@@ -216,7 +259,18 @@ impl ProcessGuard {
             return Finding::default();
         }
         let now = self.clock.now_ms();
-        let entries = self.enumerate(&allowed);
+        let mut baseline = std::mem::take(&mut state.baseline);
+        let entries = self.enumerate(&allowed, &mut baseline);
+        for (friendly, name) in std::mem::take(&mut baseline.newcomers) {
+            // A background process that was not running when the lock began and cannot prove it is a
+            // Microsoft system or FairPlay process: reported, then handled like an app in the way.
+            self.report_once(
+                &mut state,
+                &format!("newcomer:{}", name.to_lowercase()),
+                &format!("unverified background process: {friendly}"),
+            );
+        }
+        state.baseline = baseline;
         let mut seen: HashSet<(u32, u64)> = HashSet::new();
 
         for e in &entries {
@@ -382,7 +436,8 @@ impl ProcessGuard {
             return Vec::new();
         }
         drop(state);
-        self.enumerate(allowed)
+        // Listing only: nothing is a newcomer (the baseline is the lock's own, not this call's).
+        self.enumerate(allowed, &mut Baseline::default())
     }
 
     /// The apps the lock would close (the question before the lock under the polite policy):
@@ -414,7 +469,7 @@ impl ProcessGuard {
             if state.disposed {
                 return Vec::new();
             }
-            for e in self.enumerate(allowed) {
+            for e in self.enumerate(allowed, &mut Baseline::default()) {
                 let id = ProcessId {
                     pid: e.pid,
                     started_ticks: e.start_ticks,
@@ -488,7 +543,10 @@ impl ProcessGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::{Events, FakeClock, FakeDesktop, FakeProcesses, FakeRules, entry};
+    use crate::testkit::{
+        Events, FakeClock, FakeDesktop, FakeProcesses, FakeRules, entry, system_entry,
+        webview_entry,
+    };
     use fp_core::process_consent::{ClosePolicy, PreLockChoice};
     use std::sync::atomic::Ordering;
 
@@ -783,6 +841,63 @@ mod tests {
         r.desktop.with(|s| s.windows.clear());
         let f = r.guard.sweep(false, false);
         assert_eq!(f.next_wake_ms, None);
+    }
+
+    // ---- background newcomers (hardening 2026-12-11) ----
+
+    #[test]
+    fn a_windowless_unverified_newcomer_is_reported_and_asked_but_the_baseline_is_accepted() {
+        let r = rig();
+        // running before the lock: part of the baseline, however unknown
+        r.procs.add(entry(90, 4, "oldhelper.exe", 900));
+        r.guard.sweep(false, false);
+        assert!(r.procs.asked().is_empty());
+        // started after the lock began
+        r.procs.add(entry(91, 4, "svchost.exe", 1_000));
+        r.guard.sweep(false, false);
+        assert_eq!(r.procs.asked(), vec![91]);
+        assert_eq!(
+            blocked(&r),
+            vec!["unverified background process: svchost", "closed: svchost"]
+        );
+        // reported once, not on every sweep
+        r.guard.sweep(false, false);
+        assert_eq!(
+            blocked(&r)
+                .iter()
+                .filter(|d| d.starts_with("unverified"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_verified_or_windowed_or_other_session_newcomer_is_not_a_background_finding() {
+        let r = rig();
+        r.guard.sweep(false, false);
+        r.procs.add(system_entry(92, 4, "svchost.exe", 2_000));
+        r.procs.add(webview_entry(93, 1, 2_100));
+        r.procs.add(entry(94, 1, "mychild.exe", 2_200));
+        let mut foreign = entry(95, 4, "other.exe", 2_300);
+        foreign.session_id = Some(7);
+        r.procs.add(foreign);
+        r.guard.sweep(false, false);
+        assert!(r.procs.asked().is_empty() && r.procs.killed().is_empty());
+        assert!(blocked(&r).is_empty());
+    }
+
+    #[test]
+    fn under_the_polite_policy_a_newcomer_is_only_asked_after_the_students_yes() {
+        let r = rig();
+        r.polite.set_policy(ClosePolicy::Polite);
+        r.guard.sweep(false, false);
+        r.procs.add(entry(96, 4, "dropper.exe", 3_000));
+        r.guard.sweep(false, false);
+        assert!(r.procs.asked().is_empty() && r.procs.killed().is_empty());
+        assert!(blocked(&r).contains(&"unverified background process: dropper".to_owned()));
+        let f = r.guard.sweep(false, false);
+        assert!(f.still_running.is_empty());
+        assert!(r.procs.killed().is_empty());
     }
 
     // ---- polite ----

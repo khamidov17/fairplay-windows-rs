@@ -4,6 +4,7 @@
 use super::sys::{self, Root};
 use fp_core::process_consent::AppAction;
 use fp_core::process_policy::{self, AllowedApps};
+use fp_core::process_trust::Identity;
 use fp_lockdown::ports::{DisplayFacts, ProcessEntry, ProcessHost, ProcessRules, SystemProbe};
 use fp_windows::process_observation::{self, SnapshotProcess};
 use fp_windows::runtime::{ProcessIdentity, ProcessWatch};
@@ -20,6 +21,10 @@ fn identity_of(pid: u32, start_ticks: u64) -> Option<ProcessIdentity> {
 
 fn entry_of(row: &SnapshotProcess) -> ProcessEntry {
     let details = process_observation::inspect_process(row).ok();
+    let evidence = details
+        .as_ref()
+        .map(|details| details.evidence)
+        .unwrap_or_default();
     let (start_ticks, session_id) = match &details {
         Some(details) => (
             details
@@ -45,6 +50,7 @@ fn entry_of(row: &SnapshotProcess) -> ProcessEntry {
         original_name,
         description,
         product,
+        evidence,
     }
 }
 
@@ -133,6 +139,7 @@ impl ProcessRules for WinProcessRules {
         has_window: bool,
         teacher_allowed: &[String],
         extra_keep: &[String],
+        identity: Identity,
     ) -> AppAction {
         let names = serde_json::Value::Array(
             teacher_allowed
@@ -142,7 +149,7 @@ impl ProcessRules for WinProcessRules {
         );
         let teacher = AllowedApps::from_value(&names);
         let extra: Vec<&str> = extra_keep.iter().map(String::as_str).collect();
-        process_policy::decide(name, original, has_window, &teacher, &extra, None)
+        process_policy::decide(name, original, has_window, &teacher, &extra, None, identity)
     }
 
     fn is_denied(&self, name: &str) -> bool {

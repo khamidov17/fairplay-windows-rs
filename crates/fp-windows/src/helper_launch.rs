@@ -111,6 +111,26 @@ impl VerifiedParentImage {
     }
 
     pub fn launch(self, native: bool, exam_desktop: bool) -> io::Result<()> {
+        self.start(native, exam_desktop, None).map(drop)
+    }
+
+    /// Relaunch asking the new app to confirm through the named event `token` once its own lock is in
+    /// force. The returned child handle lets the caller see whether it is still alive or end it.
+    pub fn launch_confirmed(
+        &self,
+        native: bool,
+        exam_desktop: bool,
+        token: &str,
+    ) -> io::Result<std::process::Child> {
+        self.start(native, exam_desktop, Some(token))
+    }
+
+    fn start(
+        &self,
+        native: bool,
+        exam_desktop: bool,
+        confirm: Option<&str>,
+    ) -> io::Result<std::process::Child> {
         let mut command = std::process::Command::new(&self.0.path);
         if exam_desktop {
             command.arg("--exam-desktop");
@@ -118,14 +138,15 @@ impl VerifiedParentImage {
         if native {
             command.arg("--relock");
         }
-        let child = command
+        if let Some(token) = confirm {
+            command.env(crate::relock_confirm::ENV, token);
+        }
+        command
             .current_dir(self.0.path.parent().ok_or_else(invalid)?)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()?;
-        drop(child);
-        Ok(())
+            .spawn()
     }
 }
 

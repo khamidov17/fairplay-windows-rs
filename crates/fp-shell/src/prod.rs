@@ -50,6 +50,11 @@ fn smoke_site(args: &[String]) -> Option<String> {
 }
 
 pub fn run() -> i32 {
+    // First thing, before any window, hook or WebView2: protect this process (never the WebView2 ones).
+    let hardening = fp_windows::process_hardening::apply();
+    if !hardening.all_applied() {
+        eprintln!("process hardening: {}", hardening.summary());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--version"] {
         println!("{}", fp_app::config::APP_VERSION);
