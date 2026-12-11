@@ -136,18 +136,16 @@ pub fn start(args: &[String], config: &AppConfig) -> Startup {
                     Startup::Exit(0)
                 }
                 HostResult::Unavailable => {
-                    if !fp_lockdown::exam_desktop::may_fall_back_to_normal_desktop(
-                        config.require_separate_desktop(),
-                    ) {
-                        crate::diagnostics::write(
-                            "desktop",
-                            "the exam desktop is required and could not be used; not falling back to the normal desktop",
-                        );
-                        eprintln!(
-                            "FairPlay could not start its separate exam screen. The exam has not started."
-                        );
-                        return Startup::Exit(2);
-                    }
+                    // Not silent: the app continues on the normal desktop for its start page and updates, but an
+                    // exam cannot lock there when the separate desktop is required (the lock's own check blocks it
+                    // with "could not open the secure exam screen" and reports client_lock_fallback).
+                    crate::diagnostics::write(
+                        "desktop",
+                        &format!(
+                            "the exam desktop is unavailable; continuing on the normal desktop (separate desktop required: {})",
+                            config.require_separate_desktop()
+                        ),
+                    );
                     Startup::Continue(Session {
                         child: false,
                         restore: false,

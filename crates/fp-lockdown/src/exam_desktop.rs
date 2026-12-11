@@ -43,14 +43,6 @@ pub fn separate_desktop_enabled(is_dev_build: bool, env_value: Option<&str>) -> 
     !is_dev_build || env_value != Some("0")
 }
 
-/// May the shell run the exam on the normal desktop when the exam desktop could not be created or its app did not
-/// come up? Never when the build or the server config requires the separate desktop: a required separate desktop must
-/// not silently turn into a lock on the student's normal desktop (the C# lock check blocks such an exam later, after
-/// the student has already been shown the exam on the wrong desktop; the shell now refuses to start at all).
-pub fn may_fall_back_to_normal_desktop(separate_desktop_required: bool) -> bool {
-    !separate_desktop_required
-}
-
 /// The same quoting rule as the C# host: plain when non-empty without space, tab or quote;
 /// otherwise wrapped in quotes with embedded quotes backslash-escaped.
 pub fn quote_arg(arg: &str) -> String {
@@ -249,12 +241,6 @@ mod tests {
             marker_exists: marker,
             input,
         }
-    }
-
-    #[test]
-    fn a_required_separate_desktop_never_falls_back_to_the_normal_desktop() {
-        assert!(!may_fall_back_to_normal_desktop(true));
-        assert!(may_fall_back_to_normal_desktop(false));
     }
 
     #[test]
