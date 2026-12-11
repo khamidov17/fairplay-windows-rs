@@ -68,34 +68,60 @@ fn location(path: &Path) -> io::Result<(fp_windows::state_files::StateFiles, &st
     ))
 }
 
+/// Under test a failed journal operation names itself in the captured output, so a flaky run shows which operation
+/// failed and with which OS error instead of only a later assertion.
+#[cfg(windows)]
+fn traced<T>(operation: &str, path: &Path, result: io::Result<T>) -> io::Result<T> {
+    #[cfg(test)]
+    if let Err(error) = &result
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("journal {operation} {}: {error:?}", path.display());
+    }
+    #[cfg(not(test))]
+    let _ = (operation, path);
+    result
+}
+
 #[cfg(windows)]
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let (files, name) = location(path)?;
-    let _existing = files.read_identified(name, fp_windows::state_files::MAX_STATE_BYTES)?;
-    files.write(name, bytes)
+    let result = (|| {
+        let (files, name) = location(path)?;
+        let _existing = files.read_identified(name, fp_windows::state_files::MAX_STATE_BYTES)?;
+        files.write(name, bytes)
+    })();
+    traced("write", path, result)
 }
 
 #[cfg(windows)]
 pub(crate) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    let (files, name) = location(path)?;
-    let limit = usize::try_from(limit).map_err(|_| io::Error::other("invalid journal bound"))?;
-    files
-        .read_identified(name, limit)?
-        .map(|record| record.0)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    let result = (|| {
+        let (files, name) = location(path)?;
+        let limit =
+            usize::try_from(limit).map_err(|_| io::Error::other("invalid journal bound"))?;
+        files
+            .read_identified(name, limit)?
+            .map(|record| record.0)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    })();
+    traced("read", path, result)
 }
 
 pub(crate) fn remove_matching(path: &Path, expected: &[u8]) -> io::Result<()> {
     #[cfg(windows)]
     {
-        let (files, name) = location(path)?;
-        let Some((bytes, identity)) = files.read_identified(name, expected.len().max(1))? else {
-            return Ok(());
-        };
-        if bytes != expected {
-            return Err(io::Error::other("journal changed before deletion"));
-        }
-        files.remove_identified(name, &identity, expected)
+        let result = (|| {
+            let (files, name) = location(path)?;
+            let Some((bytes, identity)) = files.read_identified(name, expected.len().max(1))?
+            else {
+                return Ok(());
+            };
+            if bytes != expected {
+                return Err(io::Error::other("journal changed before deletion"));
+            }
+            files.remove_identified(name, &identity, expected)
+        })();
+        traced("remove", path, result)
     }
     #[cfg(not(windows))]
     {

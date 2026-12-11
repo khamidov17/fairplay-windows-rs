@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 pub struct BrowserLifecycle {
@@ -7,34 +7,51 @@ pub struct BrowserLifecycle {
     exit_required: bool,
     exited: bool,
     cleanup_pending: usize,
+    first_note: Option<Instant>,
+    trace: Vec<(u64, &'static str)>,
 }
 
 impl BrowserLifecycle {
+    /// Keeps the order and timing of the lifecycle events (milliseconds since the first one) so a shutdown that
+    /// does not settle reports what happened, not only where it stopped.
+    fn note(&mut self, event: &'static str) {
+        let first = *self.first_note.get_or_insert_with(Instant::now);
+        if self.trace.len() < 32 {
+            self.trace.push((first.elapsed().as_millis() as u64, event));
+        }
+    }
+
     pub fn environment_requested(&mut self) {
+        self.note("environment requested");
         self.environment_pending = true;
         self.exit_required = true;
         self.exited = false;
     }
 
     pub fn environment_completed(&mut self) {
+        self.note("environment completed");
         self.environment_pending = false;
     }
 
     pub fn controller_requested(&mut self) {
+        self.note("controller requested");
         self.controller_pending = true;
         self.exit_required = true;
         self.exited = false;
     }
 
     pub fn controller_callback_started(&mut self) {
+        self.note("controller callback started");
         self.controller_pending = true;
     }
 
     pub fn controller_completed(&mut self) {
+        self.note("controller completed");
         self.controller_pending = false;
     }
 
     pub fn browser_exited(&mut self) {
+        self.note("browser exited");
         self.exited = true;
     }
 

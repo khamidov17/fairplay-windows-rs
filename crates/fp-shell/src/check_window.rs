@@ -262,6 +262,8 @@ mod tests {
         let requests = Arc::new(AtomicUsize::new(0));
         let server_stop = stop.clone();
         let server_requests = requests.clone();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server_seen = seen.clone();
         let server = std::thread::spawn(move || {
             while !server_stop.load(Ordering::Acquire) {
                 if let Ok((mut connection, _)) = listener.accept() {
@@ -271,8 +273,15 @@ mod tests {
                         .unwrap();
                     let mut request = [0; 2048];
                     let read = connection.read(&mut request).unwrap_or(0);
+                    let first_line = String::from_utf8_lossy(&request[..read])
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    server_seen.lock().unwrap().push(first_line.clone());
                     assert!(
-                        String::from_utf8_lossy(&request[..read]).starts_with("GET /api/health ")
+                        first_line.starts_with("GET /api/health "),
+                        "unexpected request {first_line:?}"
                     );
                     server_requests.fetch_add(1, Ordering::AcqRel);
                     let body = "{\"min_app_version\":\"99.0.0\"}";
@@ -307,11 +316,11 @@ mod tests {
             } else {
                 app_dialog::test_answer(DIALOG, "again");
             }
+            let first = app_dialog::test_report(DIALOG).expect("a check dialog is open");
             assert!(
-                app_dialog::test_report(DIALOG)
-                    .unwrap()
-                    .body
-                    .starts_with("Checking this PC")
+                first.body.starts_with("Checking this PC"),
+                "attempt {attempt}: {}",
+                first.body
             );
             let until = Instant::now() + Duration::from_secs(60);
             while window.worker.borrow().is_some() && Instant::now() < until {
@@ -325,7 +334,11 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            assert!(window.worker.borrow().is_none());
+            assert!(
+                window.worker.borrow().is_none(),
+                "attempt {attempt}: the check did not finish in 60 s; requests seen: {:?}",
+                seen.lock()
+            );
             let report = app_dialog::test_report(DIALOG).unwrap();
             assert!(
                 report.body.contains("Exam server reachable"),
@@ -339,7 +352,14 @@ mod tests {
         assert!(app_dialog::test_report(DIALOG).is_none());
         window.shutdown();
         stop.store(true, Ordering::Release);
-        server.join().unwrap();
-        assert_eq!(requests.load(Ordering::Acquire), 2);
+        server
+            .join()
+            .unwrap_or_else(|_| panic!("server thread failed; requests seen: {:?}", seen.lock()));
+        assert_eq!(
+            requests.load(Ordering::Acquire),
+            2,
+            "requests seen: {:?}",
+            seen.lock().unwrap()
+        );
     }
 }

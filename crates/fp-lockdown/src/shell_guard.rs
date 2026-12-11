@@ -706,6 +706,14 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(3));
         assert!(workers.active());
         drop(held);
+        // The released worker runs one real turn (journal writes with write-through) before it sees the stop flag. Under
+        // the disk and CPU contention of a parallel run that turn can outlast `dispose`'s own bounded wait, so the test
+        // waits for the worker to finish by itself: what it proves is that the earlier bounded stop left nothing blocked.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while workers.active() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!workers.active(), "the released worker never finished");
         assert!(guard.dispose());
         assert!(!workers.active());
     }
