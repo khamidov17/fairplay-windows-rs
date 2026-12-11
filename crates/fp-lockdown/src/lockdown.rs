@@ -1247,7 +1247,7 @@ impl Shared {
                 .collect();
             seen.sort();
             seen.dedup();
-            let text = seen.join(", ");
+            let text = format!("{} | {}", seen.join(", "), self.ports.desktop.diagnose());
             let mut state = self.state();
             if state.last_candidates != text {
                 self.log(

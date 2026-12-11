@@ -300,6 +300,45 @@ impl DesktopHost for WindowsDesktopHost {
             .collect()
     }
 
+    fn diagnose(&self) -> String {
+        let own = current_thread_desktop_name();
+        let mut text = format!("thread desktop={own:?} flag={}", self.own_desktop_is_exam);
+        unsafe {
+            let mut here: Vec<isize> = Vec::new();
+            EnumWindows(Some(collect_window), &mut here as *mut Vec<isize> as LPARAM);
+            let apps_here = here.iter().filter(|h| Self::app_window(hwnd(**h))).count();
+            text.push_str(&format!(" enum_windows={} app={apps_here}", here.len()));
+            let name = wide("Default");
+            let desk = OpenDesktopW(name.as_ptr(), 0, 0, 0x0001 | 0x0040);
+            if desk.is_null() {
+                text.push_str(&format!(
+                    " open_default_failed={}",
+                    windows_sys::Win32::Foundation::GetLastError()
+                ));
+            } else {
+                let mut there: Vec<isize> = Vec::new();
+                let ok = EnumDesktopWindows(
+                    desk,
+                    Some(collect_window),
+                    &mut there as *mut Vec<isize> as LPARAM,
+                );
+                let apps_there = there.iter().filter(|h| Self::app_window(hwnd(**h))).count();
+                let pids: Vec<String> = there
+                    .iter()
+                    .filter(|h| Self::app_window(hwnd(**h)))
+                    .map(|h| format!("{}:{}", pid_of(hwnd(*h)), class_of(hwnd(*h))))
+                    .collect();
+                text.push_str(&format!(
+                    " default_ok={ok} default_windows={} default_app={apps_there} [{}]",
+                    there.len(),
+                    pids.join(" ")
+                ));
+                CloseDesktop(desk);
+            }
+        }
+        text
+    }
+
     fn app_window_pids(&self) -> BTreeSet<u32> {
         let mut pids = BTreeSet::new();
         for h in self.all_windows() {

@@ -46,6 +46,11 @@ pub trait DesktopHost: Send + Sync {
     /// separate exam desktop, on the normal desktop too. A UWP frame window counts for the pid
     /// of its core window (see `fp_core::process_policy::window_owner_pids`).
     fn app_window_pids(&self) -> BTreeSet<u32>;
+
+    /// Development diagnostics: how this host enumerates windows (desktop, access, counts). Empty by default.
+    fn diagnose(&self) -> String {
+        String::new()
+    }
     /// The windows `WM_CLOSE` must go to for this process: its app windows on any desktop, or
     /// (when `include_hidden`) all its top-level unowned windows, plus UWP frames it owns.
     fn app_windows_of(&self, pid: u32, include_hidden: bool) -> Vec<Hwnd>;
