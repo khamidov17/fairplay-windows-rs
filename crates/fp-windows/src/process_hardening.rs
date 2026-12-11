@@ -299,6 +299,97 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
+    /// A child that applies ONE measure (named by `FAIRPLAY_HARDENING_MEASURE`) and then opens a TCP connection
+    /// to the loopback port in `FAIRPLAY_HARDENING_PORT`, as the app's own transport does.
+    #[test]
+    fn hardened_child_for_the_network_test() {
+        let Some(measure) = std::env::var_os("FAIRPLAY_HARDENING_MEASURE") else {
+            return;
+        };
+        let measure = measure.to_string_lossy().into_owned();
+        let port: u16 = std::env::var("FAIRPLAY_HARDENING_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let applied = match measure.as_str() {
+            "none" => Ok(()),
+            "dacl" => protect_process(),
+            "extension_points" => disable_extension_points(),
+            "image_load" => restrict_image_loads(),
+            "dll_directories" => restrict_dll_directories(),
+            "all" => {
+                let report = apply();
+                assert!(report.all_applied(), "{}", report.summary());
+                Ok(())
+            }
+            other => panic!("unknown measure {other}"),
+        };
+        let connected = std::net::TcpStream::connect(("127.0.0.1", port));
+        println!(
+            "NET {measure} applied={applied:?} connect={}",
+            match &connected {
+                Ok(_) => "ok".to_owned(),
+                Err(error) => format!("error {:?}", error.raw_os_error()),
+            }
+        );
+    }
+
+    /// The hardening must never cost the app its own network (the exam talks to its server through
+    /// `std::net`, which goes through the Winsock provider chain of the machine). Each measure is applied
+    /// alone in a fresh process, then all together.
+    #[test]
+    fn no_hardening_measure_breaks_the_apps_own_loopback_connection() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        let mut report = Vec::new();
+        for measure in [
+            "none",
+            "dacl",
+            "extension_points",
+            "image_load",
+            "dll_directories",
+            "all",
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process_hardening::tests::hardened_child_for_the_network_test",
+                    "--nocapture",
+                ])
+                .env("FAIRPLAY_HARDENING_MEASURE", measure)
+                .env("FAIRPLAY_HARDENING_PORT", port.to_string())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            report.push(
+                text.lines()
+                    .find(|line| line.starts_with("NET "))
+                    .map_or_else(
+                        || format!("{measure}: no answer ({:?})", output.status),
+                        str::to_owned,
+                    ),
+            );
+        }
+        let catalog = std::process::Command::new("netsh")
+            .args(["winsock", "show", "catalog"])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        let providers: Vec<&str> = catalog
+            .lines()
+            .filter(|line| line.trim_start().starts_with("Description:"))
+            .collect();
+        assert!(
+            report.iter().all(|line| line.ends_with("connect=ok")),
+            "{report:#?}\nwinsock providers: {providers:#?}"
+        );
+    }
+
     /// A standard (non-elevated-privilege) caller: the runner is an administrator whose token has
     /// SeDebugPrivilege, and that privilege bypasses every process DACL by design. A real student
     /// (or malware running as the student) never has it, so the probe runs on this thread under a

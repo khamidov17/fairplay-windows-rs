@@ -55,6 +55,7 @@ pub fn run() -> i32 {
     if !hardening.all_applied() {
         eprintln!("process hardening: {}", hardening.summary());
     }
+    let hardening_summary = hardening.summary();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--version"] {
         println!("{}", fp_app::config::APP_VERSION);
@@ -103,6 +104,7 @@ pub fn run() -> i32 {
     } else {
         None
     };
+    crate::diagnostics::write("hardening", &hardening_summary);
     if args.iter().any(|a| a.starts_with(SMOKE_FLAG)) && smoke.is_none() {
         eprintln!("Usage: --smoke-headless=http://127.0.0.1:<port>/<page>");
         return 2;
