@@ -109,6 +109,9 @@ function Start-RustApp([string]$tag) {
         -RedirectStandardOutput (Join-Path $validation "app-$tag-stdout.log") -RedirectStandardError (Join-Path $validation "app-$tag-stderr.log") | Out-Null
 }
 function Stop-App {
+    # Ask politely first so the app flushes its diagnostics log; a killed app loses its buffered lines.
+    foreach ($p in App-Processes) { try { if ($p.MainWindowHandle -ne 0) { [void]$p.CloseMainWindow() } } catch {} }
+    Start-Sleep -Seconds 6
     for ($attempt = 0; $attempt -lt 4; $attempt++) {
         foreach ($p in App-Processes) { try { $p.Kill($true); $p.WaitForExit(5000) | Out-Null } catch {} }
         Start-Sleep -Milliseconds 400

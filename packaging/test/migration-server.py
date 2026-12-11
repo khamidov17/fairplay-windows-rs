@@ -69,7 +69,11 @@ def main():
 
         def setup(self):
             # The TLS handshake runs in the connection's own thread: a browser's idle preconnect must not stall the server.
-            self.request = context.wrap_socket(self.request, server_side=True)
+            try:
+                self.request = context.wrap_socket(self.request, server_side=True)
+            except Exception as error:
+                log({"tls_handshake_failed": str(error), "peer": str(self.client_address[0])})
+                raise
             super().setup()
 
         def reply(self, status, body=b"", content_type="application/json", extra=None):
