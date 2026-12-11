@@ -196,7 +196,7 @@ fn the_exam_opens_on_the_site_browser_profile_and_the_lock_never_wipes_it() {
     assert!(rig.lock.is_locked());
     // The browser the student came from is parked (nothing runs under the lock) but never closed
     // or wiped: its profile carries the sign-in into the exam.
-    assert!(rig.saw(|c| matches!(c, UiCommand::ParkView { view } if *view == site)));
+    assert!(rig.saw(|c| matches!(c, UiCommand::ParkView { view, .. } if *view == site)));
     assert!(
         !rig.saw(|c| matches!(c, UiCommand::CloseView { view, .. } if *view == site)),
         "the site browser is not closed when the exam locks"

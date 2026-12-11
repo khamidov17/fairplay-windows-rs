@@ -64,6 +64,13 @@ fn visit(rig: &mut Rig, view: ViewId, url: &str, title: &str) {
     });
 }
 
+fn last_bar(rig: &Rig) -> Option<f32> {
+    rig.commands.iter().rev().find_map(|c| match c {
+        UiCommand::SetToolbar(state) => Some(state.loading),
+        _ => None,
+    })?
+}
+
 fn nav_query(url: &str) -> Query {
     Query::Navigation(NavInfo {
         kind: fp_core::connect::scope::NavigationKind::Link,
@@ -187,6 +194,122 @@ fn a_challenge_header_starts_a_connect_exam() {
 }
 
 #[test]
+fn cancel_at_the_close_apps_question_stays_on_the_site_page() {
+    let mut rig = started();
+    typed(&mut rig, "school.test/quiz");
+    let view = site_view(&rig);
+    visit(&mut rig, view, "https://school.test/quiz", "Quiz");
+    rig.lock
+        .0
+        .lock()
+        .unwrap()
+        .apps
+        .push(fp_core::polite::AppInWay {
+            id: fp_core::process_consent::ProcessId {
+                pid: 100,
+                started_ticks: 1,
+            },
+            name: "Notepad".into(),
+        });
+    rig.take();
+    rig.send(Event::MainFrameResponse {
+        view,
+        challenge_header: Some(CHALLENGE_SCHOOL.into()),
+        url: "https://school.test/other".into(),
+        http: false,
+    });
+    assert_eq!(rig.dialogs.len(), 1, "the close-apps question is asked");
+    rig.answer("cancel");
+    assert!(
+        !rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })),
+        "the start page must not replace the site page"
+    );
+    assert!(!rig.saw(|c| matches!(c, UiCommand::CloseView { .. })));
+    assert!(!rig.lock.0.lock().unwrap().locked);
+}
+
+#[test]
+fn a_challenged_response_ends_the_loading_bar() {
+    let mut rig = started();
+    typed(&mut rig, "school.test/quiz");
+    let view = site_view(&rig);
+    visit(&mut rig, view, "https://school.test/quiz", "Quiz");
+    rig.send(Event::Toolbar(ToolbarAction::Address(
+        "school.test/exam".into(),
+    )));
+    assert!(last_bar(&rig).is_some_and(|f| f < 1.0), "the load started");
+    rig.send(Event::MainFrameResponse {
+        view,
+        challenge_header: Some(CHALLENGE_SCHOOL.into()),
+        url: "https://evil.test/exam".into(),
+        http: false,
+    });
+    assert_eq!(
+        last_bar(&rig),
+        Some(1.0),
+        "no completion event follows a cancelled response"
+    );
+    // An accepted challenge ends the bar as well (an app in the way keeps the lock waiting).
+    rig.lock
+        .0
+        .lock()
+        .unwrap()
+        .apps
+        .push(fp_core::polite::AppInWay {
+            id: fp_core::process_consent::ProcessId {
+                pid: 100,
+                started_ticks: 1,
+            },
+            name: "Notepad".into(),
+        });
+    rig.send(Event::Toolbar(ToolbarAction::Address(
+        "school.test/exam2".into(),
+    )));
+    assert!(last_bar(&rig).is_some_and(|f| f < 1.0), "the load started");
+    rig.send(Event::MainFrameResponse {
+        view,
+        challenge_header: Some(CHALLENGE_SCHOOL.into()),
+        url: "https://school.test/exam2".into(),
+        http: false,
+    });
+    assert_eq!(last_bar(&rig), Some(1.0));
+}
+
+#[test]
+fn after_the_lock_the_site_browser_shows_its_page_again_or_the_start_page_when_it_has_none() {
+    let mut rig = started();
+    typed(&mut rig, "school.test/quiz");
+    let view = site_view(&rig);
+    rig.send(Event::SourceChanged {
+        view,
+        url: "https://school.test/quiz".into(),
+    });
+    rig.take();
+    rig.app.site_park_for_lock();
+    rig.pump();
+    assert!(rig.saw(|c| matches!(c, UiCommand::ParkView { view: v, resume: true } if *v == view)));
+    rig.take();
+    rig.app
+        .site_show_after_lock(Some("The exam has ended.".into()));
+    rig.pump();
+    assert!(rig.saw(|c| matches!(c, UiCommand::ShowView { view: v } if *v == view)));
+    assert!(!rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })));
+
+    // No page was ever committed: the start page.
+    let mut rig = started();
+    typed(&mut rig, "school.test/quiz");
+    let view = site_view(&rig);
+    rig.take();
+    rig.app.site_park_for_lock();
+    rig.pump();
+    assert!(rig.saw(|c| matches!(c, UiCommand::ParkView { view: v, resume: false } if *v == view)));
+    rig.take();
+    rig.app.site_show_after_lock(None);
+    rig.pump();
+    assert!(rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })));
+}
+
+#[test]
 fn a_challenge_for_another_origin_is_refused_and_nothing_starts() {
     let mut rig = started();
     typed(&mut rig, "school.test/quiz");
@@ -232,7 +355,7 @@ fn a_parked_browser_is_wiped_after_fifteen_minutes() {
     let view = site_view(&rig);
     rig.take();
     rig.send(Event::Toolbar(ToolbarAction::Home));
-    assert!(rig.saw(|c| matches!(c, UiCommand::ParkView { view: v } if *v == view)));
+    assert!(rig.saw(|c| matches!(c, UiCommand::ParkView { view: v, .. } if *v == view)));
     assert!(rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })));
     rig.take();
     rig.advance(Duration::from_secs(60), 14);

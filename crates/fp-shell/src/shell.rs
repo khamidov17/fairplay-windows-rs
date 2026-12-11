@@ -949,6 +949,7 @@ impl Shell {
                     !(st.shared_profile || st.connect_profile)
                 },
                 block_clipboard: view.kind == ViewKind::ConnectExam,
+                challenge_gate: view.kind == ViewKind::Site,
             },
             policy,
             profile: if view.state.borrow().connect_profile {
@@ -2076,9 +2077,13 @@ impl Shell {
                     self.view_command(&view, ViewCommand::Cover(text));
                 }
             }
-            UiCommand::ParkView { view } => {
+            UiCommand::ParkView { view, resume } => {
                 if let Some(view) = self.view_by_brain(view) {
-                    let failed = view.panes.borrow().iter().any(|pane| pane.park().is_err());
+                    let failed = view
+                        .panes
+                        .borrow()
+                        .iter()
+                        .any(|pane| pane.park_resuming(resume).is_err());
                     if failed {
                         self.application_event(Event::ViewFailed {
                             view: view.brain_id,

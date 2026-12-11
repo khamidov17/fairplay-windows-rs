@@ -1877,3 +1877,7 @@ fn exercise_pane_close_failure(shell: &Rc<Shell>, rules: &Rules) {
 
 #[path = "shell_fetch_probe_tests.rs"]
 mod fetch_probe;
+
+#[cfg(test)]
+#[path = "shell_challenge_tests.rs"]
+mod challenge;

@@ -169,6 +169,7 @@ fn open(shell: &Rc<Shell>, kind: Kind, title: &str, width: i32, height: i32) {
             messages: true,
             private: true,
             block_clipboard: false,
+            challenge_gate: false,
         },
         policy: Box::new(HostedPagePolicy::new(nav.clone())),
         profile: "fpd".to_owned(),
