@@ -631,7 +631,8 @@ mod tests {
                 .unwrap(),
         );
         let rows = snapshot_processes().unwrap();
-        let row = rows.iter().find(|row| row.pid == child.0.id()).unwrap();
+        let fake_pid = child.0.id();
+        let row = rows.iter().find(|row| row.pid == fake_pid).unwrap();
         assert!(row.executable_name.eq_ignore_ascii_case("svchost.exe"));
         let details = inspect_process(row).unwrap();
         assert_eq!(details.evidence.class, ImageClass::Other);
@@ -640,10 +641,9 @@ mod tests {
 
         // the real thing: a running svchost from System32 that this user can inspect
         let mut real = 0;
-        for row in rows
-            .iter()
-            .filter(|row| row.executable_name.eq_ignore_ascii_case("svchost.exe"))
-        {
+        for row in rows.iter().filter(|row| {
+            row.executable_name.eq_ignore_ascii_case("svchost.exe") && row.pid != fake_pid
+        }) {
             let Ok(details) = inspect_process(row) else {
                 continue;
             };

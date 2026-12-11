@@ -227,6 +227,53 @@ mod tests {
         assert!(text.ends_with("(A;;0x121400;;;WD)"), "{text}");
     }
 
+    fn diagnostics(pid: u32) -> String {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo,
+        };
+        use windows_sys::Win32::System::Threading::OpenProcess;
+        let privileges = std::process::Command::new("whoami")
+            .arg("/priv")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        let mut text = String::new();
+        unsafe {
+            let handle = OpenProcess(0x0002_0000, 0, pid);
+            if !handle.is_null() {
+                let mut descriptor = std::ptr::null_mut();
+                if GetSecurityInfo(
+                    handle,
+                    SE_KERNEL_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut descriptor,
+                ) == 0
+                {
+                    let mut string = std::ptr::null_mut();
+                    if ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                        descriptor,
+                        SDDL_REVISION_1,
+                        DACL_SECURITY_INFORMATION,
+                        &mut string,
+                        std::ptr::null_mut(),
+                    ) != 0
+                    {
+                        let mut length = 0;
+                        while *string.add(length) != 0 {
+                            length += 1;
+                        }
+                        text = String::from_utf16_lossy(std::slice::from_raw_parts(string, length));
+                    }
+                }
+            }
+        }
+        format!("child DACL: {text}\nprivileges:\n{privileges}")
+    }
+
     /// The hardened process: applies everything, says so, then waits to be killed by the test.
     #[test]
     fn hardened_child_for_the_memory_read_test() {
@@ -315,7 +362,8 @@ mod tests {
             let handle = unsafe { OpenProcess(right, 0, pid) };
             assert!(
                 handle.is_null(),
-                "{name} must be refused for a same-user process"
+                "{name} must be refused for a same-user process\n{}",
+                diagnostics(pid)
             );
             assert_eq!(unsafe { GetLastError() }, 5, "{name}: access denied");
         }
