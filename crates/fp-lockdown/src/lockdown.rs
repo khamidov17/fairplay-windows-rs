@@ -1239,7 +1239,11 @@ impl Shared {
             let mut seen: Vec<String> = g
                 .scan(&self.teacher.current())
                 .iter()
-                .map(|e| format!("{}:{:?}:own_session={}", e.name, e.action, e.own_session))
+                .filter(|e| {
+                    !fp_core::process_policy::SYSTEM_KEEP
+                        .contains(&e.name.trim_end_matches(".exe").to_lowercase().as_str())
+                })
+                .map(|e| format!("{}:{:?}:own={}", e.name, e.action, e.own_session as u8))
                 .collect();
             seen.sort();
             seen.dedup();
