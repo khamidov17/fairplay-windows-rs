@@ -170,7 +170,7 @@ struct Operation {
     external: Cancellation,
     cancelled: AtomicBool,
     deadline: Instant,
-    socket: Mutex<Option<TcpStream>>,
+    socket: Mutex<Option<Arc<TcpStream>>>,
 }
 
 impl Operation {
@@ -573,7 +573,7 @@ fn tls_refused() -> io::Error {
 }
 
 struct DeadlineStream {
-    socket: TcpStream,
+    socket: Arc<TcpStream>,
     operation: Arc<Operation>,
 }
 
@@ -581,7 +581,7 @@ impl Read for DeadlineStream {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         let left = self.operation.io_check()?;
         self.socket.set_read_timeout(Some(left))?;
-        self.socket.read(output)
+        (&*self.socket).read(output)
     }
 }
 
@@ -589,12 +589,12 @@ impl Write for DeadlineStream {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         let left = self.operation.io_check()?;
         self.socket.set_write_timeout(Some(left))?;
-        self.socket.write(input)
+        (&*self.socket).write(input)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.operation.io_check()?;
-        self.socket.flush()
+        (&*self.socket).flush()
     }
 }
 
@@ -625,7 +625,10 @@ fn connect(
         let left = operation.check()?;
         match TcpStream::connect_timeout(&address, left) {
             Ok(socket) => {
-                let shared = socket.try_clone().map_err(|_| TransportError::Network)?;
+                // One handle shared by the worker and the aborting thread. Never `try_clone`: Winsock duplicates a
+                // socket by opening this process with PROCESS_DUP_HANDLE, which the hardened process DACL refuses.
+                let socket = Arc::new(socket);
+                let shared = socket.clone();
                 *operation
                     .socket
                     .lock()

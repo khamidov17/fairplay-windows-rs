@@ -317,13 +317,33 @@ mod tests {
             "extension_points" => disable_extension_points(),
             "image_load" => restrict_image_loads(),
             "dll_directories" => restrict_dll_directories(),
-            "all" => {
+            "all" | "all_request" => {
                 let report = apply();
                 assert!(report.all_applied(), "{}", report.summary());
                 Ok(())
             }
             other => panic!("unknown measure {other}"),
         };
+        if measure == "all_request" || measure == "all" {
+            // The app's own API client, the way the exam talks to its server (a worker thread, a socket shared with
+            // the aborting thread, a full request and response).
+            let config = fp_core::config::DevelopmentConfig::from_environment(|name| {
+                (name == "FAIRPLAY_SERVER").then(|| format!("http://127.0.0.1:{port}"))
+            })
+            .unwrap();
+            let client = crate::transport::DevelopmentApiClient::from_development(&config).unwrap();
+            let request =
+                fp_core::http::ApiRequest::new(fp_core::http::Method::Get, "api/health", "0.9.0");
+            let answer = client.execute(request, &crate::transport::Cancellation::default());
+            println!(
+                "NET {measure} request={}",
+                match &answer {
+                    Ok(response) if response.response().status == 200 => "ok".to_owned(),
+                    Ok(response) => format!("status {}", response.response().status),
+                    Err(error) => format!("error {error:?}"),
+                }
+            );
+        }
         let connected = std::net::TcpStream::connect(("127.0.0.1", port));
         println!(
             "NET {measure} applied={applied:?} connect={}",
@@ -342,8 +362,15 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                drop(stream);
+            for stream in listener.incoming().flatten() {
+                use std::io::{Read, Write};
+                let mut stream = stream;
+                let mut seen = Vec::new();
+                let mut byte = [0u8; 1];
+                while !seen.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    seen.push(byte[0]);
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
             }
         });
         let mut report = Vec::new();
@@ -354,6 +381,7 @@ mod tests {
             "image_load",
             "dll_directories",
             "all",
+            "all_request",
         ] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -366,14 +394,15 @@ mod tests {
                 .output()
                 .unwrap();
             let text = String::from_utf8_lossy(&output.stdout);
-            report.push(
-                text.lines()
-                    .find(|line| line.starts_with("NET "))
-                    .map_or_else(
-                        || format!("{measure}: no answer ({:?})", output.status),
-                        str::to_owned,
-                    ),
-            );
+            let lines: Vec<String> = text
+                .lines()
+                .filter(|line| line.starts_with("NET "))
+                .map(str::to_owned)
+                .collect();
+            if lines.is_empty() {
+                report.push(format!("{measure}: no answer ({:?})", output.status));
+            }
+            report.extend(lines);
         }
         let catalog = std::process::Command::new("netsh")
             .args(["winsock", "show", "catalog"])
@@ -385,7 +414,9 @@ mod tests {
             .filter(|line| line.trim_start().starts_with("Description:"))
             .collect();
         assert!(
-            report.iter().all(|line| line.ends_with("connect=ok")),
+            report
+                .iter()
+                .all(|line| line.ends_with("connect=ok") || line.ends_with("request=ok")),
             "{report:#?}\nwinsock providers: {providers:#?}"
         );
     }
