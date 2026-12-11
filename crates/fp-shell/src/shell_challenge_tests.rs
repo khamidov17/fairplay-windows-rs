@@ -430,6 +430,28 @@ fn native_challenge_gate_cancels_challenged_pages_and_passes_everything_else() {
     );
     site.load("/ordinary");
 
+    // A cross-site navigation (another host name, so another site and possibly another frame id):
+    // the gate reads the frame tree again, so the challenge is still cancelled there and back.
+    let other = Page {
+        pane: pane.clone(),
+        origin: origin.replace("127.0.0.1", "localhost"),
+        seen: seen.clone(),
+    };
+    other.load("/ordinary");
+    other.mark("/prior");
+    other.challenged(
+        "challenge after a cross-site navigation",
+        &other.at("/challenge"),
+        |page| page.pane.navigate(&page.at("/challenge")).unwrap(),
+    );
+    site.load("/ordinary");
+    site.challenged(
+        "challenge after returning cross-site",
+        &site.at("/challenge"),
+        |site| site.pane.navigate(&site.at("/challenge")).unwrap(),
+    );
+    site.load("/ordinary");
+
     // Fail closed: a gate that cannot settle a pause takes the pane down instead of showing it.
     pane.gate_failed("forced by the test");
     assert!(pane.core().is_none(), "a failed gate closes the pane");

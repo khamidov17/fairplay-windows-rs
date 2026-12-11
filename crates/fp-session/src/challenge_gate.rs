@@ -115,15 +115,79 @@ pub enum Decision {
         header: String,
         url: String,
     },
+    /// A main-frame document of the connected site with an unexpected shape (no usable response
+    /// status, an error pause): fail the request, never continue it. Nothing is handed to the policy.
+    Fail,
+}
+
+/// The frames of the page at one instant (`Page.getFrameTree`). It is read again for every document
+/// pause, because the main frame's id can change when a navigation swaps browsing contexts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameTree {
+    pub main: String,
+    pub children: Vec<String>,
+}
+
+impl FrameTree {
+    /// `None` for anything but a frame tree with a main frame id.
+    pub fn parse(body: &str) -> Option<Self> {
+        fn walk(node: &Value, out: &mut Vec<String>) {
+            for child in node
+                .get("childFrames")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(id) = child.pointer("/frame/id").and_then(Value::as_str) {
+                    out.push(id.to_owned());
+                }
+                walk(child, out);
+            }
+        }
+        let value: Value = serde_json::from_str(body).ok()?;
+        let root = value.get("frameTree")?;
+        let main = root
+            .pointer("/frame/id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())?
+            .to_owned();
+        let mut children = Vec::new();
+        walk(root, &mut children);
+        Some(Self { main, children })
+    }
+    /// Only a frame the tree knows as a child is a sub-frame. The main frame, and a frame the tree
+    /// does not know (for example a main frame whose id changed with a browsing-context swap), are
+    /// judged as the page: failing closed on the unknown.
+    fn is_subframe(&self, frame_id: &str) -> bool {
+        frame_id != self.main && self.children.iter().any(|id| id == frame_id)
+    }
 }
 
 pub fn decide(paused: &Paused, main_frame: &str) -> Decision {
-    let Some(status) = paused.status else {
-        return Decision::Release(Release::Request);
-    };
-    let main_document = paused.frame_id == main_frame
+    judge(paused, paused.frame_id == main_frame)
+}
+
+/// Like `decide`, for a fresh `FrameTree`: a pause of an unknown frame is judged as the page.
+pub fn decide_in(paused: &Paused, frames: &FrameTree) -> Decision {
+    judge(paused, !frames.is_subframe(&paused.frame_id))
+}
+
+fn judge(paused: &Paused, in_main_frame: bool) -> Decision {
+    let main_document = in_main_frame
         && paused.resource_type == "Document"
         && (paused.url.starts_with("http://") || paused.url.starts_with("https://"));
+    let Some(status) = paused.status else {
+        // A response-stage pause of a page without a usable status (none, out of range, or a network
+        // error) cannot be judged: it is failed, never continued.
+        return if main_document {
+            Decision::Fail
+        } else {
+            Decision::Release(Release::Request)
+        };
+    };
+    if main_document && !(100..=599).contains(&status) {
+        return Decision::Fail;
+    }
     // A redirect hop is not the page: only the response the browser would commit is judged.
     let redirect = (300..400).contains(&status) && paused.has_location;
     if !main_document || redirect {
@@ -150,6 +214,10 @@ pub fn command(request_id: &str, decision: &Decision) -> (&'static str, Value) {
         Decision::Challenged { .. } => (
             "Fetch.failRequest",
             json!({"requestId": request_id, "errorReason": "Aborted"}),
+        ),
+        Decision::Fail => (
+            "Fetch.failRequest",
+            json!({"requestId": request_id, "errorReason": "Failed"}),
         ),
     }
 }

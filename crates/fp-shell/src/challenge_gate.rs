@@ -60,7 +60,7 @@ impl ChallengeGate {
     ) -> Result<Self> {
         let receiver =
             unsafe { webview.GetDevToolsProtocolEventReceiver(w!("Fetch.requestPaused"))? };
-        let main_frame: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let main_frame: Rc<RefCell<Option<rules::FrameTree>>> = Rc::new(RefCell::new(None));
         let frame = main_frame.clone();
         let weak = Rc::downgrade(pane);
         let browser = webview.clone();
@@ -77,17 +77,46 @@ impl ChallengeGate {
                         args.ParameterObjectAsJson(&mut json).ok()?;
                         serde_json::from_str::<serde_json::Value>(&take_pwstr(json)).ok()
                     })();
-                    let paused = event
+                    let Some(paused) = event
                         .as_ref()
-                        .and_then(|event| rules::parse_paused(event).ok());
-                    let main = frame.borrow().clone();
-                    let (Some(paused), Some(main)) = (paused, main) else {
+                        .and_then(|event| rules::parse_paused(event).ok())
+                    else {
                         // Nothing can be judged, so nothing may be shown.
                         pane.gate_failed("unreadable Fetch.requestPaused event");
                         return Ok(());
                     };
-                    let decision = rules::decide(&paused, &main);
-                    pane.gate_settle(&browser, paused.request_id, decision);
+                    // The frame tree is read again for every pause: the main frame's id can change
+                    // when a navigation swaps browsing contexts, and a stale id would let the page
+                    // bypass the gate. The pause holds the request until it is settled.
+                    let known = frame.clone();
+                    let request_id = paused.request_id.clone();
+                    let settle_pane = pane.clone();
+                    let settle_browser = browser.clone();
+                    let read = call(
+                        &browser,
+                        "Page.getFrameTree",
+                        &serde_json::json!({}),
+                        move |tree| {
+                            let fresh = tree.ok().and_then(|body| rules::FrameTree::parse(&body));
+                            if let Some(fresh) = &fresh {
+                                *known.borrow_mut() = Some(fresh.clone());
+                            }
+                            let decision = match fresh.or_else(|| known.borrow().clone()) {
+                                Some(frames) => rules::decide_in(&paused, &frames),
+                                None => {
+                                    crate::diagnostics::write(
+                                        "webview",
+                                        "Challenge gate: frame tree unreadable, request failed",
+                                    );
+                                    Decision::Fail
+                                }
+                            };
+                            settle_pane.gate_settle(&settle_browser, paused.request_id, decision);
+                        },
+                    );
+                    if read.is_err() {
+                        pane.gate_settle(&browser, request_id, Decision::Fail);
+                    }
                     Ok(())
                 })),
                 &mut token,
@@ -100,13 +129,7 @@ impl ChallengeGate {
             "Page.getFrameTree",
             &serde_json::json!({}),
             move |tree| {
-                let id = tree.ok().and_then(|body| {
-                    serde_json::from_str::<serde_json::Value>(&body)
-                        .ok()?
-                        .pointer("/frameTree/frame/id")?
-                        .as_str()
-                        .map(str::to_owned)
-                });
+                let id = tree.ok().and_then(|body| rules::FrameTree::parse(&body));
                 let Some(id) = id else {
                     done(Err(Error::from(E_FAIL)));
                     return;
@@ -159,6 +182,18 @@ impl Pane {
                     pane.expect_cancelled_completion(false);
                     pane.gate_failed(&format!(
                         "Fetch.failRequest HRESULT 0x{:08x}",
+                        error.code().0 as u32
+                    ));
+                }
+                (Decision::Fail, Ok(_)) => {
+                    crate::diagnostics::write(
+                        "webview",
+                        "Challenge gate failed a main-frame response of unexpected shape",
+                    );
+                }
+                (Decision::Fail, Err(error)) => {
+                    pane.gate_failed(&format!(
+                        "Fetch.failRequest (unexpected shape) HRESULT 0x{:08x}",
                         error.code().0 as u32
                     ));
                 }
