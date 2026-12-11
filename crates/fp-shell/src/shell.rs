@@ -37,6 +37,8 @@ use windows::core::{Error, HSTRING, Interface, PCWSTR, Result, w};
 
 pub const WM_ADDRESS: u32 = WM_APP + 1;
 pub const WM_ADDRESS_CANCEL: u32 = WM_APP + 4;
+/// EXPERIMENT: long budget to measure how long a stalled profile clear really takes.
+const PROFILE_WIPE_BUDGET: Duration = Duration::from_secs(60);
 const TICK: usize = 1;
 const INIT: usize = 2;
 const TAB_BASE: u16 = 400;
@@ -1224,7 +1226,7 @@ impl Shell {
         }
         let wipe = PendingProfileWipe {
             pane: pane.clone(),
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline: Instant::now() + PROFILE_WIPE_BUDGET,
             clear_only,
             done,
         };
@@ -1251,7 +1253,7 @@ impl Shell {
             &format!(
                 "profile wipe: cleanup controller requested {} ms after the wipe request",
                 Instant::now()
-                    .saturating_duration_since(wipe.deadline - Duration::from_secs(10))
+                    .saturating_duration_since(wipe.deadline - PROFILE_WIPE_BUDGET)
                     .as_millis()
             ),
         );
@@ -1300,7 +1302,7 @@ impl Shell {
                     shell.sweep_next_profile();
                 }
             }),
-            Instant::now() + Duration::from_secs(10),
+            Instant::now() + PROFILE_WIPE_BUDGET,
         );
     }
 
