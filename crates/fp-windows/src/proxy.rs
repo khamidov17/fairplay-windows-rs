@@ -1,9 +1,12 @@
 pub use fp_core::proxy::ProxyRoute;
-use fp_core::proxy::{ProxyConfigError, resolved_route, static_route, target};
+use fp_core::proxy::{
+    ProxyConfigError, is_loopback, resolved_route, route_after_failed_discovery, static_route,
+    target,
+};
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr::null;
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GetLastError, GlobalFree};
+use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::Networking::WinHttp::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,67 +36,88 @@ impl From<ProxyConfigError> for ProxyError {
 
 pub fn resolve_proxy(raw_url: &str) -> Result<ProxyRoute, ProxyError> {
     let url = target(raw_url)?;
+    if is_loopback(&url) {
+        return Ok(ProxyRoute::Direct);
+    }
     let mut config = UserConfig(WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default());
     if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config.0) } == 0 {
-        let code = unsafe { GetLastError() };
-        if code != ERROR_FILE_NOT_FOUND {
-            return Err(ProxyError::Windows(code));
-        }
+        // No per-user settings (service accounts, fresh profiles) or unreadable ones: use the machine-wide
+        // WinHTTP configuration, and connect directly when that is not readable either.
         let mut fallback = ProxyInfo(WINHTTP_PROXY_INFO::default());
         if unsafe { WinHttpGetDefaultProxyConfiguration(&mut fallback.0) } == 0 {
-            return Err(last_error());
+            return Ok(ProxyRoute::Direct);
         }
-        return fallback.route(&url, false);
+        return Ok(fallback.route(&url, false).unwrap_or(ProxyRoute::Direct));
     }
     let pac = unsafe { read_wide(config.0.lpszAutoConfigUrl)? };
+    let proxy = unsafe { read_wide(config.0.lpszProxy)? };
+    let bypass = unsafe { read_wide(config.0.lpszProxyBypass)? };
     if config.0.fAutoDetect != 0 || !pac.is_empty() {
-        let user_agent: Vec<u16> = "FairPlay/NativeProxy"
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let handle = unsafe {
-            WinHttpOpen(
-                user_agent.as_ptr(),
-                WINHTTP_ACCESS_TYPE_NO_PROXY,
-                null(),
-                null(),
-                0,
-            )
-        };
-        if handle.is_null() {
-            return Err(last_error());
-        }
-        let session = Session(handle);
-        if unsafe { WinHttpSetTimeouts(session.0, 20_000, 20_000, 20_000, 20_000) } == 0 {
-            return Err(last_error());
-        }
-        let mut options = WINHTTP_AUTOPROXY_OPTIONS {
-            fAutoLogonIfChallenged: 1,
-            ..Default::default()
-        };
-        if !pac.is_empty() {
-            options.dwFlags |= WINHTTP_AUTOPROXY_CONFIG_URL;
-            options.lpszAutoConfigUrl = config.0.lpszAutoConfigUrl;
-        }
-        if config.0.fAutoDetect != 0 {
-            options.dwFlags |= WINHTTP_AUTOPROXY_AUTO_DETECT;
-            options.dwAutoDetectFlags =
-                WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
-        }
-        let wide_url: Vec<u16> = url.as_str().encode_utf16().chain(Some(0)).collect();
-        let mut resolved = ProxyInfo(WINHTTP_PROXY_INFO::default());
-        if unsafe {
-            WinHttpGetProxyForUrl(session.0, wide_url.as_ptr(), &mut options, &mut resolved.0)
-        } == 0
-        {
-            return Err(last_error());
-        }
-        resolved.route(&url, true)
-    } else {
-        let proxy = unsafe { read_wide(config.0.lpszProxy)? };
-        let bypass = unsafe { read_wide(config.0.lpszProxyBypass)? };
-        Ok(static_route(&url, &proxy, &bypass)?)
+        // "Automatically detect settings" is on by default. On a network without WPAD or an unreachable PAC
+        // the discovery fails; that is not an error, it means there is no proxy to use.
+        return Ok(
+            match discover(
+                &url,
+                config.0.fAutoDetect != 0,
+                &pac,
+                config.0.lpszAutoConfigUrl,
+            ) {
+                Some(Ok(route)) => route,
+                Some(Err(error)) => return Err(error),
+                None => route_after_failed_discovery(&url, &proxy, &bypass),
+            },
+        );
     }
+    Ok(static_route(&url, &proxy, &bypass)?)
+}
+
+/// `None` when WinHTTP could not run discovery or discovery failed, so the caller falls back.
+fn discover(
+    url: &url::Url,
+    auto_detect: bool,
+    pac: &str,
+    pac_ptr: *mut u16,
+) -> Option<Result<ProxyRoute, ProxyError>> {
+    let user_agent: Vec<u16> = "FairPlay/NativeProxy"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let handle = unsafe {
+        WinHttpOpen(
+            user_agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            null(),
+            null(),
+            0,
+        )
+    };
+    if handle.is_null() {
+        return None;
+    }
+    let session = Session(handle);
+    if unsafe { WinHttpSetTimeouts(session.0, 20_000, 20_000, 20_000, 20_000) } == 0 {
+        return None;
+    }
+    let mut options = WINHTTP_AUTOPROXY_OPTIONS {
+        fAutoLogonIfChallenged: 1,
+        ..Default::default()
+    };
+    if !pac.is_empty() {
+        options.dwFlags |= WINHTTP_AUTOPROXY_CONFIG_URL;
+        options.lpszAutoConfigUrl = pac_ptr;
+    }
+    if auto_detect {
+        options.dwFlags |= WINHTTP_AUTOPROXY_AUTO_DETECT;
+        options.dwAutoDetectFlags = WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
+    }
+    let wide_url: Vec<u16> = url.as_str().encode_utf16().chain(Some(0)).collect();
+    let mut resolved = ProxyInfo(WINHTTP_PROXY_INFO::default());
+    if unsafe { WinHttpGetProxyForUrl(session.0, wide_url.as_ptr(), &mut options, &mut resolved.0) }
+        == 0
+    {
+        return None;
+    }
+    Some(resolved.route(url, true))
 }
 
 struct UserConfig(WINHTTP_CURRENT_USER_IE_PROXY_CONFIG);
@@ -173,13 +197,20 @@ unsafe fn read_wide(pointer: *const u16) -> Result<String, ProxyError> {
     Err(ProxyError::InvalidWindowsResult)
 }
 
-fn last_error() -> ProxyError {
-    ProxyError::Windows(unsafe { GetLastError() })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_is_direct_without_touching_system_settings() {
+        for url in [
+            "https://127.0.0.1:18444/v1/update",
+            "https://localhost:8443/",
+            "https://[::1]/",
+        ] {
+            assert_eq!(resolve_proxy(url), Ok(ProxyRoute::Direct));
+        }
+    }
 
     #[test]
     fn invalid_destinations_are_refused_before_proxy_discovery() {
