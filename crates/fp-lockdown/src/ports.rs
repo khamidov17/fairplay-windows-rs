@@ -10,8 +10,9 @@
 use fp_core::clipboard::ClipboardError;
 use fp_core::input_session::{HookPolicy, KeyboardEvent};
 use fp_core::process_consent::AppAction;
+use fp_core::process_trust::{self, Evidence, Identity, TreeNode, Trust};
 use fp_core::screen::Rect;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A native window handle (`HWND` as an integer).
 pub type Hwnd = isize;
@@ -46,6 +47,11 @@ pub trait DesktopHost: Send + Sync {
     /// separate exam desktop, on the normal desktop too. A UWP frame window counts for the pid
     /// of its core window (see `fp_core::process_policy::window_owner_pids`).
     fn app_window_pids(&self) -> BTreeSet<u32>;
+
+    /// Development diagnostics: how this host enumerates windows (desktop, access, counts). Empty by default.
+    fn diagnose(&self) -> String {
+        String::new()
+    }
     /// The windows `WM_CLOSE` must go to for this process: its app windows on any desktop, or
     /// (when `include_hidden`) all its top-level unowned windows, plus UWP frames it owns.
     fn app_windows_of(&self, pid: u32, include_hidden: bool) -> Vec<Hwnd>;
@@ -107,6 +113,24 @@ pub struct ProcessEntry {
     pub original_name: Option<String>,
     pub description: Option<String>,
     pub product: Option<String>,
+    /// What the operating system layer found out about the image (path class, Microsoft signature).
+    /// Default: nothing proven.
+    pub evidence: Evidence,
+}
+
+/// The identity of every listed process, by pid: system, WebView2 and FairPlay trust come only from
+/// image evidence and the creation-time-checked process tree (`fp_core::process_trust`).
+pub fn trust_of_processes(processes: &[ProcessEntry], me: u32) -> BTreeMap<u32, Trust> {
+    let nodes: Vec<TreeNode> = processes
+        .iter()
+        .map(|p| TreeNode {
+            pid: p.pid,
+            parent_pid: p.parent_pid,
+            start_ticks: p.start_ticks,
+            evidence: p.evidence,
+        })
+        .collect();
+    process_trust::resolve(&nodes, me)
 }
 
 /// Process enumeration and the polite/forced close operations.
@@ -137,6 +161,7 @@ pub trait ProcessRules: Send + Sync {
         has_window: bool,
         teacher_allowed: &[String],
         extra_keep: &[String],
+        identity: Identity,
     ) -> AppAction;
     /// Is this (original) name on a deny list?
     fn is_denied(&self, name: &str) -> bool;

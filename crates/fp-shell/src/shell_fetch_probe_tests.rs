@@ -238,40 +238,53 @@ fn native_fetch_response_probe_preserves_document_and_excludes_same_url_frames_a
     let stopped = stop.clone();
     let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sentinel = executed.clone();
+    // Every connection is served on its own thread. The browser opens speculative extra connections; a serial server
+    // that waits out an idle one (its read timeout) delays or mis-serves the real requests behind it.
+    let prior_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let served: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let served_log = served.clone();
     let server = std::thread::spawn(move || {
-        let mut prior_requests = 0;
         while !stopped.load(Ordering::Acquire) {
             if let Ok((mut stream, _)) = listener.accept() {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                let mut request = [0; 4096];
-                let count = stream.read(&mut request).unwrap_or(0);
-                let request = String::from_utf8_lossy(&request[..count]);
-                let path = request.split_whitespace().nth(1).unwrap_or("");
-                let challenge = if path == "/prior" {
-                    prior_requests += 1;
-                    prior_requests > 1
-                } else {
-                    path == "/challenge"
-                };
-                if path == "/main-body-executed" {
-                    sentinel.fetch_add(1, Ordering::AcqRel);
-                }
-                let html = if path == "/challenge" {
-                    "<!doctype html><title>Forbidden challenged body</title><script>localStorage.setItem('probeExecuted','yes');fetch('/main-body-executed')</script>"
-                } else {
-                    "<!doctype html><title>Popup fixture</title><input id='unsaved'><p>Prior document</p>"
-                };
-                let header = if challenge {
-                    "X-FairPlay-Exam: native-probe\r\n"
-                } else {
-                    ""
-                };
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{html}",
-                    html.len()
-                );
+                let sentinel = sentinel.clone();
+                let prior_requests = prior_requests.clone();
+                let served = served.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    let mut request = [0; 4096];
+                    let count = stream.read(&mut request).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..count]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("");
+                    let challenge = if path == "/prior" {
+                        prior_requests.fetch_add(1, Ordering::AcqRel) + 1 > 1
+                    } else {
+                        path == "/challenge"
+                    };
+                    served
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(format!("{path:?} read={count} challenged={challenge}"));
+                    if path == "/main-body-executed" {
+                        sentinel.fetch_add(1, Ordering::AcqRel);
+                    }
+                    let html = if path == "/challenge" {
+                        "<!doctype html><title>Forbidden challenged body</title><script>localStorage.setItem('probeExecuted','yes');fetch('/main-body-executed')</script>"
+                    } else {
+                        "<!doctype html><title>Popup fixture</title><input id='unsaved'><p>Prior document</p>"
+                    };
+                    let header = if challenge {
+                        "X-FairPlay-Exam: native-probe\r\n"
+                    } else {
+                        ""
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    );
+                });
             } else {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -357,11 +370,11 @@ fn native_fetch_response_probe_preserves_document_and_excludes_same_url_frames_a
     assert_eq!(
         evaluate(
             &pane,
-            "window.probeFetchDone=false; fetch(location.href).then(r=>r.text()).then(()=>window.probeFetchDone=true); const child=document.createElement('iframe'); child.src=location.href; document.body.append(child); true"
+            "window.probeFetchDone=false; window.probeFetchError=null; fetch(location.href).then(r=>r.text()).then(()=>window.probeFetchDone=true,e=>window.probeFetchError=String(e)); const child=document.createElement('iframe'); child.src=location.href; document.body.append(child); true"
         ),
         true
     );
-    probe.wait_for("CDP same-url frame and fetch provenance", |events| {
+    let provenance = |events: &[ResponseObservation]| {
         events.iter().any(|event| {
             !event.main_frame && event.resource == "Document" && event.challenged && !event.aborted
         }) && events.iter().any(|event| {
@@ -370,7 +383,28 @@ fn native_fetch_response_probe_preserves_document_and_excludes_same_url_frames_a
                 && event.challenged
                 && !event.aborted
         })
-    });
+    };
+    pump_until_with_detail(
+        "CDP same-url frame and fetch provenance",
+        || !probe.errors.borrow().is_empty() || provenance(&probe.observations.borrow()),
+        || {
+            format!(
+                "observations={:?} errors={:?} server={:?} fetch_done={:?}",
+                probe.observations.borrow(),
+                probe.errors.borrow(),
+                served_log.lock().unwrap_or_else(|e| e.into_inner()),
+                evaluate(
+                    &pane,
+                    "[window.probeFetchDone, window.probeFetchError ?? null]"
+                )
+            )
+        },
+    );
+    assert!(
+        probe.errors.borrow().is_empty(),
+        "CDP probe failures: {:?}",
+        probe.errors.borrow()
+    );
     pump_until("same-url fetch body delivered", || {
         evaluate(&pane, "window.probeFetchDone") == true
     });

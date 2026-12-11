@@ -617,11 +617,12 @@ fn navigation_scope_refuses_foreign_links_but_confirms_real_redirect_hops() {
         rig.app.query(view, &nav(PAGE, 7, false, true)),
         Answer::Nav(NavDecision::Allow)
     );
-    assert_eq!(
+    // An undeclared redirect target never joins the scope (owner decision 2026-12-11).
+    assert!(matches!(
         rig.app
             .query(view, &nav("https://saml.school.test/login", 7, true, false)),
-        Answer::Nav(NavDecision::Allow)
-    );
+        Answer::Nav(NavDecision::Block { .. })
+    ));
     assert_eq!(
         rig.app.query(
             view,
@@ -630,7 +631,13 @@ fn navigation_scope_refuses_foreign_links_but_confirms_real_redirect_hops() {
                 source: PAGE.into()
             }
         ),
-        Answer::Allow(true)
+        Answer::Allow(false)
+    );
+    // A redirect-only sign-in tenant is a real hop of the chain.
+    assert_eq!(
+        rig.app
+            .query(view, &nav("https://school.okta.com/login", 7, true, false)),
+        Answer::Nav(NavDecision::Allow)
     );
     assert!(matches!(
         rig.app
@@ -1582,11 +1589,22 @@ fn generic_companion_tracks_confirmed_redirects_and_never_borrows_other_tab_auth
         Other,
         ("GET", false)
     ));
-    assert!(companion_nav(
+    // An undeclared redirect target is refused, so it never joins the scope (2026-12-11).
+    assert!(!companion_nav(
         &mut rig,
         tab,
         602,
         idp,
+        site,
+        Other,
+        ("GET", true)
+    ));
+    let okta = "https://school.okta.com/saml";
+    assert!(companion_nav(
+        &mut rig,
+        tab,
+        602,
+        okta,
         site,
         Other,
         ("GET", true)
@@ -1601,7 +1619,7 @@ fn generic_companion_tracks_confirmed_redirects_and_never_borrows_other_tab_auth
                 kind: ResourceKind::Document
             }
         ),
-        Answer::Allow(true)
+        Answer::Allow(false)
     );
     assert_eq!(
         rig.app.query(
@@ -1611,7 +1629,7 @@ fn generic_companion_tracks_confirmed_redirects_and_never_borrows_other_tab_auth
                 source: site.into()
             }
         ),
-        Answer::Allow(true)
+        Answer::Allow(false)
     );
     assert!(!companion_nav(
         &mut rig,
@@ -1627,7 +1645,7 @@ fn generic_companion_tracks_confirmed_redirects_and_never_borrows_other_tab_auth
         tab,
         604,
         "https://accounts.google.com/",
-        idp,
+        okta,
         Link,
         ("GET", false)
     ));

@@ -37,6 +37,11 @@ use windows::core::{Error, HSTRING, Interface, PCWSTR, Result, w};
 
 pub const WM_ADDRESS: u32 = WM_APP + 1;
 pub const WM_ADDRESS_CANCEL: u32 = WM_APP + 4;
+/// How long a private profile clear plus delete may take before it is abandoned (the profile then stays in the
+/// ledger and is swept at the next start). Measured on GitHub windows-latest, standard user: 1.6-3.4 s typical,
+/// with a tail of 4.3, 6.0, 7.5 and 11.7 s, and one clear that had not answered after 10 s. 10 s abandoned
+/// cleanups that were merely slow; 30 s is 2.5 times the worst answer seen.
+const PROFILE_WIPE_BUDGET: Duration = Duration::from_secs(30);
 const TICK: usize = 1;
 const INIT: usize = 2;
 const TAB_BASE: u16 = 400;
@@ -1224,7 +1229,7 @@ impl Shell {
         }
         let wipe = PendingProfileWipe {
             pane: pane.clone(),
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline: Instant::now() + PROFILE_WIPE_BUDGET,
             clear_only,
             done,
         };
@@ -1246,6 +1251,15 @@ impl Shell {
         let weak = Rc::downgrade(&wipe.pane);
         let shell = self.me.borrow().clone();
         let pane_id = wipe.pane.id;
+        crate::diagnostics::write(
+            "webview",
+            &format!(
+                "profile wipe: cleanup controller requested {} ms after the wipe request",
+                Instant::now()
+                    .saturating_duration_since(wipe.deadline - PROFILE_WIPE_BUDGET)
+                    .as_millis()
+            ),
+        );
         let owner = self.me.borrow().upgrade();
         let done: Box<dyn FnOnce(bool)> = Box::new(move |ok| {
             if let Some(shell) = shell.upgrade() {
@@ -1291,7 +1305,7 @@ impl Shell {
                     shell.sweep_next_profile();
                 }
             }),
-            Instant::now() + Duration::from_secs(10),
+            Instant::now() + PROFILE_WIPE_BUDGET,
         );
     }
 
@@ -1326,6 +1340,7 @@ impl Shell {
         let slot = Rc::new(RefCell::new(Some(done)));
         let slot_cb = slot.clone();
         let requested = Cell::new(false);
+        let controller_requested_at = Instant::now();
         let result = (|| -> Result<()> {
             let environment = environment.cast::<ICoreWebView2Environment10>()?;
             unsafe {
@@ -1341,6 +1356,14 @@ impl Shell {
                     &options,
                     &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                         move |status, controller| {
+                            crate::diagnostics::write(
+                                "webview",
+                                &format!(
+                                    "profile wipe: cleanup controller ready after {} ms (ok={})",
+                                    controller_requested_at.elapsed().as_millis(),
+                                    status.is_ok()
+                                ),
+                            );
                             if let Some(shell) = weak.upgrade() {
                                 shell.complete_profile_cleanup_request(
                                     &slot_cb, status, controller, deadline, clear_only,
@@ -1870,6 +1893,9 @@ impl Shell {
         native_relock: bool,
     ) -> std::result::Result<(), String> {
         let surface = Arc::new(crate::surface::NativeSurface::new(self.hwnd));
+        if config.is_dev() {
+            crate::surface::spawn_ui_probe(self.hwnd.0 as isize);
+        }
         let poster = fp_app::host::Poster::new();
         let ports = fp_app::win::platform(&config, surface.clone(), poster.clone())
             .map_err(|error| error.to_string())?;
@@ -3471,11 +3497,15 @@ impl Shell {
     }
 
     fn on_tick(self: &Rc<Self>) {
+        crate::surface::stage(1);
         crate::asset_server::poll();
+        crate::surface::stage(2);
         self.poll_profile_deletions();
         if self.stopping.get() {
+            crate::surface::stage(0);
             return;
         }
+        crate::surface::stage(3);
         let queued: Vec<String> = {
             let mut q = self.links.lock().unwrap_or_else(|e| e.into_inner());
             q.drain(..).collect()
@@ -3485,6 +3515,7 @@ impl Shell {
                 self.ask(|b| b.fairplay_link(&target));
             }
         }
+        crate::surface::stage(4);
         if let Some(browser) = self.native_browser.borrow().as_ref() {
             for request in browser.take() {
                 let host = self.brain.borrow().application();
@@ -3504,7 +3535,9 @@ impl Shell {
                 }
             }
         }
+        crate::surface::stage(5);
         self.ask(|b| b.tick());
+        crate::surface::stage(6);
         let expired: Vec<_> = self
             .pending_popups
             .borrow()
@@ -3519,6 +3552,7 @@ impl Shell {
                 reason: "popup creation timed out".into(),
             });
         }
+        crate::surface::stage(7);
         if self.brain.borrow().application().is_some() {
             let mut processes = std::collections::BTreeSet::new();
             let mut environments: Vec<_> = self.env.borrow().clone().into_iter().collect();
@@ -3550,6 +3584,7 @@ impl Shell {
                     }
                 }
             }
+            crate::surface::stage(8);
             for window in crate::browser_windows::observe(&processes) {
                 self.application_event(fp_app::api::Event::BrowserWindow {
                     handle: window.handle,
@@ -3572,6 +3607,7 @@ impl Shell {
                 self.set_overlay(&view, next);
             }
         }
+        crate::surface::stage(9);
         let now = Instant::now();
         let mut redraw = false;
         for view in self.views() {
@@ -3596,6 +3632,7 @@ impl Shell {
         if redraw {
             self.layout();
         }
+        crate::surface::stage(0);
     }
 
     fn on_close_request(self: &Rc<Self>) {
@@ -3710,6 +3747,13 @@ impl Shell {
             }
             WM_ADDRESS => {
                 self.on_address();
+                Some(LRESULT(0))
+            }
+            crate::surface::WM_LOCK_SURFACE => {
+                let surface = self.application_surface.borrow().clone();
+                if let Some(surface) = surface {
+                    surface.apply(wparam.0 != 0);
+                }
                 Some(LRESULT(0))
             }
             WM_ADDRESS_CANCEL => {

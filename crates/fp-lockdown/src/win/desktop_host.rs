@@ -95,6 +95,32 @@ unsafe extern "system" fn collect_child(window: HWND, data: LPARAM) -> i32 {
     1
 }
 
+/// The `Default` desktop, opened for reading and kept open for the life of the process. A window of a desktop
+/// can only be queried (visible? owner? style?) while the process holds that desktop open: after the handle is
+/// closed the same window handles answer as invisible, so the windows of the normal desktop looked empty
+/// to the process guard and an app started there was never seen as having a window.
+fn default_desktop() -> *mut c_void {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    static OPENED: AtomicIsize = AtomicIsize::new(0);
+    let held = OPENED.load(Ordering::Acquire);
+    if held != 0 {
+        return held as *mut c_void;
+    }
+    let name = wide("Default");
+    // DESKTOP_READOBJECTS | DESKTOP_ENUMERATE
+    let desk = unsafe { OpenDesktopW(name.as_ptr(), 0, 0, 0x0001 | 0x0040) };
+    if desk.is_null() {
+        return null_mut();
+    }
+    match OPENED.compare_exchange(0, desk as isize, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => desk,
+        Err(existing) => {
+            unsafe { CloseDesktop(desk) };
+            existing as *mut c_void
+        }
+    }
+}
+
 /// Name of the calling thread's desktop (`Default` normally), or empty when unknown.
 pub fn current_thread_desktop_name() -> String {
     unsafe {
@@ -230,16 +256,13 @@ impl WindowsDesktopHost {
         unsafe {
             EnumWindows(Some(collect_window), &mut list as *mut Vec<isize> as LPARAM);
             if self.own_desktop_is_exam {
-                let name = wide("Default");
-                // DESKTOP_READOBJECTS | DESKTOP_ENUMERATE
-                let desk = OpenDesktopW(name.as_ptr(), 0, 0, 0x0001 | 0x0040);
+                let desk = default_desktop();
                 if !desk.is_null() {
                     EnumDesktopWindows(
                         desk,
                         Some(collect_window),
                         &mut list as *mut Vec<isize> as LPARAM,
                     );
-                    CloseDesktop(desk);
                 }
             }
         }
@@ -298,6 +321,48 @@ impl DesktopHost for WindowsDesktopHost {
                 }
             })
             .collect()
+    }
+
+    fn diagnose(&self) -> String {
+        let own = current_thread_desktop_name();
+        let mut text = format!("thread desktop={own:?} flag={}", self.own_desktop_is_exam);
+        unsafe {
+            let mut here: Vec<isize> = Vec::new();
+            EnumWindows(Some(collect_window), &mut here as *mut Vec<isize> as LPARAM);
+            let apps_here = here.iter().filter(|h| Self::app_window(hwnd(**h))).count();
+            text.push_str(&format!(" enum_windows={} app={apps_here}", here.len()));
+            let desk = default_desktop();
+            if desk.is_null() {
+                text.push_str(&format!(
+                    " open_default_failed={}",
+                    windows_sys::Win32::Foundation::GetLastError()
+                ));
+            } else {
+                let mut there: Vec<isize> = Vec::new();
+                let ok = EnumDesktopWindows(
+                    desk,
+                    Some(collect_window),
+                    &mut there as *mut Vec<isize> as LPARAM,
+                );
+                let apps_there = there.iter().filter(|h| Self::app_window(hwnd(**h))).count();
+                let pids: Vec<String> = there
+                    .iter()
+                    .filter(|h| Self::app_window(hwnd(**h)))
+                    .map(|h| format!("{}:{}", pid_of(hwnd(*h)), class_of(hwnd(*h))))
+                    .collect();
+                text.push_str(&format!(
+                    " default_ok={ok} default_windows={} default_app={apps_there} [{}]",
+                    there.len(),
+                    pids.join(" ")
+                ));
+            }
+        }
+        text.push_str(&format!(
+            " all_windows={} inner_pids={:?}",
+            self.all_windows().len(),
+            self.app_window_pids()
+        ));
+        text
     }
 
     fn app_window_pids(&self) -> BTreeSet<u32> {

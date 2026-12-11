@@ -72,6 +72,11 @@ impl BrowserLifecycle {
     }
 }
 
+/// How long the browser process may take to exit once every callback has completed. After the profile delete the
+/// browser removes the profile folder before it exits; measured on GitHub windows-latest: 1 to 3 s typical and one
+/// exit that had not finished after 6.6 s, which the former 5 s budget turned into a failed screen check (code 21).
+const BROWSER_EXIT_BUDGET: Duration = Duration::from_secs(15);
+
 pub struct ShutdownBudget {
     started: Duration,
     exit_started: Option<Duration>,
@@ -93,7 +98,7 @@ impl ShutdownBudget {
             now.saturating_sub(self.started) >= Duration::from_secs(30)
         } else {
             let exit_started = *self.exit_started.get_or_insert(now);
-            now.saturating_sub(exit_started) >= Duration::from_secs(5)
+            now.saturating_sub(exit_started) >= BROWSER_EXIT_BUDGET
         }
     }
 }
@@ -218,11 +223,11 @@ mod tests {
         assert!(!budget.expired(&state, Duration::from_secs(29)));
         state.controller_completed();
         assert!(!budget.expired(&state, Duration::from_secs(29)));
-        assert!(!budget.expired(&state, Duration::from_secs(33)));
-        assert!(budget.expired(&state, Duration::from_secs(34)));
+        assert!(!budget.expired(&state, Duration::from_secs(43)));
+        assert!(budget.expired(&state, Duration::from_secs(44)));
         assert!(!state.settled());
         state.browser_exited();
-        assert!(!budget.expired(&state, Duration::from_secs(35)));
+        assert!(!budget.expired(&state, Duration::from_secs(45)));
         assert!(state.settled());
     }
 
@@ -237,7 +242,8 @@ mod tests {
         state.controller_completed();
         let mut closing = ShutdownBudget::new(Duration::ZERO);
         assert!(!closing.expired(&state, Duration::ZERO));
-        assert!(closing.expired(&state, Duration::from_secs(5)));
+        assert!(!closing.expired(&state, Duration::from_secs(5)));
+        assert!(closing.expired(&state, Duration::from_secs(15)));
         assert!(!state.settled());
     }
 
@@ -261,6 +267,7 @@ mod tests {
         state.controller_requested();
         state.controller_completed();
         assert!(!budget.expired(&state, Duration::from_secs(30)));
-        assert!(budget.expired(&state, Duration::from_secs(35)));
+        assert!(!budget.expired(&state, Duration::from_secs(44)));
+        assert!(budget.expired(&state, Duration::from_secs(45)));
     }
 }

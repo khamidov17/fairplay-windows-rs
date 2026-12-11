@@ -159,9 +159,44 @@ fn ordinary_and_malformed_responses_continue_unchanged() {
 }
 
 #[test]
-fn a_pause_without_a_response_is_released_as_a_request() {
+fn a_pause_without_a_response_is_released_as_a_request_unless_it_is_the_page() {
+    // Sub-frames and non-document pauses have no page to protect.
+    for (frame, resource) in [("CHILD-FRAME", "Document"), (MAIN, "Fetch")] {
+        let bare = event(frame, resource, None, &[]);
+        assert_eq!(decision(&bare), Decision::Release(Release::Request));
+    }
+    let (method, _) = command("r", &Decision::Release(Release::Request));
+    assert_eq!(method, "Fetch.continueRequest");
+}
+
+#[test]
+fn a_main_document_without_a_usable_response_is_failed_never_continued() {
+    let (method, params) = command("r", &Decision::Fail);
+    assert_eq!(method, "Fetch.failRequest");
+    assert_eq!(params["errorReason"], "Failed");
+    // No status at all.
     let bare = event(MAIN, "Document", None, &[]);
-    assert_eq!(decision(&bare), Decision::Release(Release::Request));
+    assert_eq!(decision(&bare), Decision::Fail);
+    // A status that is not a status, even with a challenge header.
+    for status in [0_u64, 99, 600, 70000] {
+        let mut e = event(
+            MAIN,
+            "Document",
+            Some(200),
+            &[("X-FairPlay-Exam", CHALLENGE)],
+        );
+        e["responseStatusCode"] = json!(status);
+        assert_eq!(decision(&e), Decision::Fail, "status {status}");
+    }
+    let mut e = event(
+        MAIN,
+        "Document",
+        Some(200),
+        &[("X-FairPlay-Exam", CHALLENGE)],
+    );
+    e["responseStatusCode"] = json!("200");
+    assert_eq!(decision(&e), Decision::Fail, "string status");
+    // A network-error pause.
     let mut failed = event(
         MAIN,
         "Document",
@@ -169,9 +204,77 @@ fn a_pause_without_a_response_is_released_as_a_request() {
         &[("X-FairPlay-Exam", CHALLENGE)],
     );
     failed["responseErrorReason"] = json!("Failed");
-    assert_eq!(decision(&failed), Decision::Release(Release::Request));
-    let (method, _) = command("r", &Decision::Release(Release::Request));
-    assert_eq!(method, "Fetch.continueRequest");
+    assert_eq!(decision(&failed), Decision::Fail);
+}
+
+fn tree(main: &str, children: &[&str]) -> FrameTree {
+    FrameTree {
+        main: main.into(),
+        children: children.iter().map(|c| (*c).into()).collect(),
+    }
+}
+
+#[test]
+fn the_frame_tree_is_read_fresh_and_an_unknown_frame_is_judged_as_the_page() {
+    let body = json!({"frameTree": {
+        "frame": {"id": "NEW-MAIN"},
+        "childFrames": [{"frame": {"id": "A"}, "childFrames": [{"frame": {"id": "B"}}]}]
+    }})
+    .to_string();
+    let frames = FrameTree::parse(&body).unwrap();
+    assert_eq!(frames, tree("NEW-MAIN", &["A", "B"]));
+    for bad in ["", "{}", "[]", "{\"frameTree\":{\"frame\":{\"id\":\"\"}}}"] {
+        assert_eq!(FrameTree::parse(bad), None, "{bad:?}");
+    }
+    let challenge = |frame: &str| {
+        let e = event(
+            frame,
+            "Document",
+            Some(200),
+            &[("X-FairPlay-Exam", CHALLENGE)],
+        );
+        decide_in(&parse_paused(&e).unwrap(), &frames)
+    };
+    assert_eq!(challenge("NEW-MAIN"), challenged());
+    // The id the gate learned at install no longer names the main frame: the old id is unknown to
+    // the fresh tree, so the page is still judged and the challenge cannot slip through.
+    assert_eq!(challenge(MAIN), challenged());
+    // Known sub-frames continue.
+    assert_eq!(challenge("A"), Decision::Release(Release::Response));
+    assert_eq!(challenge("B"), Decision::Release(Release::Response));
+    // The stale-id decision (cached id) is the old behaviour and shows why the id is re-read.
+    let e = event(
+        "NEW-MAIN",
+        "Document",
+        Some(200),
+        &[("X-FairPlay-Exam", CHALLENGE)],
+    );
+    assert_eq!(
+        decide(&parse_paused(&e).unwrap(), MAIN),
+        Decision::Release(Release::Response)
+    );
+    // Frame events keep the tree current: a swapped main frame and a new child.
+    let mut live = frames.clone();
+    live.navigated(&json!({"frame": {"id": "SWAPPED"}}));
+    assert_eq!(live.main, "SWAPPED");
+    live.attached(&json!({"frameId": "C", "parentFrameId": "SWAPPED"}));
+    live.navigated(&json!({"frame": {"id": "D", "parentId": "SWAPPED"}}));
+    assert_eq!(live.children, ["A", "B", "C", "D"]);
+    live.detached(&json!({"frameId": "A"}));
+    assert_eq!(live.children, ["B", "C", "D"]);
+    let e = event(
+        "SWAPPED",
+        "Document",
+        Some(200),
+        &[("X-FairPlay-Exam", CHALLENGE)],
+    );
+    assert_eq!(decide_in(&parse_paused(&e).unwrap(), &live), challenged());
+    // Missing status in an unknown frame is failed too.
+    let bare = event("SOMEWHERE", "Document", None, &[]);
+    assert_eq!(
+        decide_in(&parse_paused(&bare).unwrap(), &frames),
+        Decision::Fail
+    );
 }
 
 #[test]

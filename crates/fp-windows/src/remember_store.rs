@@ -224,7 +224,11 @@ $json = @{ Name = 'Legacy student'; Data = [Convert]::ToBase64String($next) } | 
             .stderr(std::process::Stdio::inherit())
             .spawn()
             .unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        // Measured on GitHub windows-latest while the whole workspace test suite runs in parallel: a bare
+        // `powershell.exe -NoProfile -Command exit` takes 0.6 s, `Add-Type -AssemblyName System.Security` alone 7.4 s
+        // cold, and this script 13.1 s (a 20 s limit failed three runs). 90 s is 7 times the slowest cold run and
+        // still ends a genuinely stuck subprocess; the interoperability assertions are unchanged.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(90);
         loop {
             if let Some(status) = child.try_wait().unwrap() {
                 assert!(status.success());

@@ -2,7 +2,20 @@ use fp_core::process_consent::{
     AppAction, ClosePolicy, PreLockChoice, ProcessConsent, ProcessId, ProcessMove,
 };
 use fp_core::process_policy::*;
+use fp_core::process_trust::{Identity, Trust};
 use serde_json::json;
+
+fn unverified() -> Identity {
+    Identity::default()
+}
+
+/// The identity a keep-listed name has to prove.
+fn proven(name: &str) -> Identity {
+    Identity {
+        trust: required_trust(name).unwrap_or_default(),
+        newcomer: false,
+    }
+}
 
 fn decision(name: &str, original: Option<&str>, window: bool, allowed: &str) -> AppAction {
     decide(
@@ -12,6 +25,7 @@ fn decision(name: &str, original: Option<&str>, window: bool, allowed: &str) -> 
         &AllowedApps::parse(allowed),
         &[],
         None,
+        unverified(),
     )
 }
 
@@ -37,7 +51,19 @@ fn all_baseline_lists_have_exact_category_and_keep_precedence() {
         for name in entries {
             assert!(is_kept(name, &[]));
             assert!(!is_denied(name));
-            assert_eq!(decision(name, None, true, "[]"), AppAction::Keep);
+            assert_eq!(
+                decide(
+                    name,
+                    None,
+                    true,
+                    &AllowedApps::default(),
+                    &[],
+                    None,
+                    proven(name)
+                ),
+                AppAction::Keep,
+                "{name}"
+            );
         }
     }
     for name in THIRD_PARTY_IME {
@@ -75,7 +101,8 @@ fn denied_original_file_cannot_hide_behind_kept_teacher_or_development_name() {
                 false,
                 &AllowedApps::default(),
                 &["notes", "code"],
-                Some(&DevelopmentKeeps::from_explicit_extra("anydesk"))
+                Some(&DevelopmentKeeps::from_explicit_extra("anydesk")),
+                proven(name)
             ),
             AppAction::Kill
         );
@@ -108,7 +135,8 @@ fn window_background_teacher_and_development_decisions_follow_source() {
                 true,
                 &AllowedApps::default(),
                 &[],
-                Some(&DevelopmentKeeps::from_explicit_extra(""))
+                Some(&DevelopmentKeeps::from_explicit_extra("")),
+                unverified()
             ),
             AppAction::Keep
         );
@@ -122,7 +150,8 @@ fn window_background_teacher_and_development_decisions_follow_source() {
             true,
             &AllowedApps::default(),
             &[],
-            Some(&dev)
+            Some(&dev),
+            unverified()
         ),
         AppAction::Keep
     );
@@ -257,4 +286,150 @@ fn polite_connect_consent_still_overrides_every_non_keep_action_without_force() 
     consent.record(PreLockChoice::CloseListed, &[id]);
     assert_eq!(consent.decide(action, id), ProcessMove::AskToClose);
     assert!(!consent.may_force_quit());
+}
+
+fn with(name: &str, window: bool, extra: &[&str], identity: Identity) -> AppAction {
+    decide(
+        name,
+        None,
+        window,
+        &AllowedApps::default(),
+        extra,
+        None,
+        identity,
+    )
+}
+
+#[test]
+fn a_system_name_is_kept_only_with_the_matching_verified_identity() {
+    for name in SYSTEM_KEEP
+        .iter()
+        .chain(MICROSOFT_ACCESSIBILITY)
+        .chain(FAIRPLAY_NAMES)
+    {
+        let required = required_trust(name).expect("system names require an identity");
+        for trust in [
+            Trust::Unverified,
+            Trust::MicrosoftSystem,
+            Trust::FairPlay,
+            Trust::WebView2,
+            Trust::FairPlayChild,
+        ] {
+            let identity = Identity {
+                trust,
+                newcomer: false,
+            };
+            let expected = if trust == required {
+                AppAction::Keep
+            } else {
+                // a window of an unproven "system" process is an app like any other (never Kill)
+                AppAction::Close
+            };
+            assert_eq!(
+                with(name, true, &[], identity),
+                expected,
+                "{name} {trust:?}"
+            );
+            assert_eq!(is_kept_as(name, &[], trust), trust == required);
+        }
+    }
+    assert_eq!(required_trust("msedgewebview2.exe"), Some(Trust::WebView2));
+    assert_eq!(required_trust("svchost"), Some(Trust::MicrosoftSystem));
+    assert_eq!(required_trust("fairplay.watchdog"), Some(Trust::FairPlay));
+    // third-party tools and the explicit extra list stay name-based
+    for name in ["openvpn", "nvda", "jaws"] {
+        assert_eq!(required_trust(name), None);
+        assert_eq!(with(name, true, &[], unverified()), AppAction::Keep);
+    }
+    assert_eq!(
+        with("mytool", true, &["mytool"], unverified()),
+        AppAction::Keep
+    );
+}
+
+#[test]
+fn a_renamed_program_called_svchost_is_never_kept_and_never_killed_for_its_name() {
+    assert_eq!(with("svchost", true, &[], unverified()), AppAction::Close);
+    assert_eq!(
+        with("svchost.EXE", false, &[], unverified()),
+        AppAction::Keep
+    );
+    // an unverified "svchost" hiding a denied original is still denied
+    assert_eq!(
+        decide(
+            "svchost",
+            Some("anydesk.exe"),
+            true,
+            &AllowedApps::default(),
+            &[],
+            None,
+            unverified()
+        ),
+        AppAction::Kill
+    );
+}
+
+#[test]
+fn a_windowless_newcomer_is_an_app_in_the_way_unless_verified_or_kept_by_choice() {
+    let newcomer = |trust| Identity {
+        trust,
+        newcomer: true,
+    };
+    assert_eq!(
+        with("helper", false, &[], newcomer(Trust::Unverified)),
+        AppAction::Close
+    );
+    assert_eq!(
+        with(
+            "helper",
+            false,
+            &[],
+            Identity {
+                trust: Trust::Unverified,
+                newcomer: false
+            }
+        ),
+        AppAction::Keep
+    );
+    for trust in [
+        Trust::MicrosoftSystem,
+        Trust::FairPlay,
+        Trust::WebView2,
+        Trust::FairPlayChild,
+    ] {
+        assert_eq!(with("helper", false, &[], newcomer(trust)), AppAction::Keep);
+    }
+    assert_eq!(
+        with("svchost", false, &[], newcomer(Trust::Unverified)),
+        AppAction::Close
+    );
+    assert_eq!(
+        with("svchost", false, &[], newcomer(Trust::MicrosoftSystem)),
+        AppAction::Keep
+    );
+    assert_eq!(
+        with("openvpn", false, &[], newcomer(Trust::Unverified)),
+        AppAction::Keep
+    );
+    assert_eq!(
+        with("mytool", false, &["mytool"], newcomer(Trust::Unverified)),
+        AppAction::Keep
+    );
+    // teacher-allowed apps stay allowed without a window
+    assert_eq!(
+        decide(
+            "excel",
+            None,
+            false,
+            &AllowedApps::parse(r#"["excel"]"#),
+            &[],
+            None,
+            newcomer(Trust::Unverified)
+        ),
+        AppAction::Keep
+    );
+    assert_eq!(
+        with("anydesk", false, &[], newcomer(Trust::Unverified)),
+        AppAction::Kill
+    );
 }

@@ -170,7 +170,7 @@ struct Operation {
     external: Cancellation,
     cancelled: AtomicBool,
     deadline: Instant,
-    socket: Mutex<Option<TcpStream>>,
+    socket: Mutex<Option<Arc<TcpStream>>>,
 }
 
 impl Operation {
@@ -380,7 +380,10 @@ pub(crate) fn execute_wire(
                 task_operation.check()?;
                 let route = match route_override {
                     Some(route) => route,
-                    None => resolve_proxy(url.as_str()).map_err(|_| TransportError::Proxy)?,
+                    None => resolve_proxy(url.as_str()).map_err(|error| {
+                        crate::diagnostic_log::note("net", &format!("proxy: {error}"));
+                        TransportError::Proxy
+                    })?,
                 };
                 task_operation.check()?;
                 let host = url
@@ -501,6 +504,9 @@ pub(crate) fn execute_wire(
                 }
             })();
             drop(_guard);
+            if let Err(error) = &result {
+                crate::diagnostic_log::note("net", &format!("request failed: {error:?}"));
+            }
             let _ = sender.send(result);
         },
         |work| {
@@ -510,7 +516,17 @@ pub(crate) fn execute_wire(
                 .map(|_| ())
         },
     )
-    .map_err(|_| TransportError::Worker)?;
+    .map_err(|error| {
+        crate::diagnostic_log::note(
+            "net",
+            &format!(
+                "worker thread: {:?} os={:?}",
+                error.kind(),
+                error.raw_os_error()
+            ),
+        );
+        TransportError::Worker
+    })?;
     loop {
         let left = match operation.check() {
             Ok(left) => left,
@@ -557,7 +573,7 @@ fn tls_refused() -> io::Error {
 }
 
 struct DeadlineStream {
-    socket: TcpStream,
+    socket: Arc<TcpStream>,
     operation: Arc<Operation>,
 }
 
@@ -565,7 +581,7 @@ impl Read for DeadlineStream {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         let left = self.operation.io_check()?;
         self.socket.set_read_timeout(Some(left))?;
-        self.socket.read(output)
+        (&*self.socket).read(output)
     }
 }
 
@@ -573,12 +589,12 @@ impl Write for DeadlineStream {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         let left = self.operation.io_check()?;
         self.socket.set_write_timeout(Some(left))?;
-        self.socket.write(input)
+        (&*self.socket).write(input)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.operation.io_check()?;
-        self.socket.flush()
+        (&*self.socket).flush()
     }
 }
 
@@ -593,15 +609,26 @@ fn connect(
         ProxyRoute::HttpConnect { host, port } => (host.as_str(), *port),
     };
     operation.check()?;
-    let addresses = (host, port)
-        .to_socket_addrs()
-        .map_err(|error| operation.classify_io(error, TransportError::Network))?;
+    let addresses = (host, port).to_socket_addrs().map_err(|error| {
+        crate::diagnostic_log::note(
+            "net",
+            &format!(
+                "resolve {host}:{port}: {:?} os={:?}",
+                error.kind(),
+                error.raw_os_error()
+            ),
+        );
+        operation.classify_io(error, TransportError::Network)
+    })?;
     let mut last_error = TransportError::Network;
     for address in addresses.take(32) {
         let left = operation.check()?;
         match TcpStream::connect_timeout(&address, left) {
             Ok(socket) => {
-                let shared = socket.try_clone().map_err(|_| TransportError::Network)?;
+                // One handle shared by the worker and the aborting thread. Never `try_clone`: Winsock duplicates a
+                // socket by opening this process with PROCESS_DUP_HANDLE, which the hardened process DACL refuses.
+                let socket = Arc::new(socket);
+                let shared = socket.clone();
                 *operation
                     .socket
                     .lock()
@@ -609,7 +636,17 @@ fn connect(
                 operation.check()?;
                 return Ok(DeadlineStream { socket, operation });
             }
-            Err(error) => last_error = operation.classify_io(error, TransportError::Network),
+            Err(error) => {
+                crate::diagnostic_log::note(
+                    "net",
+                    &format!(
+                        "connect {address}: {:?} os={:?}",
+                        error.kind(),
+                        error.raw_os_error()
+                    ),
+                );
+                last_error = operation.classify_io(error, TransportError::Network);
+            }
         }
     }
     Err(operation.classify(last_error))

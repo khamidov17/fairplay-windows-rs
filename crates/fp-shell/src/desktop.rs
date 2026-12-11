@@ -135,10 +135,22 @@ pub fn start(args: &[String], config: &AppConfig) -> Startup {
                     crate::prod::activate_running();
                     Startup::Exit(0)
                 }
-                HostResult::Unavailable => Startup::Continue(Session {
-                    child: false,
-                    restore: false,
-                }),
+                HostResult::Unavailable => {
+                    // Not silent: the app continues on the normal desktop for its start page and updates, but an
+                    // exam cannot lock there when the separate desktop is required (the lock's own check blocks it
+                    // with "could not open the secure exam screen" and reports client_lock_fallback).
+                    crate::diagnostics::write(
+                        "desktop",
+                        &format!(
+                            "the exam desktop is unavailable; continuing on the normal desktop (separate desktop required: {})",
+                            config.require_separate_desktop()
+                        ),
+                    );
+                    Startup::Continue(Session {
+                        child: false,
+                        restore: false,
+                    })
+                }
             }
         }
     }

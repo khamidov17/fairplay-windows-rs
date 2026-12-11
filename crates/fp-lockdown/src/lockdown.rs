@@ -45,6 +45,10 @@ pub const PENDING_SUMMARY: &str = "pending=1,blk=1";
 pub const CHECK_PERIOD_MS: u64 = 3000;
 const PUMP_PERIOD: Duration = Duration::from_millis(20);
 const CLIPBOARD_PERIOD: Duration = Duration::from_millis(200);
+/// How often the keyboard hook is probed while locked. An unhealthy probe covers the screen at once.
+pub const HOOK_WATCH_PERIOD: Duration = Duration::from_secs(1);
+/// What the cover says while the keyboard protection is being restored.
+pub const HOOK_COVER_TEXT: &str = "Keyboard protection is being restored. Please wait.";
 
 /// What the shell decides per lock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -249,6 +253,8 @@ struct CheckState {
     summary: String,
     blocking: Option<String>,
     last_synthetic: u64,
+    /// Development builds only: what the process guard last classified as not kept (see `run_checks`).
+    last_candidates: String,
 }
 
 /// State the worker threads share.
@@ -279,6 +285,10 @@ struct Shared {
     // 1 = restart_reporting asked the cycle to forget the tap report.
     reset_tap_report: AtomicU32,
     next_wake_ms: AtomicU64,
+    // The hook watch covered the screen after an unhealthy probe and has not seen a healthy one since.
+    hook_cover: AtomicBool,
+    // The first watch tick of a lock only sends a probe (a new hook has seen none yet).
+    hook_primed: AtomicBool,
     check_signal: Mutex<Option<Arc<Signal>>>,
     workers: crate::workers::Workers,
 }
@@ -290,6 +300,7 @@ struct Control {
     foreground: Option<ForegroundGuard>,
     shell: Option<ShellGuard>,
     pump: Option<Worker>,
+    hook_watch: Option<Worker>,
     clipboard: Option<Worker>,
     checker: Option<Worker>,
     preview: Option<Preview>,
@@ -332,6 +343,8 @@ impl Lockdown {
             tap_reinstall_reported: AtomicBool::new(false),
             reset_tap_report: AtomicU32::new(0),
             next_wake_ms: AtomicU64::new(0),
+            hook_cover: AtomicBool::new(false),
+            hook_primed: AtomicBool::new(false),
             check_signal: Mutex::new(None),
             workers: crate::workers::Workers::default(),
         });
@@ -465,6 +478,8 @@ impl Lockdown {
         s.allow_copy_paste
             .store(options.allow_copy_paste, Ordering::SeqCst);
         s.tap_reinstall_reported.store(false, Ordering::SeqCst);
+        s.hook_cover.store(false, Ordering::SeqCst);
+        s.hook_primed.store(false, Ordering::SeqCst);
         s.next_wake_ms.store(0, Ordering::SeqCst);
         // Until the first check cycle finishes (it runs on its own thread) the beat must not
         // carry an empty or previous-lock summary: say "pending" and count it as blocking.
@@ -487,6 +502,7 @@ impl Lockdown {
 
         // One-off integrity facts at lock (SEB-inspired).
         s.report_lock_facts();
+        s.log("lock", "step: lock facts reported");
 
         let teacher = s.teacher.clone();
         let guard = Arc::new(ProcessGuard::new(
@@ -501,8 +517,10 @@ impl Lockdown {
             Arc::new(move || teacher.current()),
         ));
         *s.processes_lock() = Some(guard);
+        s.log("lock", "step: process guard created");
 
         let hwnd = s.ports.surface.window_handle();
+        s.log("lock", "step: window handle read");
         let sweep_soon = Arc::new(AtomicBool::new(false));
         let foreground = {
             let ev = s.cb.on_event.clone();
@@ -519,8 +537,11 @@ impl Lockdown {
             .with_workers(s.workers.clone())
         };
         s.ports.surface.enter_locked_mode();
+        s.log("lock", "step: window in locked mode");
         s.ports.capture.exclude(hwnd);
+        s.log("lock", "step: window excluded from capture");
         foreground.bring_to_front();
+        s.log("lock", "step: window brought to front");
         control.foreground = Some(foreground);
         if let Some(foreground) = control.foreground.as_mut() {
             foreground.start();
@@ -578,6 +599,19 @@ impl Lockdown {
                 if signal.wait(PUMP_PERIOD) {
                     break;
                 }
+            }
+        });
+
+        // The keyboard hook is probed every second (the check cycle only every 3 s): an unhealthy
+        // probe covers the screen at once, reinstalls the hook and reports; the cover goes only after
+        // a healthy probe.
+        let shared = self.shared.clone();
+        control.hook_watch = Worker::spawn("keyboard watch", &s.workers, move |stop, signal| {
+            while !stop.load(Ordering::SeqCst) {
+                if signal.wait(HOOK_WATCH_PERIOD) || stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                shared.watch_hook();
             }
         });
 
@@ -858,6 +892,10 @@ impl Lockdown {
         if let Some(worker) = control.checker.take() {
             worker.stop(Duration::from_secs(3));
         }
+        if let Some(worker) = control.hook_watch.take() {
+            worker.stop(Duration::from_secs(2));
+        }
+        s.hook_cover.store(false, Ordering::SeqCst);
         *s.check_signal_lock() = None;
         if let Some(worker) = control.clipboard.take() {
             worker.stop(Duration::from_secs(2));
@@ -979,6 +1017,7 @@ fn hook_policy(options: LockOptions) -> HookPolicy {
         allow_copy_paste: options.allow_copy_paste,
         native_lock: options.native_lock,
         reload_allowed: options.reload_allowed,
+        locked: true,
     }
 }
 
@@ -1097,6 +1136,59 @@ impl Shared {
             }
             self.handle_key_event(event);
         }
+    }
+
+    /// One probe tick of the keyboard hook (every [`HOOK_WATCH_PERIOD`] while locked). The probe sent by
+    /// the previous tick must have come through the hook by now; if it did not, the hook is dead or
+    /// stuck: cover the screen first (nothing typed can reach an app unseen), then reinstall, then
+    /// report. The cover is lifted only by a tick that finds a healthy hook.
+    fn watch_hook(&self) {
+        if !self.locked.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut guard = self.keyboard_lock();
+        let Some(keyboard) = guard.as_mut() else {
+            return;
+        };
+        if !self.hook_primed.swap(true, Ordering::SeqCst) {
+            keyboard.pulse_probe();
+            return;
+        }
+        let healthy = keyboard.is_healthy();
+        if healthy {
+            keyboard.pulse_probe();
+            drop(guard);
+            if self.hook_cover.swap(false, Ordering::SeqCst) {
+                self.log("lock", "keyboard hook healthy again; cover lifted");
+                if self.locked.load(Ordering::SeqCst) {
+                    // What the check cycle wants shown (a real problem), else nothing.
+                    let text = self.state().blocking.clone();
+                    match text {
+                        None => self.ports.surface.hide_blocking(),
+                        Some(text) => self.ports.surface.show_blocking(&text, false),
+                    }
+                }
+            }
+            return;
+        }
+        if !self.hook_cover.swap(true, Ordering::SeqCst) {
+            self.ports.surface.show_blocking(HOOK_COVER_TEXT, false);
+            self.event(
+                events::CLIENT_KEYBOARD_HOOK_FAILED,
+                "probe not answered; screen covered, hook reinstalled",
+            );
+        }
+        let reinstalled = keyboard.reinstall();
+        self.log(
+            "lock",
+            if reinstalled {
+                "keyboard hook unhealthy; reinstalled"
+            } else {
+                "keyboard hook unhealthy; reinstall failed"
+            },
+        );
+        // The new hook answers the first probe it sees; the next tick judges it.
+        keyboard.pulse_probe();
     }
 
     fn handle_key_event(&self, event: KeyboardEvent) {
@@ -1219,7 +1311,47 @@ impl Shared {
         let input_desktop_ours = self.ports.probe.input_desktop_is_ours();
 
         let guard = self.processes_lock().clone();
-        let finding = guard.map(|g| g.sweep(false, false)).unwrap_or_default();
+        let finding = guard
+            .as_ref()
+            .map(|g| g.sweep(false, false))
+            .unwrap_or_default();
+        if self.cfg.allow_vm_for_dev
+            && let Some(g) = guard.as_ref()
+        {
+            // Development builds only: say in the diagnostic log what the guard sees, so an app it does not act
+            // on is explained (name, policy action, whether it is in this session).
+            let mut seen: Vec<String> = g
+                .scan(&self.teacher.current())
+                .iter()
+                .filter(|e| {
+                    !fp_core::process_policy::SYSTEM_KEEP
+                        .contains(&e.name.trim_end_matches(".exe").to_lowercase().as_str())
+                })
+                .map(|e| {
+                    format!(
+                        "{}#{}:{:?}:own={}",
+                        e.name, e.pid, e.action, e.own_session as u8
+                    )
+                })
+                .collect();
+            seen.sort();
+            seen.dedup();
+            let facts = format!(
+                "windowed_pids={:?} {}",
+                self.ports.desktop.app_window_pids(),
+                self.ports.desktop.diagnose()
+            );
+            let text = format!("{} | {facts}", seen.join(", "));
+            let mut state = self.state();
+            if state.last_candidates != text {
+                self.log("lock", &format!("desktop host: {facts}"));
+                self.log(
+                    "lock",
+                    &format!("guard sees {} processes: [{text}]", seen.len()),
+                );
+                state.last_candidates = text;
+            }
+        }
         self.next_wake_ms
             .store(finding.next_wake_ms.unwrap_or(0), Ordering::SeqCst);
 
@@ -1230,7 +1362,7 @@ impl Shared {
             display_count: displays.count,
             mirrored: displays.mirrored,
             on_console,
-            hook_healthy: hook_ok,
+            hook_healthy: hook_ok && !self.hook_cover.load(Ordering::SeqCst),
             input_ok,
             input_detail: &ime_detail,
             blocked_processes: &finding.still_running,
@@ -1263,6 +1395,17 @@ impl Shared {
                 self.event(
                     events::SYNTHETIC_INPUT,
                     &format!("injected input events: {synthetic}"),
+                );
+            }
+            if state.summary != outcome.summary {
+                self.log(
+                    "lock",
+                    &format!(
+                        "check: {} blocked=[{}] pending=[{}]",
+                        outcome.summary,
+                        finding.still_running.join(", "),
+                        finding.pending.join(", ")
+                    ),
                 );
             }
             state.summary = outcome.summary.clone();
@@ -1988,6 +2131,53 @@ mod tests {
             r.lock.check_summary().contains("tap=0"),
             "the real health, not the reinstall result"
         );
+        r.lock.unlock();
+    }
+
+    #[test]
+    fn an_unhealthy_probe_covers_the_screen_reinstalls_reports_and_uncovers_only_after_a_healthy_probe()
+     {
+        let r = rig(false, false);
+        r.lock.lock(OPTS).unwrap();
+        after_first_check(&r);
+        let covers = |r: &Rig| {
+            log_of(r)
+                .iter()
+                .filter(|l| l.contains(HOOK_COVER_TEXT))
+                .count()
+        };
+        assert_eq!(covers(&r), 0);
+        let probes_before = r.kb.lock().unwrap().probes;
+        r.kb.lock().unwrap().healthy = false;
+        // within a few watch ticks (1 s each), not the 3 s check period
+        wait_for("the cover", || covers(&r) == 1);
+        wait_for("the reinstall", || r.kb.lock().unwrap().reinstalls >= 1);
+        assert_eq!(
+            r.events.of(events::CLIENT_KEYBOARD_HOOK_FAILED),
+            vec!["probe not answered; screen covered, hook reinstalled"]
+        );
+        assert!(r.kb.lock().unwrap().probes > probes_before);
+        // still unhealthy: the cover stays, it is not shown again and never hidden
+        thread::sleep(Duration::from_millis(2_300));
+        assert_eq!(covers(&r), 1);
+        let log = log_of(&r);
+        let shown = index(&log, "surface.show can_close=false Keyboard protection");
+        assert!(
+            !log[shown..].iter().any(|l| l == "surface.hide"),
+            "the cover must not be lifted while the hook is unhealthy: {log:?}"
+        );
+        assert_eq!(r.events.of(events::CLIENT_KEYBOARD_HOOK_FAILED).len(), 1);
+        // a healthy probe lifts it
+        r.kb.lock().unwrap().healthy = true;
+        wait_for("the cover to lift", || {
+            let log = log_of(&r);
+            log.iter()
+                .skip(index(
+                    &log,
+                    "surface.show can_close=false Keyboard protection",
+                ))
+                .any(|l| l == "surface.hide")
+        });
         r.lock.unlock();
     }
 

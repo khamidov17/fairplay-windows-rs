@@ -106,8 +106,9 @@ impl WinReadinessCheck {
 
 fn blocked_apps(processes: &dyn ProcessHost, rules: &dyn ProcessRules) -> PreflightApps {
     let session = processes.my_session();
-    let entries: Vec<_> = processes
-        .processes()
+    let listed = processes.processes();
+    let trust = fp_lockdown::ports::trust_of_processes(&listed, processes.my_pid());
+    let entries: Vec<_> = listed
         .into_iter()
         .filter(|process| process.pid != processes.my_pid() && !process.name.is_empty())
         .map(|process| Entry {
@@ -119,6 +120,10 @@ fn blocked_apps(processes: &dyn ProcessHost, rules: &dyn ProcessRules) -> Prefli
                 false,
                 &[],
                 &[],
+                fp_core::process_trust::Identity {
+                    trust: trust.get(&process.pid).copied().unwrap_or_default(),
+                    newcomer: false,
+                },
             ),
             friendly: rules.friendly_name(
                 &process.name,

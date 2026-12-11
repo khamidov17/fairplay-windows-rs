@@ -103,8 +103,6 @@ fn source(pane: &Rc<Pane>) -> String {
 /// Native WebView2 fixtures create several browser processes each. Running them
 /// concurrently starves environment and controller completion on CI runners, so
 /// one fixture at a time owns the browser for its whole COM apartment.
-static NATIVE_BROWSER: Mutex<()> = Mutex::new(());
-
 #[path = "shell_profile_tests.rs"]
 mod profile_tests;
 
@@ -112,7 +110,7 @@ struct ApartmentFixture(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl ApartmentFixture {
     fn enter() -> Self {
-        Self(NATIVE_BROWSER.lock().unwrap_or_else(|e| e.into_inner()))
+        Self(crate::native_test_lock::acquire())
     }
 }
 

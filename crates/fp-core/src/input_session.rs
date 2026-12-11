@@ -5,6 +5,9 @@ pub struct HookPolicy {
     pub allow_copy_paste: bool,
     pub native_lock: bool,
     pub reload_allowed: bool,
+    /// The exam lock is on: keystrokes that were injected by another program (`SendInput`, remote
+    /// control, macros) are dropped by the Windows hook. Off for the device-test preview.
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

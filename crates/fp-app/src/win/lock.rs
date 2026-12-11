@@ -110,7 +110,9 @@ impl WinLock {
             on_event: {
                 let poster = poster.clone();
                 let generation = generation.clone();
+                let event_log = log.clone();
                 Arc::new(move |kind: &str, detail: &str| {
+                    event_log("event", &format!("{kind}: {detail}"));
                     poster.send(Event::NativeGuardEvent {
                         generation: generation.load(Ordering::SeqCst),
                         kind: kind.to_owned(),
@@ -239,6 +241,10 @@ impl LockHost for WinLock {
         };
         self.generation.store(generation, Ordering::SeqCst);
         let result = self.inner.lock_with_generation(options, generation);
+        if result.is_ok() {
+            // A watchdog relaunch waits for this: the lock is in force, so it need not restore the PC.
+            fp_windows::relock_confirm::signal_from_env();
+        }
         if result.is_err() {
             let status = self.inner.status();
             if !status.locked && !status.previewing && !status.restore_pending {

@@ -1,0 +1,66 @@
+name: Windows end-to-end exam
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exam:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      FAIRPLAY_REQUIRE_WEBVIEW2: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify byte-exact asset checkout
+        run: python -B packaging/test-asset-checkout.py
+      - name: Prepare stable Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test the stand-in exam server against the Connect v2 vectors
+        run: python -B tools/test-e2e-win-server.py
+      - name: Parse the end-to-end PowerShell
+        shell: pwsh
+        run: |
+          foreach ($script in Get-ChildItem packaging/e2e -Filter *.ps1) {
+            $tokens = $null
+            $parseErrors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors.Count -gt 0) {
+              $parseErrors | ForEach-Object { Write-Error "$($script.FullName): $($_.Message)" }
+              exit 1
+            }
+          }
+          Add-Type -Path packaging/e2e/Probe.cs
+          Write-Host "Probe.cs compiles: $([FpProbe]::InputDesktopName())"
+      - name: Build the app (development feature), its watchdog and the installer
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p fp-shell -p fp-watchdog -p fp-update --features fp-shell/development
+      - name: Package the installer
+        shell: pwsh
+        run: |
+          # The release build refuses to run on a virtual machine, and a GitHub runner is one. The development
+          # feature is the only difference: it allows a VM and reads the server from the environment. Everything else
+          # (installer, lockdown, desktop, hook, watchdog, exam view) is the shipped code. Its helper is named
+          # fairplay-watchdog-development.exe and sits next to the app.
+          $helper = (Resolve-Path "target/x86_64-pc-windows-msvc/release/fairplay-watchdog-development.exe").Path
+          ./packaging/build.ps1 -Version 0.9.0 -BuildProfile release -SkipBuild -SkipVelopack -Out out/e2e-package -ExtraFiles $helper
+      - name: Run the end-to-end exam as a standard user
+        shell: pwsh
+        run: ./packaging/e2e/run.ps1 -Package out/e2e-package -Version 0.9.0
+      - name: Preserve end-to-end evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fairplay-e2e-windows-evidence
+          path: out/e2e/
+          if-no-files-found: warn
+          retention-days: 14

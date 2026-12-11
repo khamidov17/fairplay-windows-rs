@@ -16,8 +16,9 @@
 use crate::events::{self, EventSink, LogSink};
 use crate::foreground::VpnFront;
 use crate::polite::{PoliteLock, kept_open_text};
-use crate::ports::{DesktopHost, Hwnd, ProcessHost};
+use crate::ports::{DesktopHost, Hwnd, ProcessHost, trust_of_processes};
 use fp_core::process_consent::ProcessId;
+use fp_core::process_trust::Trust;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -51,7 +52,9 @@ impl HiddenApps {
 
 // Processes whose windows are never touched: shell hosts (re-showing a hidden Start/Search
 // CoreWindow on unlock would pop it open: the overlay closer handles those with Esc), system
-// UI, and Microsoft accessibility / input tools a student may need.
+// UI, and Microsoft accessibility / input tools a student may need. The name alone is not enough:
+// only a Microsoft-signed image in a system folder is exempt (`Trust::MicrosoftSystem`); a program
+// merely called explorer.exe is hidden like any other.
 const NEVER_HIDE_PROCESSES: &[&str] = &[
     "explorer.exe",
     "dwm.exe",
@@ -171,7 +174,10 @@ impl WindowHider {
             .iter()
             .map(|p| (p.pid, (p.image_name.as_str(), p.parent_pid)))
             .collect();
-        let mut ours = our_tree(my_pid, &image_of);
+        // Identity, not names: our own tree is found by parent pid AND creation time, and a system
+        // exemption needs a verified Microsoft image.
+        let trust = trust_of_processes(&processes, my_pid);
+        let mut ours = our_tree(my_pid, &trust);
         // A Cisco program started by the VPN client is never "ours": only the exact GUI the
         // budget allows stays visible.
         ours.retain(|&pid| {
@@ -191,7 +197,8 @@ impl WindowHider {
             }
             let exe = image_of.get(&pid).map_or("", |(exe, _)| *exe).to_owned();
             let class = window.class.as_str();
-            let exempt_exe = NEVER_HIDE_PROCESSES.contains(&exe.to_lowercase().as_str());
+            let exempt_exe = NEVER_HIDE_PROCESSES.contains(&exe.to_lowercase().as_str())
+                && trust.get(&pid) == Some(&Trust::MicrosoftSystem);
             if exempt_exe && !ALWAYS_HIDE_CLASSES.contains(&class) {
                 continue;
             }
@@ -326,18 +333,15 @@ fn same_window(desktop: &dyn DesktopHost, hwnd: Hwnd, recorded: &Recorded) -> bo
         .is_some_and(|w| w.pid == recorded.pid && w.class == recorded.class)
 }
 
-/// The process tree rooted at this process (transitive children: the WebView2 tree).
-fn our_tree(my_pid: u32, image_of: &BTreeMap<u32, (&str, u32)>) -> BTreeSet<u32> {
-    let mut ours = BTreeSet::from([my_pid]);
-    let mut grew = true;
-    while grew {
-        grew = false;
-        for (&pid, &(_, parent)) in image_of {
-            if !ours.contains(&pid) && ours.contains(&parent) && pid != parent {
-                grew |= ours.insert(pid);
-            }
-        }
-    }
+/// FairPlay's own processes: this process, its verified descendants (parent pid and creation time
+/// checked) and the WebView2 runtime processes among them.
+fn our_tree(my_pid: u32, trust: &BTreeMap<u32, Trust>) -> BTreeSet<u32> {
+    let mut ours: BTreeSet<u32> = trust
+        .iter()
+        .filter(|(_, trust)| trust.is_ours())
+        .map(|(&pid, _)| pid)
+        .collect();
+    ours.insert(my_pid);
     ours
 }
 
@@ -390,7 +394,9 @@ pub fn restore_from_file(dir: &Path, desktop: &dyn DesktopHost) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::{Events, FakeDesktop, FakeProcesses, entry, temp_dir};
+    use crate::testkit::{
+        Events, FakeDesktop, FakeProcesses, entry, system_entry, temp_dir, webview_entry,
+    };
     use fp_core::process_consent::{ClosePolicy, PreLockChoice};
 
     struct Rig {
@@ -408,10 +414,10 @@ mod tests {
         let desktop = Arc::new(FakeDesktop::new());
         let procs = Arc::new(FakeProcesses::default());
         procs.add(entry(1, 0, "fairplay.exe", 10));
-        procs.add(entry(2, 1, "msedgewebview2.exe", 20));
-        procs.add(entry(3, 2, "msedgewebview2.exe", 30));
+        procs.add(webview_entry(2, 1, 20));
+        procs.add(webview_entry(3, 2, 30));
         procs.add(entry(100, 4, "notepad.exe", 1000));
-        procs.add(entry(200, 4, "explorer.exe", 2000));
+        procs.add(system_entry(200, 4, "explorer.exe", 2000));
         let polite = Arc::new(PoliteLock::new());
         let vpn = Arc::new(VpnFront::new());
         let apps = Arc::new(HiddenApps::new());
@@ -602,6 +608,44 @@ mod tests {
         for h in 60..=66 {
             assert!(r.desktop.visible(h), "window {h} must stay visible");
         }
+    }
+
+    #[test]
+    fn a_program_merely_named_like_a_system_process_is_not_exempt() {
+        let mut r = rig();
+        // not Microsoft-signed / not in a system folder: no evidence at all
+        r.procs.add(entry(300, 4, "explorer.exe", 3000));
+        r.procs.add(entry(301, 4, "osk.exe", 3001));
+        r.desktop.add_window(310, 300, "FakeShell", true);
+        r.desktop.add_window(311, 301, "OSKMainClass", true);
+        // a genuine one is left alone
+        r.procs.add(system_entry(302, 4, "osk.exe", 3002));
+        r.desktop.add_window(312, 302, "OSKMainClass", true);
+        r.hider.sweep();
+        assert!(!r.desktop.visible(310));
+        assert!(!r.desktop.visible(311));
+        assert!(r.desktop.visible(312));
+    }
+
+    #[test]
+    fn our_tree_needs_the_creation_time_of_the_parent() {
+        let mut r = rig();
+        // pid 5 claims parent 1 but started BEFORE it: the parent pid was reused, not ours
+        r.procs.add(entry(5, 1, "helper.exe", 5));
+        // a webview2 look-alike whose parent is not ours
+        r.procs.add(webview_entry(6, 4, 3000));
+        // a child of ours without a readable start time
+        r.procs.add(entry(7, 1, "unreadable.exe", 0));
+        // a real child of ours
+        r.procs.add(entry(8, 1, "child.exe", 40));
+        for (hwnd, pid) in [(81, 5), (82, 6), (83, 7), (84, 8)] {
+            r.desktop.add_window(hwnd, pid, "Window", true);
+        }
+        r.hider.sweep();
+        assert!(!r.desktop.visible(81));
+        assert!(!r.desktop.visible(82));
+        assert!(!r.desktop.visible(83));
+        assert!(r.desktop.visible(84));
     }
 
     #[test]

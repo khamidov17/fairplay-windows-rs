@@ -105,6 +105,7 @@ impl Hooks {
             allow_copy_paste: false,
             native_lock: false,
             reload_allowed: false,
+            locked: false,
         })
         .map_err(|error| failure("keyboard installation failed", error))?;
         if cancel.load(Ordering::Acquire) {
