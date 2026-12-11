@@ -169,6 +169,11 @@ function Start-Exam([string]$tag, [bool]$withLink = $true) {
     $env:FAIRPLAY_SERVER = $base
     $env:FAIRPLAY_APP_KEY = $Key
     $env:FAIRPLAY_REQUIRE_SEPARATE_DESKTOP = "1"
+    # The runner's own console windows (terminal host, the shells and python that drive this test) are on the
+    # normal desktop and are not part of the scenario. Development builds can be told to leave exactly these
+    # programs alone; the product's "Close other apps?" question is never answered by the test, and notepad
+    # (the app the scenario starts) is not in this list.
+    $env:FAIRPLAY_DEV_KEEP = "windowsterminal,openconsole,wt,cmd,conhost,pwsh,powershell,python,pythonw,python3"
     $link = "fairplay://open?url=" + [uri]::EscapeDataString("$base/exam/e2e-1")
     if ($withLink) {
         $process = Start-Process -FilePath $exe -ArgumentList $link -WorkingDirectory (Split-Path $exe) -PassThru
