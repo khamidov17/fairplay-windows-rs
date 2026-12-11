@@ -438,5 +438,12 @@ fn native_challenge_gate_cancels_challenged_pages_and_passes_everything_else() {
         1
     );
     assert_eq!(seen.executed.load(Ordering::Acquire), 0);
+    // Leave no browser process behind for the next native test.
+    shell.close_everything();
+    pump_until_with_detail(
+        "browser lifecycle settles",
+        || shell.lifecycle_settled(),
+        || browser_fixture_state(&shell, 83),
+    );
     drop(fixture);
 }
