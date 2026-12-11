@@ -302,3 +302,16 @@ mod tests {
         drop(log);
     }
 }
+
+/// Where low-level crates report facts for the diagnostic log (set once by the shell; development builds keep them).
+static SINK: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
+
+pub fn set_sink(sink: fn(&str, &str)) {
+    let _ = SINK.set(sink);
+}
+
+pub fn note(kind: &str, message: &str) {
+    if let Some(sink) = SINK.get() {
+        sink(kind, message);
+    }
+}

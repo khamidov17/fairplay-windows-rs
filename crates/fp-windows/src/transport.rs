@@ -380,7 +380,10 @@ pub(crate) fn execute_wire(
                 task_operation.check()?;
                 let route = match route_override {
                     Some(route) => route,
-                    None => resolve_proxy(url.as_str()).map_err(|_| TransportError::Proxy)?,
+                    None => resolve_proxy(url.as_str()).map_err(|error| {
+                        crate::diagnostic_log::note("net", &format!("proxy: {error}"));
+                        TransportError::Proxy
+                    })?,
                 };
                 task_operation.check()?;
                 let host = url
@@ -501,6 +504,9 @@ pub(crate) fn execute_wire(
                 }
             })();
             drop(_guard);
+            if let Err(error) = &result {
+                crate::diagnostic_log::note("net", &format!("request failed: {error:?}"));
+            }
             let _ = sender.send(result);
         },
         |work| {
@@ -510,7 +516,17 @@ pub(crate) fn execute_wire(
                 .map(|_| ())
         },
     )
-    .map_err(|_| TransportError::Worker)?;
+    .map_err(|error| {
+        crate::diagnostic_log::note(
+            "net",
+            &format!(
+                "worker thread: {:?} os={:?}",
+                error.kind(),
+                error.raw_os_error()
+            ),
+        );
+        TransportError::Worker
+    })?;
     loop {
         let left = match operation.check() {
             Ok(left) => left,
@@ -593,9 +609,17 @@ fn connect(
         ProxyRoute::HttpConnect { host, port } => (host.as_str(), *port),
     };
     operation.check()?;
-    let addresses = (host, port)
-        .to_socket_addrs()
-        .map_err(|error| operation.classify_io(error, TransportError::Network))?;
+    let addresses = (host, port).to_socket_addrs().map_err(|error| {
+        crate::diagnostic_log::note(
+            "net",
+            &format!(
+                "resolve {host}:{port}: {:?} os={:?}",
+                error.kind(),
+                error.raw_os_error()
+            ),
+        );
+        operation.classify_io(error, TransportError::Network)
+    })?;
     let mut last_error = TransportError::Network;
     for address in addresses.take(32) {
         let left = operation.check()?;
@@ -609,7 +633,17 @@ fn connect(
                 operation.check()?;
                 return Ok(DeadlineStream { socket, operation });
             }
-            Err(error) => last_error = operation.classify_io(error, TransportError::Network),
+            Err(error) => {
+                crate::diagnostic_log::note(
+                    "net",
+                    &format!(
+                        "connect {address}: {:?} os={:?}",
+                        error.kind(),
+                        error.raw_os_error()
+                    ),
+                );
+                last_error = operation.classify_io(error, TransportError::Network);
+            }
         }
     }
     Err(operation.classify(last_error))

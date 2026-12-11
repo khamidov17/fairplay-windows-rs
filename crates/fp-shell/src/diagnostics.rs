@@ -34,6 +34,7 @@ pub fn start_screen_check() -> Option<Shutdown> {
 fn start_in(directory: PathBuf) -> Option<Shutdown> {
     let log = DiagnosticLog::start(directory, cfg!(feature = "development")).ok()?;
     if LOG.set(log).is_ok() {
+        fp_windows::diagnostic_log::set_sink(write);
         std::panic::set_hook(Box::new(|_| {
             write("error", "unhandled application panic");
             if let Some(log) = LOG.get() {
