@@ -84,6 +84,28 @@ function Diff-Policies($expected, $actual) {
     return $differences
 }
 
+# Diagnostics only (never a check): can this standard user write the Policies keys the lock writes, and who owns them?
+function Probe-PolicyAccess {
+    $root = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies"
+    foreach ($leaf in @("", "\System", "\Explorer")) {
+        $path = $root + $leaf
+        $existed = Test-Path -LiteralPath $path
+        Log "policy-access $path exists=$existed"
+        if ($existed) {
+            try { $acl = Get-Acl -LiteralPath $path; Log ("policy-access   owner=" + $acl.Owner + " sddl=" + $acl.Sddl) } catch { Log "policy-access   Get-Acl failed: $($_.Exception.Message)" }
+        }
+        if ($leaf -ne "") {
+            try {
+                if (-not $existed) { New-Item -Path $path -Force -ErrorAction Stop | Out-Null }
+                New-ItemProperty -LiteralPath $path -Name "FpAccessProbe" -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+                Log "policy-access   write as this user: ok"
+                Remove-ItemProperty -LiteralPath $path -Name "FpAccessProbe" -ErrorAction SilentlyContinue
+            } catch { Log "policy-access   write as this user FAILED: $($_.Exception.Message)" }
+            if (-not $existed) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
 # ---- processes
 function Get-FpProcs {
     @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
@@ -102,6 +124,7 @@ function Child-Proc { @(Fp-Only | Where-Object { $_.Name -imatch '^FairPlay\.She
 function Watchdog-Proc { @(Fp-Only | Where-Object { $_.Name -imatch 'watchdog' }) }
 
 function Shot([string]$name) { Log ("screenshot {0}: {1}" -f $name, [FpProbe]::Screenshot((Join-Path $art "$name.bmp"))) }
+function WinShot([string]$name) { Log ("window screenshot {0}: {1}" -f $name, [FpProbe]::WindowShot("FairPlayWindow", (Join-Path $art "$name-window.bmp"))) }
 function Save-AppLogs([string]$tag) {
     $target = Join-Path $art "app-logs-$tag"
     New-Item -ItemType Directory -Force -Path $target | Out-Null
@@ -152,6 +175,15 @@ function Start-Exam([string]$tag, [bool]$withLink = $true) {
     Log "$tag started FairPlay.Shell.exe pid=$($process.Id)"
     $onExamDesktop = Wait-Until { [FpProbe]::InputDesktopName() -eq "FairPlayExam" } 120
     Check "$tag the exam desktop becomes the input desktop" $onExamDesktop ([FpProbe]::InputDesktopName())
+    if (-not $onExamDesktop) {
+        # Never answered by the test: only recorded. The product asks before it closes anything and the answer is the student's.
+        foreach ($desk in @("Default", "FairPlayExam")) {
+            foreach ($line in [FpProbe]::DialogText($desk, "Close other apps?")) { Log "$tag dialog on ${desk}: $line" }
+            foreach ($line in [FpProbe]::WindowsOn($desk)) { if ($line -match '^\d+\|[^|]*\|1\|') { Log "$tag visible on ${desk}: $line" } }
+        }
+        Show-Procs "no-exam-desktop"
+        Save-AppLogs "$tag-no-exam-desktop"
+    }
     return $process
 }
 
@@ -211,6 +243,14 @@ function Assert-Locked([string]$tag, $baseline) {
     Check "$tag clipboard filled while locked is wiped" ($set -and $wiped) ("set=$set formats=$([FpProbe]::ClipboardFormats())")
     # --- a program started during the lock is refused
     $notepad = Start-Process -FilePath "$env:SystemRoot\System32\notepad.exe" -PassThru
+    Log "$tag started notepad pid=$($notepad.Id) on the original desktop"
+    Start-Sleep -Seconds 6
+    $notepad.Refresh()
+    Log "$tag notepad after 6 s: exited=$($notepad.HasExited)"
+    foreach ($desk in @("Default", "FairPlayExam")) {
+        foreach ($line in [FpProbe]::WindowsOn($desk)) { if ($line -notmatch '^\d+\|(IME|MSCTFIME UI|Chrome_WidgetWin_0|Base_PowerMessageWindow|DummyDWMListenerWindow)\|') { Log "$tag after-notepad window on ${desk}: $line" } }
+    }
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -imatch 'notepad|ApplicationFrameHost' } | ForEach-Object { Log "$tag after-notepad process pid=$($_.ProcessId) ppid=$($_.ParentProcessId) $($_.Name)" }
     $closed = Wait-Until { $notepad.Refresh(); $notepad.HasExited } 45
     Check "$tag a program started while locked is closed by the lock" $closed ("exited=$($notepad.HasExited)")
     if (-not $notepad.HasExited) { Stop-Process -Id $notepad.Id -Force -ErrorAction SilentlyContinue }
@@ -219,6 +259,7 @@ function Assert-Locked([string]$tag, $baseline) {
     $beating = Wait-Until { (Srv).beats -ge ($before + 2) } 40
     Check "$tag lock heartbeats keep arriving at the server" $beating ("beats $before -> $((Srv).beats)")
     Shot "$tag-locked"
+    WinShot "$tag-locked"
     Save-AppLogs "$tag-locked"
 }
 
@@ -228,8 +269,23 @@ function Assert-Restored([string]$tag, $baseline) {
     Check "$tag locked event cleared" ((Wait-Until { (Locked-State) -ne 1 } 30)) ("state=$(Locked-State)")
     $watchdogGone = Wait-Until { (Watchdog-Proc).Count -eq 0 } 40
     Check "$tag watchdog helper has exited" $watchdogGone ("count=$((Watchdog-Proc).Count)")
+    # exam-leave-marker.json is the hand-in cover (the 60 s "your session is being cleared" screen); it is checked
+    # separately once the cover has ended (Wait-CoverEnd). Any other marker must already be gone.
     $left = Journal-Files
-    Check "$tag no lock marker is left behind" (($left | Where-Object { $_ -match 'marker' }).Count -eq 0) ($left -join ",")
+    Check "$tag no lock marker is left behind" (($left | Where-Object { $_ -match 'marker' -and $_ -ne 'exam-leave-marker.json' }).Count -eq 0) ($left -join ",")
+}
+
+# After a hand-in the app covers the exam page for COVER_SECONDS (fp-session leave.rs, same as the C# app) while it
+# clears the site's sign-in data; closing the window is deliberately ignored until then. Then the leave marker goes.
+function Wait-CoverEnd([string]$tag) {
+    $marker = Join-Path $data "exam-leave-marker.json"
+    $sawCover = Test-Path -LiteralPath $marker
+    $ended = Wait-Until { -not (Test-Path -LiteralPath $marker) } 100
+    Check "$tag the post-hand-in cover ends and its leave marker is cleared" $ended ("sawCover=$sawCover")
+    $left = Journal-Files
+    Check "$tag no marker file at all is left after the cover" (($left | Where-Object { $_ -match 'marker' }).Count -eq 0) ($left -join ",")
+    foreach ($line in [FpProbe]::WindowsOn("FairPlayExam")) { if ($line -match '^\d+\|[^|]*\|1\|') { Log "$tag after the cover, visible on FairPlayExam: $line" } }
+    Check "$tag the exam desktop is still the input desktop until the app is closed" ([FpProbe]::InputDesktopName() -eq "FairPlayExam") ([FpProbe]::InputDesktopName())
 }
 
 function Assert-KeysFree([string]$tag) {
@@ -272,6 +328,7 @@ try {
     Check "installed application reports its version" ("$versionOutput".Trim() -eq $Version) "$versionOutput exit=$($versionProcess.ExitCode)"
     if (-not (Test-Path -LiteralPath $exe)) { throw "the installation failed; nothing further can run" }
 
+    Probe-PolicyAccess
     $baseline = Get-Policies
     Log ("baseline policy values: " + (($baseline.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join " "))
     Check "the baseline has none of the lock's values applied" ((($policies | Where-Object { $baseline[$_.n] -eq $_.a -and $_.a -eq "1" }).Count) -eq 0)
@@ -294,6 +351,7 @@ try {
             $unlocked = Wait-Until { (Locked-State) -ne 1 } 90
             Check "exam1 the app unlocked after the signed submitted state" $unlocked ("locked=$(Locked-State)")
             Shot "exam1-unlocked"
+            WinShot "exam1-unlocked"
             Save-AppLogs "exam1-unlocked"
             Assert-Restored "exam1" $baseline
             Assert-KeysFree "exam1"
@@ -303,6 +361,7 @@ try {
             $notepad.Refresh()
             Check "exam1 a program started after the exam is no longer closed" (-not $notepad.HasExited)
             if (-not $notepad.HasExited) { Stop-Process -Id $notepad.Id -Force -ErrorAction SilentlyContinue }
+            Wait-CoverEnd "exam1"
         }
     }
     [void](Quit-App "exam1")
@@ -348,6 +407,7 @@ try {
         Check "resume the page handed in" (Wait-Until { (Srv).attempt.state -eq "submitted" } 30) ((Srv).attempt.state)
         Check "resume the app unlocked" (Wait-Until { (Locked-State) -ne 1 } 90) ("locked=$(Locked-State)")
         Assert-Restored "resume" $baseline
+        Wait-CoverEnd "resume"
     }
     [void](Quit-App "resume")
 

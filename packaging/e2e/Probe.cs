@@ -51,6 +51,10 @@ public static class FpProbe
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr OpenEvent(uint access, bool inherit, string name);
     [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc proc, IntPtr lparam);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int left, top, right, bottom; }
     [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
     [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int width, int height);
     [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
@@ -218,6 +222,111 @@ public static class FpProbe
             finally { DeleteObject(bitmap); DeleteDC(memory); ReleaseDC(IntPtr.Zero, screen); }
         }, null, out error);
         return answer ?? ("error " + error);
+    }
+
+    static void WriteBmp(string path, byte[] bits, int width, int height)
+    {
+        using (var file = new FileStream(path, FileMode.Create))
+        using (var writer = new BinaryWriter(file))
+        {
+            writer.Write((byte)'B'); writer.Write((byte)'M');
+            writer.Write(54 + bits.Length); writer.Write(0); writer.Write(54);
+            writer.Write(40); writer.Write(width); writer.Write(-height); writer.Write((short)1); writer.Write((short)24);
+            writer.Write(0); writer.Write(bits.Length); writer.Write(0); writer.Write(0); writer.Write(0); writer.Write(0);
+            writer.Write(bits);
+        }
+    }
+
+    // The first visible top-level window of the input desktop with this class, captured with PrintWindow
+    // (PW_RENDERFULLCONTENT), which asks the window to paint itself including GPU-composited WebView2 content
+    // that BitBlt of the screen cannot see. Returns "ok WxH colors=N" (N = distinct pixel colours, a flat fill is 1)
+    // or "error ...".
+    public static string WindowShot(string className, string path)
+    {
+        string error;
+        string answer = OnInputDesktop<string>(() =>
+        {
+            IntPtr target = IntPtr.Zero;
+            EnumDesktopWindowsOfThread((hwnd) =>
+            {
+                var cls = new StringBuilder(256);
+                GetClassName(hwnd, cls, 256);
+                if (cls.ToString() == className && IsWindowVisible(hwnd)) { target = hwnd; return false; }
+                return true;
+            });
+            if (target == IntPtr.Zero) return "error no visible " + className + " window";
+            RECT rect;
+            if (!GetWindowRect(target, out rect)) return "error GetWindowRect " + Marshal.GetLastWin32Error();
+            int width = rect.right - rect.left, height = rect.bottom - rect.top;
+            if (width <= 0 || height <= 0) return "error empty window " + width + "x" + height;
+            IntPtr screen = GetDC(IntPtr.Zero);
+            IntPtr memory = CreateCompatibleDC(screen);
+            IntPtr bitmap = CreateCompatibleBitmap(screen, width, height);
+            IntPtr old = SelectObject(memory, bitmap);
+            try
+            {
+                if (!PrintWindow(target, memory, 2)) return "error PrintWindow " + Marshal.GetLastWin32Error();
+                var info = new byte[40];
+                BitConverter.GetBytes(40).CopyTo(info, 0);
+                BitConverter.GetBytes(width).CopyTo(info, 4);
+                BitConverter.GetBytes(-height).CopyTo(info, 8);
+                BitConverter.GetBytes((short)1).CopyTo(info, 12);
+                BitConverter.GetBytes((short)24).CopyTo(info, 14);
+                int stride = ((width * 3) + 3) & ~3;
+                var bits = new byte[stride * height];
+                SelectObject(memory, old);
+                if (GetDIBits(memory, bitmap, 0, (uint)height, bits, info, 0) == 0) return "error GetDIBits";
+                var colors = new HashSet<int>();
+                for (int y = 0; y < height && colors.Count < 4096; y++)
+                    for (int x = 0; x < width; x++)
+                    {
+                        int i = y * stride + x * 3;
+                        colors.Add(bits[i] | (bits[i + 1] << 8) | (bits[i + 2] << 16));
+                    }
+                WriteBmp(path, bits, width, height);
+                return "ok " + width + "x" + height + " colors=" + colors.Count;
+            }
+            finally { DeleteObject(bitmap); DeleteDC(memory); ReleaseDC(IntPtr.Zero, screen); }
+        }, null, out error);
+        return answer ?? ("error " + error);
+    }
+
+    // EnumWindows on the calling thread's desktop (the thread was attached to the input desktop by OnInputDesktop).
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc proc, IntPtr lparam);
+    static void EnumDesktopWindowsOfThread(Func<IntPtr, bool> visit)
+    {
+        EnumWindows((hwnd, lparam) => visit(hwnd), IntPtr.Zero);
+    }
+
+    // The text of every child control of the top-level windows titled `title` on the named desktop, one
+    // "class=text" entry per control (used to record what a product dialog says without ever answering it).
+    public static string[] DialogText(string desktopName, string title)
+    {
+        IntPtr desktop = OpenDesktop(desktopName, 0, false, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE);
+        if (desktop == IntPtr.Zero) return new[] { "error|OpenDesktop " + desktopName + " failed " + Marshal.GetLastWin32Error() };
+        var lines = new List<string>();
+        try
+        {
+            EnumDesktopWindows(desktop, (hwnd, lparam) =>
+            {
+                var text = new StringBuilder(512);
+                GetWindowText(hwnd, text, 512);
+                if (text.ToString() != title) return true;
+                lines.Add("window " + hwnd.ToInt64() + " visible=" + (IsWindowVisible(hwnd) ? 1 : 0));
+                EnumChildWindows(hwnd, (child, p) =>
+                {
+                    var cls = new StringBuilder(128);
+                    var body = new StringBuilder(2048);
+                    GetClassName(child, cls, 128);
+                    GetWindowText(child, body, 2048);
+                    if (body.Length > 0) lines.Add("  " + cls + "=" + body.ToString().Replace("\r", " ").Replace("\n", " "));
+                    return true;
+                }, IntPtr.Zero);
+                return true;
+            }, IntPtr.Zero);
+        }
+        finally { CloseDesktop(desktop); }
+        return lines.ToArray();
     }
 
     // -1 absent, 0 not signalled, 1 signalled.

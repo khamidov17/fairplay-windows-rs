@@ -135,10 +135,24 @@ pub fn start(args: &[String], config: &AppConfig) -> Startup {
                     crate::prod::activate_running();
                     Startup::Exit(0)
                 }
-                HostResult::Unavailable => Startup::Continue(Session {
-                    child: false,
-                    restore: false,
-                }),
+                HostResult::Unavailable => {
+                    if !fp_lockdown::exam_desktop::may_fall_back_to_normal_desktop(
+                        config.require_separate_desktop(),
+                    ) {
+                        crate::diagnostics::write(
+                            "desktop",
+                            "the exam desktop is required and could not be used; not falling back to the normal desktop",
+                        );
+                        eprintln!(
+                            "FairPlay could not start its separate exam screen. The exam has not started."
+                        );
+                        return Startup::Exit(2);
+                    }
+                    Startup::Continue(Session {
+                        child: false,
+                        restore: false,
+                    })
+                }
             }
         }
     }

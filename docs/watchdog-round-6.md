@@ -27,7 +27,7 @@ On unclean death it acquires the same application ownership lease and restores `
 | 10 | Parent died; policy and accessibility recovery completed; a trusted locked-shell restart is still required |
 | 11 | Parent died; recovery incomplete or unavailable; journal retained for retry |
 
-There is no automatic retry for a temporarily held application lease and no automatic relaunch. Code 10 is not an exam-release result. A production controller must retain native-lock evidence, restart through a pinned trusted shell with explicit relock admission, and supervise/restart the watchdog itself. Legacy signed clean sentinels, prelock retirement/promotion, event outbox delivery, session shutdown and RunOnce recovery remain open.
+There is no automatic retry for a temporarily held application lease. (Superseded for the installed development build by the verified crash behaviour at the end of this file: the helper does relaunch the app.) Code 10 is not an exam-release result. A production controller must retain native-lock evidence, restart through a pinned trusted shell with explicit relock admission, and supervise/restart the watchdog itself. Legacy signed clean sentinels, prelock retirement/promotion, event outbox delivery, session shutdown and RunOnce recovery remain open.
 
 ## Tests and review
 
@@ -42,3 +42,17 @@ Root review identified and fixed the initial pipe-validation gap: a write-only p
 Windows tests are cross-compiled, not run, on this Mac. The coordinator's next Windows workflow must establish runtime results. The final round validation report records combined check/clippy/test results.
 
 Peer transport review found that the public recovery method could originally skip the drain grace. Recovery now requires a readiness latch set only by a completed grace poll and performs a fresh pipe drain before touching the journal. A regression covers direct early calls and a release arriving between the last ready poll and recovery.
+
+## Verified crash behaviour on a real Windows machine (end-to-end exam, `.github/workflows/e2e.yml`)
+
+The installed development-feature build was driven as a standard user on windows-latest (runs 48735402362, 48738208911). When only the exam-desktop app process is killed mid-exam (the host and the watchdog helper live):
+
+1. the watchdog helper restores the per-user policy values at once (they are back exactly as before within a second) and the accessibility hotkeys;
+2. the helper relaunches the app on the exam desktop (`--exam-desktop`, parent = the helper) and the host adopts it (`[desktop] adopted relaunched app`); the screen stays on the exam desktop and the host process stays;
+3. the relaunched app is NOT locked: no lock is retaken without its exam, the keyboard hook is gone and the clipboard is no longer wiped; the attempt stays open on the server (a crash is not a leave);
+4. closing the relaunched (idle) app ends the host, the screen returns to the original desktop and no FairPlay process remains;
+5. the next start with the same link resumes the same open attempt for the same device.
+
+When every FairPlay process is killed at once, nothing relaunches; the next start of the app finishes the recovery (journal restored, accessibility restored) and opens unlocked.
+
+This replaces the earlier statement that a killed app is not relaunched. The relaunch is the trusted-helper path; an exam is only locked again through a fresh, signed start.
