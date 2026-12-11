@@ -120,8 +120,8 @@ pub enum Decision {
     Fail,
 }
 
-/// The frames of the page at one instant (`Page.getFrameTree`). It is read again for every document
-/// pause, because the main frame's id can change when a navigation swaps browsing contexts.
+/// The frames of the page: seeded from `Page.getFrameTree`, then kept current by the page's frame
+/// events, because the main frame's id can change when a navigation swaps browsing contexts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameTree {
     pub main: String,
@@ -154,6 +154,43 @@ impl FrameTree {
         let mut children = Vec::new();
         walk(root, &mut children);
         Some(Self { main, children })
+    }
+    /// `Page.frameNavigated` (`params`): a frame without a parent is the main frame, whatever its id
+    /// was before; one with a parent is a child.
+    pub fn navigated(&mut self, params: &Value) {
+        let Some(frame) = params.get("frame") else {
+            return;
+        };
+        let Some(id) = frame
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        if frame.get("parentId").is_some() {
+            self.attach(id);
+        } else {
+            self.children.retain(|child| child != id);
+            self.main = id.to_owned();
+        }
+    }
+    /// `Page.frameAttached`: a child frame exists before its first request is paused.
+    pub fn attached(&mut self, params: &Value) {
+        if let Some(id) = params.get("frameId").and_then(Value::as_str) {
+            self.attach(id);
+        }
+    }
+    /// `Page.frameDetached`.
+    pub fn detached(&mut self, params: &Value) {
+        if let Some(id) = params.get("frameId").and_then(Value::as_str) {
+            self.children.retain(|child| child != id);
+        }
+    }
+    fn attach(&mut self, id: &str) {
+        if id != self.main && !self.children.iter().any(|child| child == id) {
+            self.children.push(id.to_owned());
+        }
     }
     /// Only a frame the tree knows as a child is a sub-frame. The main frame, and a frame the tree
     /// does not know (for example a main frame whose id changed with a browsing-context swap), are

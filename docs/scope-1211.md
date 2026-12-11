@@ -47,11 +47,14 @@ requiring them to be declared.
   with no usable `responseStatusCode` (missing, not a number, outside 100..=599, or a network-error
   pause) is `Decision::Fail` (`Fetch.failRequest`, reason `Failed`), never continued. Sub-frames and
   non-document pauses keep the old release.
-- The frame tree is read again at every document pause (`Page.getFrameTree`, `FrameTree`,
-  `decide_in`). Only a frame the fresh tree knows as a child is a sub-frame; the main frame and any
-  unknown frame id are judged as the page. A changed main-frame id after a cross-site navigation can no
-  longer bypass the gate. If the tree cannot be read, the cached tree is used; with none, the request is
-  failed (`crates/fp-shell/src/challenge_gate.rs`).
+- The gate no longer holds the main-frame id learned once at install. `FrameTree` is seeded from
+  `Page.getFrameTree` and updated by `Page.frameNavigated` (a frame without a parent becomes the main
+  frame), `frameAttached` and `frameDetached` (`Page.enable` is called before). `decide_in` treats only a
+  frame known as a child as a sub-frame; the main frame and any unknown frame id (for example a new id
+  announced only at commit) are judged as the page. A changed id after a cross-site navigation can no
+  longer bypass the gate. (A first attempt that called `Page.getFrameTree` inside each pause hung every
+  gated navigation on Windows CI run 48738183302, so the tree is event-driven and nothing is awaited while a
+  request is paused.)
 - Tests: host tests in `crates/fp-session/tests/challenge_gate.rs`; native
   `native_challenge_gate_cancels_challenged_pages_and_passes_everything_else` now also navigates
   cross-site (`localhost` vs `127.0.0.1`) and checks the challenge is cancelled there and on return.

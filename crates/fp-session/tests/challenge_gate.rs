@@ -253,6 +253,22 @@ fn the_frame_tree_is_read_fresh_and_an_unknown_frame_is_judged_as_the_page() {
         decide(&parse_paused(&e).unwrap(), MAIN),
         Decision::Release(Release::Response)
     );
+    // Frame events keep the tree current: a swapped main frame and a new child.
+    let mut live = frames.clone();
+    live.navigated(&json!({"frame": {"id": "SWAPPED"}}));
+    assert_eq!(live.main, "SWAPPED");
+    live.attached(&json!({"frameId": "C", "parentFrameId": "SWAPPED"}));
+    live.navigated(&json!({"frame": {"id": "D", "parentId": "SWAPPED"}}));
+    assert_eq!(live.children, ["A", "B", "C", "D"]);
+    live.detached(&json!({"frameId": "A"}));
+    assert_eq!(live.children, ["B", "C", "D"]);
+    let e = event(
+        "SWAPPED",
+        "Document",
+        Some(200),
+        &[("X-FairPlay-Exam", CHALLENGE)],
+    );
+    assert_eq!(decide_in(&parse_paused(&e).unwrap(), &live), challenged());
     // Missing status in an unknown frame is failed too.
     let bare = event("SOMEWHERE", "Document", None, &[]);
     assert_eq!(

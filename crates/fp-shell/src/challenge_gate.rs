@@ -18,18 +18,45 @@ use windows::Win32::Foundation::E_FAIL;
 use windows::core::{Error, HSTRING, Result, w};
 
 pub(crate) struct ChallengeGate {
-    receiver: ICoreWebView2DevToolsProtocolEventReceiver,
-    token: i64,
+    receivers: Vec<(ICoreWebView2DevToolsProtocolEventReceiver, i64)>,
 }
 
 impl Drop for ChallengeGate {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self
-                .receiver
-                .remove_DevToolsProtocolEventReceived(self.token);
+        for (receiver, token) in &self.receivers {
+            unsafe {
+                let _ = receiver.remove_DevToolsProtocolEventReceived(*token);
+            }
         }
     }
+}
+
+fn event_params(
+    args: Option<ICoreWebView2DevToolsProtocolEventReceivedEventArgs>,
+) -> Option<serde_json::Value> {
+    let args = args?;
+    let mut json = windows::core::PWSTR::null();
+    unsafe { args.ParameterObjectAsJson(&mut json).ok()? };
+    serde_json::from_str::<serde_json::Value>(&take_pwstr(json)).ok()
+}
+
+fn subscribe(
+    webview: &ICoreWebView2,
+    name: windows::core::PCWSTR,
+    mut handler: impl FnMut(Option<serde_json::Value>) + 'static,
+) -> Result<(ICoreWebView2DevToolsProtocolEventReceiver, i64)> {
+    let receiver = unsafe { webview.GetDevToolsProtocolEventReceiver(name)? };
+    let mut token = 0;
+    unsafe {
+        receiver.add_DevToolsProtocolEventReceived(
+            &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                handler(event_params(args));
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok((receiver, token))
 }
 
 fn call(
@@ -51,106 +78,110 @@ fn call(
 }
 
 impl ChallengeGate {
-    /// Subscribes to the pauses, learns the main frame and enables the interception. `done` runs once
-    /// with the outcome; only `Ok` means interception is active.
+    /// Subscribes to the pauses and to the page's frame events, learns the frame tree and enables the
+    /// interception. `done` runs once with the outcome; only `Ok` means interception is active.
     pub(crate) fn install(
         pane: &Rc<Pane>,
         webview: &ICoreWebView2,
         done: impl FnOnce(Result<()>) + 'static,
     ) -> Result<Self> {
-        let receiver =
-            unsafe { webview.GetDevToolsProtocolEventReceiver(w!("Fetch.requestPaused"))? };
-        let main_frame: Rc<RefCell<Option<rules::FrameTree>>> = Rc::new(RefCell::new(None));
-        let frame = main_frame.clone();
+        let frames: Rc<RefCell<Option<rules::FrameTree>>> = Rc::new(RefCell::new(None));
         let weak = Rc::downgrade(pane);
         let browser = webview.clone();
-        let mut token = 0;
-        unsafe {
-            receiver.add_DevToolsProtocolEventReceived(
-                &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                    let Some(pane) = weak.upgrade() else {
-                        return Ok(());
-                    };
-                    let event = (|| {
-                        let args = args?;
-                        let mut json = windows::core::PWSTR::null();
-                        args.ParameterObjectAsJson(&mut json).ok()?;
-                        serde_json::from_str::<serde_json::Value>(&take_pwstr(json)).ok()
-                    })();
-                    let Some(paused) = event
-                        .as_ref()
-                        .and_then(|event| rules::parse_paused(event).ok())
-                    else {
-                        // Nothing can be judged, so nothing may be shown.
-                        pane.gate_failed("unreadable Fetch.requestPaused event");
-                        return Ok(());
-                    };
-                    // The frame tree is read again for every pause: the main frame's id can change
-                    // when a navigation swaps browsing contexts, and a stale id would let the page
-                    // bypass the gate. The pause holds the request until it is settled.
-                    let known = frame.clone();
-                    let request_id = paused.request_id.clone();
-                    let settle_pane = pane.clone();
-                    let settle_browser = browser.clone();
-                    let read = call(
-                        &browser,
-                        "Page.getFrameTree",
-                        &serde_json::json!({}),
-                        move |tree| {
-                            let fresh = tree.ok().and_then(|body| rules::FrameTree::parse(&body));
-                            if let Some(fresh) = &fresh {
-                                *known.borrow_mut() = Some(fresh.clone());
-                            }
-                            let decision = match fresh.or_else(|| known.borrow().clone()) {
-                                Some(frames) => rules::decide_in(&paused, &frames),
-                                None => {
-                                    crate::diagnostics::write(
-                                        "webview",
-                                        "Challenge gate: frame tree unreadable, request failed",
-                                    );
-                                    Decision::Fail
-                                }
-                            };
-                            settle_pane.gate_settle(&settle_browser, paused.request_id, decision);
-                        },
-                    );
-                    if read.is_err() {
-                        pane.gate_settle(&browser, request_id, Decision::Fail);
+        let known = frames.clone();
+        let paused_receiver = subscribe(webview, w!("Fetch.requestPaused"), move |event| {
+            let Some(pane) = weak.upgrade() else {
+                return;
+            };
+            let paused = event
+                .as_ref()
+                .and_then(|event| rules::parse_paused(event).ok());
+            let tree = known.borrow().clone();
+            let (Some(paused), Some(tree)) = (paused, tree) else {
+                // Nothing can be judged, so nothing may be shown.
+                pane.gate_failed("unreadable Fetch.requestPaused event");
+                return;
+            };
+            // The tree follows the page's frame events, so a main frame whose id changed with a
+            // browsing-context swap is known (and an unknown frame is judged as the page).
+            let decision = rules::decide_in(&paused, &tree);
+            pane.gate_settle(&browser, paused.request_id, decision);
+        })?;
+        let mut receivers = vec![paused_receiver];
+        let tracked =
+            |name: windows::core::PCWSTR, update: fn(&mut rules::FrameTree, &serde_json::Value)| {
+                let frames = frames.clone();
+                subscribe(webview, name, move |params| {
+                    if let (Some(params), Some(tree)) = (params, frames.borrow_mut().as_mut()) {
+                        update(tree, &params);
                     }
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-        }
-        let gate = Self { receiver, token };
+                })
+            };
+        receivers.push(tracked(
+            w!("Page.frameNavigated"),
+            rules::FrameTree::navigated,
+        )?);
+        receivers.push(tracked(
+            w!("Page.frameAttached"),
+            rules::FrameTree::attached,
+        )?);
+        receivers.push(tracked(
+            w!("Page.frameDetached"),
+            rules::FrameTree::detached,
+        )?);
+        let gate = Self { receivers };
+        let done: Done = Rc::new(RefCell::new(Some(Box::new(done))));
+        let (for_tree, for_enable, for_page) = (done.clone(), done.clone(), done.clone());
+        let browser = webview.clone();
         let enable = webview.clone();
         let started = call(
             webview,
-            "Page.getFrameTree",
+            "Page.enable",
             &serde_json::json!({}),
-            move |tree| {
-                let id = tree.ok().and_then(|body| rules::FrameTree::parse(&body));
-                let Some(id) = id else {
-                    done(Err(Error::from(E_FAIL)));
+            move |page| {
+                if page.is_err() {
+                    finish(&for_page, Err(Error::from(E_FAIL)));
                     return;
-                };
-                *main_frame.borrow_mut() = Some(id);
-                let done = Rc::new(RefCell::new(Some(done)));
-                let finished = done.clone();
-                let requested = call(&enable, "Fetch.enable", &rules::enable_params(), move |r| {
-                    if let Some(done) = finished.borrow_mut().take() {
-                        done(r.map(|_| ()));
-                    }
-                });
-                if let Err(error) = requested
-                    && let Some(done) = done.borrow_mut().take()
-                {
-                    done(Err(error));
+                }
+                let requested = call(
+                    &browser,
+                    "Page.getFrameTree",
+                    &serde_json::json!({}),
+                    move |tree| {
+                        let Some(tree) = tree.ok().and_then(|body| rules::FrameTree::parse(&body))
+                        else {
+                            finish(&for_tree, Err(Error::from(E_FAIL)));
+                            return;
+                        };
+                        *frames.borrow_mut() = Some(tree);
+                        let finished = for_enable.clone();
+                        let requested =
+                            call(&enable, "Fetch.enable", &rules::enable_params(), move |r| {
+                                finish(&finished, r.map(|_| ()));
+                            });
+                        if let Err(error) = requested {
+                            finish(&for_enable, Err(error));
+                        }
+                    },
+                );
+                if let Err(error) = requested {
+                    finish(&for_page, Err(error));
                 }
             },
         );
-        started?;
+        if let Err(error) = started {
+            finish(&done, Err(error));
+        }
         Ok(gate)
+    }
+}
+
+type Done = Rc<RefCell<Option<Box<dyn FnOnce(Result<()>)>>>>;
+
+fn finish(done: &Done, result: Result<()>) {
+    let taken = done.borrow_mut().take();
+    if let Some(done) = taken {
+        done(result);
     }
 }
 
