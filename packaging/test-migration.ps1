@@ -108,6 +108,25 @@ function Start-RustApp([string]$tag) {
     Start-Process -FilePath $mainExe -WorkingDirectory $current `
         -RedirectStandardOutput (Join-Path $validation "app-$tag-stdout.log") -RedirectStandardError (Join-Path $validation "app-$tag-stderr.log") | Out-Null
 }
+# Evidence about what the app does on the network while no update request reaches the test server.
+$script:lastProbe = [DateTime]::MinValue
+function Probe-Network([string]$tag) {
+    if (([DateTime]::UtcNow - $script:lastProbe).TotalSeconds -lt 15) { return }
+    $script:lastProbe = [DateTime]::UtcNow
+    $file = Join-Path $validation "network-$tag.txt"
+    $ids = @(App-Processes | ForEach-Object { $_.Id })
+    Add-Content -LiteralPath $file -Value ("--- " + [DateTime]::UtcNow.ToString("o") + " app pids: " + ($ids -join ","))
+    try {
+        $rows = @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $ids -contains $_.OwningProcess -or $_.RemotePort -eq $Port -or $_.LocalPort -eq $Port })
+        foreach ($row in $rows) { Add-Content -LiteralPath $file -Value ("  {0}:{1} -> {2}:{3} {4} pid {5}" -f $row.LocalAddress, $row.LocalPort, $row.RemoteAddress, $row.RemotePort, $row.State, $row.OwningProcess) }
+    } catch { Add-Content -LiteralPath $file -Value "  connection query failed: $($_.Exception.Message)" }
+    if (-not (Test-Path -LiteralPath (Join-Path $validation "network-$tag-proxy.txt"))) {
+        $text = (& netsh winhttp show proxy 2>&1 | Out-String)
+        $text += (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue | Format-List ProxyEnable, ProxyServer, AutoConfigURL, AutoDetect | Out-String)
+        $text += ((Get-ChildItem Env: | Where-Object { $_.Name -match "proxy" } | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join "`n")
+        Set-Content -LiteralPath (Join-Path $validation "network-$tag-proxy.txt") -Value $text
+    }
+}
 function Stop-App {
     # Ask politely first so the app flushes its diagnostics log; a killed app loses its buffered lines.
     foreach ($p in App-Processes) { try { if ($p.MainWindowHandle -ne 0) { [void]$p.CloseMainWindow() } } catch {} }
@@ -583,7 +602,7 @@ try {
             # S1: the server advertises a wrong package hash: the app must refuse and stay on A.
             Set-Control @{ feed = "ab"; latest = $VersionB; min = $VersionB; corrupt_package_sha = $true }
             Start-RustApp "S1"
-            $asked = Wait-Until { @(Requests "/api/app/update.*version=$([regex]::Escape($VersionA))").Count -ge 1 } 120
+            $asked = Wait-Until { Probe-Network "S1"; @(Requests "/api/app/update.*version=$([regex]::Escape($VersionA))").Count -ge 1 } 120
             Check "S1: the Rust app asked the server for updates" $asked
             if (-not $asked) { Snap "S1-no-request" }
             [void](Click-AppButton "Download and restart")
