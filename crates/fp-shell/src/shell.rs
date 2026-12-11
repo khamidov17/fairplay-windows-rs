@@ -949,6 +949,7 @@ impl Shell {
                     !(st.shared_profile || st.connect_profile)
                 },
                 block_clipboard: view.kind == ViewKind::ConnectExam,
+                challenge_gate: view.kind == ViewKind::Site,
             },
             policy,
             profile: if view.state.borrow().connect_profile {

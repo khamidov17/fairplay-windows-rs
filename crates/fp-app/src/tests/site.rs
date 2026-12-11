@@ -64,6 +64,13 @@ fn visit(rig: &mut Rig, view: ViewId, url: &str, title: &str) {
     });
 }
 
+fn last_bar(rig: &Rig) -> Option<f32> {
+    rig.commands.iter().rev().find_map(|c| match c {
+        UiCommand::SetToolbar(state) => Some(state.loading),
+        _ => None,
+    })?
+}
+
 fn nav_query(url: &str) -> Query {
     Query::Navigation(NavInfo {
         kind: fp_core::connect::scope::NavigationKind::Link,
@@ -184,6 +191,88 @@ fn a_challenge_header_starts_a_connect_exam() {
             "https://school.test/quiz".to_owned()
         )]
     );
+}
+
+#[test]
+fn cancel_at_the_close_apps_question_stays_on_the_site_page() {
+    let mut rig = started();
+    typed(&mut rig, "school.test/quiz");
+    let view = site_view(&rig);
+    visit(&mut rig, view, "https://school.test/quiz", "Quiz");
+    rig.lock
+        .0
+        .lock()
+        .unwrap()
+        .apps
+        .push(fp_core::polite::AppInWay {
+            id: fp_core::process_consent::ProcessId {
+                pid: 100,
+                started_ticks: 1,
+            },
+            name: "Notepad".into(),
+        });
+    rig.take();
+    rig.send(Event::MainFrameResponse {
+        view,
+        challenge_header: Some(CHALLENGE_SCHOOL.into()),
+        url: "https://school.test/other".into(),
+        http: false,
+    });
+    assert_eq!(rig.dialogs.len(), 1, "the close-apps question is asked");
+    rig.answer("cancel");
+    assert!(
+        !rig.saw(|c| matches!(c, UiCommand::ShowStart { .. })),
+        "the start page must not replace the site page"
+    );
+    assert!(!rig.saw(|c| matches!(c, UiCommand::CloseView { .. })));
+    assert!(!rig.lock.0.lock().unwrap().locked);
+}
+
+#[test]
+fn a_challenged_response_ends_the_loading_bar() {
+    let mut rig = started();
+    typed(&mut rig, "school.test/quiz");
+    let view = site_view(&rig);
+    visit(&mut rig, view, "https://school.test/quiz", "Quiz");
+    rig.send(Event::Toolbar(ToolbarAction::Address(
+        "school.test/exam".into(),
+    )));
+    assert!(last_bar(&rig).is_some_and(|f| f < 1.0), "the load started");
+    rig.send(Event::MainFrameResponse {
+        view,
+        challenge_header: Some(CHALLENGE_SCHOOL.into()),
+        url: "https://evil.test/exam".into(),
+        http: false,
+    });
+    assert_eq!(
+        last_bar(&rig),
+        Some(1.0),
+        "no completion event follows a cancelled response"
+    );
+    // An accepted challenge ends the bar as well (an app in the way keeps the lock waiting).
+    rig.lock
+        .0
+        .lock()
+        .unwrap()
+        .apps
+        .push(fp_core::polite::AppInWay {
+            id: fp_core::process_consent::ProcessId {
+                pid: 100,
+                started_ticks: 1,
+            },
+            name: "Notepad".into(),
+        });
+    rig.send(Event::Toolbar(ToolbarAction::Address(
+        "school.test/exam2".into(),
+    )));
+    assert!(last_bar(&rig).is_some_and(|f| f < 1.0), "the load started");
+    rig.send(Event::MainFrameResponse {
+        view,
+        challenge_header: Some(CHALLENGE_SCHOOL.into()),
+        url: "https://school.test/exam2".into(),
+        http: false,
+    });
+    assert_eq!(last_bar(&rig), Some(1.0));
 }
 
 #[test]

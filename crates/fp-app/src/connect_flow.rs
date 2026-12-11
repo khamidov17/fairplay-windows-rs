@@ -202,8 +202,9 @@ impl App {
         self.ask(spec, move |app, answer| {
             app.connect.picking = false;
             if answer.button.as_deref() != Some("close") {
+                // Cancel stays on the site page the student came from (C# `HideMessage`), never the start page.
                 app.p.lock.polite_reset();
-                app.site_show_start(None);
+                app.notice("", false);
                 return;
             }
             if app.lock_held()

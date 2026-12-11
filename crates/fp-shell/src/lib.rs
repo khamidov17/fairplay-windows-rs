@@ -23,6 +23,8 @@ pub mod navigation;
 pub mod profile;
 
 #[cfg(windows)]
+mod challenge_gate;
+#[cfg(windows)]
 mod dialogs;
 #[cfg(windows)]
 mod gui;

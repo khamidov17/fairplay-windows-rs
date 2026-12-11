@@ -230,6 +230,22 @@ impl App {
                 if challenge_header.as_deref().is_some_and(|h| !h.is_empty()) {
                     self.site.challenged_page = true;
                 }
+                // The browser cancels a challenged response (the previous page stays), so no navigation
+                // completion follows: the loading bar ends here.
+                if fp_session::site_browser::evaluate_challenge(
+                    challenge_header.as_deref(),
+                    &page,
+                    true,
+                    true,
+                )
+                .is_exam_page()
+                {
+                    let generation = self.site.bar.complete();
+                    if generation >= 0 {
+                        self.after(BAR_FADE, move |app| app.site_bar_hide(generation));
+                    }
+                    self.site_refresh_toolbar();
+                }
                 let flags = self.site_flags();
                 let (_, fx) = self.site.coord.on_main_frame_response(
                     challenge_header.as_deref(),

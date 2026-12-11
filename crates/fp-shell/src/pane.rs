@@ -33,6 +33,8 @@ pub struct PaneParams {
     pub messages: bool,
     pub private: bool,
     pub block_clipboard: bool,
+    /// Challenged main-frame responses are cancelled before they commit (the unlocked site browser).
+    pub challenge_gate: bool,
 }
 
 pub struct PaneSpec {
@@ -141,6 +143,22 @@ pub struct Pane {
     blank_id: Cell<u64>,
     sink: Weak<dyn PaneSink>,
     self_ref: RefCell<Weak<Pane>>,
+    /// This pane's challenged responses are cancelled by the Fetch gate, which is their only source.
+    gated: bool,
+    challenge_gate: RefCell<Option<crate::challenge_gate::ChallengeGate>>,
+    /// Failed completions still owed to navigations the gate cancelled (not page errors).
+    cancelled_completions: Cell<u32>,
+    #[cfg(test)]
+    gate_log: RefCell<Vec<GateEvent>>,
+}
+
+/// Test observation of what the gate did.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GateEvent {
+    Cancelled { url: String },
+    Delivered { url: String },
+    Failed(String),
 }
 
 fn strip_fragment(url: &str) -> &str {
@@ -271,6 +289,11 @@ impl Pane {
                 blank_id: Cell::new(0),
                 sink,
                 self_ref: RefCell::new(Weak::new()),
+                gated: spec.challenge_gate,
+                challenge_gate: RefCell::new(None),
+                cancelled_completions: Cell::new(0),
+                #[cfg(test)]
+                gate_log: RefCell::new(Vec::new()),
             });
             *pane.self_ref.borrow_mut() = Rc::downgrade(&pane);
             unsafe {
@@ -337,8 +360,23 @@ impl Pane {
                 }
                 *pane.assets.borrow_mut() = Some(server);
             }
+            pane.script_pending
+                .set(scripts.len() + usize::from(spec.challenge_gate));
+            if spec.challenge_gate {
+                phase.set("challenge gate");
+                let weak = Rc::downgrade(&pane);
+                let gate = crate::challenge_gate::ChallengeGate::install(
+                    &pane,
+                    &webview,
+                    move |result| {
+                        if let Some(pane) = weak.upgrade() {
+                            pane.init_step_done(result);
+                        }
+                    },
+                )?;
+                *pane.challenge_gate.borrow_mut() = Some(gate);
+            }
             phase.set("document script registration");
-            pane.script_pending.set(scripts.len());
             for script in scripts {
                 let weak = Rc::downgrade(&pane);
                 unsafe {
@@ -346,32 +384,8 @@ impl Pane {
                         &HSTRING::from(script),
                         &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
                             move |result, _| {
-                                let Some(pane) = weak.upgrade() else {
-                                    return Ok(());
-                                };
-                                if result.is_err() {
-                                    pane.pending_navigation.borrow_mut().take();
-                                    let ready = pane.scripts_ready.borrow_mut().take();
-                                    if let Some(ready) = ready {
-                                        ready(result);
-                                    }
-                                    pane.emit(PaneEvent::Failed);
-                                    let _ = pane.close();
-                                    return Ok(());
-                                }
-                                pane.script_pending
-                                    .set(pane.script_pending.get().saturating_sub(1));
-                                if pane.script_pending.get() == 0 {
-                                    let ready = pane.scripts_ready.borrow_mut().take();
-                                    if let Some(ready) = ready {
-                                        ready(Ok(()));
-                                    }
-                                    let navigation = pane.pending_navigation.borrow_mut().take();
-                                    if let Some(url) = navigation
-                                        && pane.navigate(&url).is_err()
-                                    {
-                                        pane.emit(PaneEvent::Failed);
-                                    }
+                                if let Some(pane) = weak.upgrade() {
+                                    pane.init_step_done(result.map(|_| ()));
                                 }
                                 Ok(())
                             },
@@ -394,6 +408,95 @@ impl Pane {
             );
         }
         created
+    }
+
+    /// One asynchronous initialization step (a document script, the challenge gate) finished; the
+    /// queued navigation is released only when every step succeeded.
+    fn init_step_done(self: &Rc<Self>, result: Result<()>) {
+        if result.is_err() {
+            self.pending_navigation.borrow_mut().take();
+            let ready = self.scripts_ready.borrow_mut().take();
+            if let Some(ready) = ready {
+                ready(result);
+            }
+            self.emit(PaneEvent::Failed);
+            let _ = self.close();
+            return;
+        }
+        self.script_pending
+            .set(self.script_pending.get().saturating_sub(1));
+        if self.script_pending.get() == 0 {
+            let ready = self.scripts_ready.borrow_mut().take();
+            if let Some(ready) = ready {
+                ready(Ok(()));
+            }
+            let navigation = self.pending_navigation.borrow_mut().take();
+            if let Some(url) = navigation
+                && self.navigate(&url).is_err()
+            {
+                self.emit(PaneEvent::Failed);
+            }
+        }
+    }
+
+    pub(crate) fn expect_cancelled_completion(&self, expected: bool) {
+        let owed = self.cancelled_completions.get();
+        self.cancelled_completions.set(if expected {
+            owed.saturating_add(1)
+        } else {
+            owed.saturating_sub(1)
+        });
+    }
+
+    /// The gate could not settle a challenged response or read an event: nothing may be shown, so the
+    /// pane fails like any broken view.
+    pub(crate) fn gate_failed(&self, why: &str) {
+        crate::diagnostics::write(
+            "webview",
+            &format!(
+                "Challenge gate failed: view={} pane={} {why}",
+                self.view, self.id
+            ),
+        );
+        #[cfg(test)]
+        self.gate_log
+            .borrow_mut()
+            .push(GateEvent::Failed(why.to_owned()));
+        self.emit(PaneEvent::Failed);
+        let _ = self.close();
+    }
+
+    /// The challenged response was cancelled: the previous page is still the live page.
+    pub(crate) fn challenge_cancelled(&self, header: String, url: String, generation: u64) {
+        #[cfg(test)]
+        self.gate_log
+            .borrow_mut()
+            .push(GateEvent::Cancelled { url: url.clone() });
+        if !fp_session::challenge_gate::deliverable(
+            generation,
+            self.navigation_generation.get(),
+            self.parked.get(),
+        ) {
+            return;
+        }
+        if let Some(source) = self
+            .webview()
+            .as_ref()
+            .and_then(source_of)
+            .filter(|source| source.starts_with("http://") || source.starts_with("https://"))
+        {
+            self.emit(PaneEvent::SourceChanged(source));
+        }
+        #[cfg(test)]
+        self.gate_log
+            .borrow_mut()
+            .push(GateEvent::Delivered { url: url.clone() });
+        self.emit(PaneEvent::Response { header, url });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate_log(&self) -> Vec<GateEvent> {
+        self.gate_log.borrow().clone()
     }
 
     #[cfg(test)]
@@ -892,6 +995,10 @@ impl Pane {
                         let (Some(pane), Some(args)) = (weak.upgrade(), args) else {
                             return Ok(());
                         };
+                        if pane.gated {
+                            // The Fetch gate is the only source of challenged responses here.
+                            return Ok(());
+                        }
                         let request = args.Request()?;
                         let mut uri = PWSTR::null();
                         request.Uri(&mut uri)?;
@@ -937,6 +1044,12 @@ impl Pane {
                     }
                     let mut success = BOOL(0);
                     args.IsSuccess(&mut success)?;
+                    if !success.as_bool() && pane.cancelled_completions.get() > 0 {
+                        // The gate cancelled this navigation on purpose: the previous page stays,
+                        // with no error page and no failure for the policy.
+                        pane.expect_cancelled_completion(false);
+                        return Ok(());
+                    }
                     let url = source_of(&sender).unwrap_or_default();
                     let mut title = PWSTR::null();
                     let title = if sender.DocumentTitle(&mut title).is_ok() {
@@ -1119,6 +1232,7 @@ impl Pane {
                 .checked_add(1)
                 .ok_or_else(|| Error::from(E_FAIL))?;
             self.navigation_generation.set(generation);
+            self.cancelled_completions.set(0);
             *self.main_uri.borrow_mut() = Some(info.url.clone());
             self.emit(PaneEvent::NavigationStarted { url: info.url });
         } else {
@@ -1657,6 +1771,8 @@ impl Pane {
         self.pending_navigation.borrow_mut().take();
         let ready = self.scripts_ready.borrow_mut().take();
         let assets = self.assets.borrow_mut().take();
+        let gate = self.challenge_gate.borrow_mut().take();
+        drop(gate);
         let controller = self.controller.borrow_mut().take();
         let _ = self.webview.borrow_mut().take();
         let result = match controller {

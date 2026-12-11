@@ -42,15 +42,26 @@ no dialog is created.
   as C# does after a crash). The native sequence (clear before first page, last close clears, sign-in carried into
   the lock, cache kept) is compile-checked only; it has not been executed on Windows by this change.
 
-## 4. Challenged responses
+## 4. Challenged responses (Decision 4)
 
-C# does not cancel the response either: `SiteBrowserView` reads `X-FairPlay-Exam` from `WebResourceResponseReceived`
-for the main-frame document, marks the page in flight (never recorded as a visit), hands the header to the signed
-challenge gate, and the lock hides the unlocked view. The Rust shell already did the same; this change adds the
-missing equivalent in the app: any page that carried the header (accepted or refused) is never counted as a visit
-until the next navigation starts.
+Mac `SiteBrowser.swift` cancels a final main-frame HTTP(S) document response that carries a challenge-shaped
+`X-FairPlay-Exam` header (`decisionHandler(.cancel)`), whether its signed origin matches (lock question) or not
+(refusal message); the browser stays on the page the student came from. The Rust app now does the same:
 
-Gap, stated honestly: the challenged response body is still rendered in the unlocked browser until the lock covers
-it, and the browser does not "stay on the page the student came from" (Mac cancels with `decisionHandler(.cancel)`).
-WebView2's response notification cannot cancel or defer, and no Stop/GoBack/CDP workaround is claimed. The CDP
-Fetch route in `docs/round-27-shell.md` remains the only candidate and is not implemented or proven.
+- The unlocked site browser pane (`ViewKind::Site`) enables CDP `Fetch` interception at the response stage for
+  documents only (`fp_session::challenge_gate::enable_params`), after reading the main frame id; the pane's queued
+  first navigation is held until that succeeded. Ordinary responses are continued untouched; frames, subresources,
+  redirect hops (3xx with Location), non-http(s) URLs and malformed header values are never a page challenge.
+- A challenged response is failed (`Fetch.failRequest`, Aborted), so its body never reaches a renderer and the
+  previous document, form state and history survive. Only after the failure succeeded is the header handed to the
+  signed challenge policy (once), and only if the navigation is still the live one and the pane is not parked.
+  The cancelled navigation's failed completion is swallowed (no error page, no failure notice); the app ends the
+  loading bar on the challenge itself.
+- Fail closed: an unreadable pause event, a failed `Fetch.enable`/frame lookup, or a challenged pause that cannot be
+  failed closes the pane through the ordinary failed-view path. The URI-equality `WebResourceResponseReceived`
+  route is not used on a gated pane, so the challenge has one source.
+- Cancel at the "close these apps" question leaves the site page as it was (the message bar is cleared), as C# does.
+
+Not changed: lock-time parking still blanks the site pane (`about:blank`), so after the unlock the browser shows the
+parked-and-reused (blank) browser or the start page per the existing Home rules, not the page that was open before
+the challenge; the Mac keeps the page because it is not parked there.
