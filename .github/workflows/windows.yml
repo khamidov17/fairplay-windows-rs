@@ -118,6 +118,16 @@ jobs:
           $cmd = Join-Path $shared "run.cmd"
           @(
             "@echo off",
+            "rem Start-Process hands the parent's environment block to the new logon; point the profile variables at the test user.",
+            "set USERNAME=$userName",
+            "set USERPROFILE=%SystemDrive%\Users\$userName",
+            "set HOMEPATH=\Users\$userName",
+            "set APPDATA=%USERPROFILE%\AppData\Roaming",
+            "set LOCALAPPDATA=%USERPROFILE%\AppData\Local",
+            "set TEMP=%LOCALAPPDATA%\Temp",
+            "set TMP=%LOCALAPPDATA%\Temp",
+            "if not exist `"%TEMP%`" mkdir `"%TEMP%`"",
+            "echo user=%USERNAME% localappdata=%LOCALAPPDATA%",
             "set RUST_BACKTRACE=1",
             "set FAIRPLAY_REQUIRE_WEBVIEW2=1",
             "whoami /groups /fo csv > `"$shared\groups.txt`"",
