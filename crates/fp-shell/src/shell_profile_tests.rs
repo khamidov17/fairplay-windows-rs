@@ -247,20 +247,31 @@ impl Launch {
     }
 }
 
-fn contains_dir(root: &Path, name: &str, depth: u32) -> bool {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        path.is_dir()
-            && (entry.file_name().eq_ignore_ascii_case(name)
-                || (depth > 0 && contains_dir(&path, name, depth - 1)))
-    })
+/// The page's script has run (the page is committed before its parser-blocking script executes).
+fn static_loaded(pane: &Rc<Pane>) -> bool {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        if evaluate(pane, "window.__static") == "loaded" {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        pump_until("script retry delay", {
+            let start = Instant::now();
+            move || start.elapsed() >= Duration::from_millis(100)
+        });
+    }
 }
 
-fn static_loaded(pane: &Rc<Pane>) -> bool {
-    evaluate(pane, "window.__static") == "loaded"
+/// The pane uses the named, normal (not InPrivate) profile `fpconnect`.
+fn assert_connect_profile(pane: &Rc<Pane>) {
+    let mut name = windows::core::PWSTR::null();
+    unsafe { pane.profile().ProfileName(&mut name).unwrap() };
+    assert_eq!(take_pwstr(name), fp_session::connect_profile::PROFILE_NAME);
+    let mut private = windows::core::BOOL::default();
+    unsafe { pane.profile().IsInPrivateModeEnabled(&mut private).unwrap() };
+    assert!(!private.as_bool(), "the connect profile is InPrivate");
 }
 
 /// (1) Cookies and localStorage that an earlier run left in the profile are gone before the
@@ -291,13 +302,9 @@ fn connect_profile_clears_stale_data_before_the_first_page() {
         ),
         true
     );
+    assert_connect_profile(&pane);
     drop(pane);
     run.exit();
-    assert!(
-        contains_dir(&user_data, "fpconnect", 4),
-        "the named profile folder `fpconnect` is not under {}",
-        user_data.display()
-    );
 
     // Control: another view already uses the profile, so nothing is cleared; the stale data from
     // the previous run is still there. (This is what the clear-before-first-page has to remove.)
@@ -364,6 +371,8 @@ fn connect_profile_carries_sign_in_into_the_exam_and_last_close_clears_but_keeps
     // The exam view of the same profile: the (HttpOnly) sign-in cookie is sent by the network
     // stack, the script comes from the cache, the storage is shared.
     let exam_pane = run.exam(7, &site.origin, &site.url("/exam"));
+    assert_connect_profile(&browser);
+    assert_connect_profile(&exam_pane);
     let sent = site.last_cookie("/exam").unwrap();
     assert!(
         sent.contains("sid=abc123") && sent.contains("plain=1"),
