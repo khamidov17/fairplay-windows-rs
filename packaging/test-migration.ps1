@@ -102,6 +102,12 @@ function App-Processes {
     $prefix = $root.TrimEnd('\') + '\'
     @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
 }
+# The app writes its diagnostics to stderr when it runs on the normal desktop (the exam desktop is unavailable on the
+# elevated runner), so its output is kept as evidence.
+function Start-RustApp([string]$tag) {
+    Start-Process -FilePath $mainExe -WorkingDirectory $current `
+        -RedirectStandardOutput (Join-Path $validation "app-$tag-stdout.log") -RedirectStandardError (Join-Path $validation "app-$tag-stderr.log") | Out-Null
+}
 function Stop-App {
     for ($attempt = 0; $attempt -lt 4; $attempt++) {
         foreach ($p in App-Processes) { try { $p.Kill($true); $p.WaitForExit(5000) | Out-Null } catch {} }
@@ -573,9 +579,10 @@ try {
             Rotate-Log "S-setup"
             # S1: the server advertises a wrong package hash: the app must refuse and stay on A.
             Set-Control @{ feed = "ab"; latest = $VersionB; min = $VersionB; corrupt_package_sha = $true }
-            Start-Process -FilePath $mainExe -WorkingDirectory $current | Out-Null
+            Start-RustApp "S1"
             $asked = Wait-Until { @(Requests "/api/app/update.*version=$([regex]::Escape($VersionA))").Count -ge 1 } 120
             Check "S1: the Rust app asked the server for updates" $asked
+            if (-not $asked) { Snap "S1-no-request" }
             [void](Click-AppButton "Download and restart")
             Start-Sleep -Seconds 45
             Add-Content -LiteralPath (Join-Path $validation "windows-S1.txt") -Value (Describe-Windows)
@@ -587,7 +594,7 @@ try {
 
             # S2: correct hash: the real app downloads, stages, hands over to the helper, B starts and confirms its health.
             Set-Control @{ feed = "ab"; latest = $VersionB; min = $VersionB }
-            Start-Process -FilePath $mainExe -WorkingDirectory $current | Out-Null
+            Start-RustApp "S2"
             $clicked = Wait-Until { Click-AppButton "Download and restart" } 150 3000
             Check "S2: the update offer appeared and was accepted" $clicked
             $updated = Wait-Until { (Hash $mainExe) -eq $bHash } 300
@@ -611,7 +618,7 @@ try {
 
             # S3: C is offered; it fails before confirming health; the helper must put B back.
             Set-Control @{ feed = "abc"; latest = $VersionC; min = $VersionC }
-            Start-Process -FilePath $mainExe -WorkingDirectory $current | Out-Null
+            Start-RustApp "S3"
             $clicked = Wait-Until { Click-AppButton "Download and restart" } 150 3000
             Check "S3: the update offer appeared and was accepted" $clicked
             $rolled = Wait-Until {
