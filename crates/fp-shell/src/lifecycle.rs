@@ -70,6 +70,17 @@ impl BrowserLifecycle {
             && (!self.exit_required || self.exited)
     }
 
+    /// Every callback has completed and only the browser's exit is outstanding.
+    pub fn exit_awaited(&self) -> bool {
+        self.exit_required && !self.exited && !self.callbacks_pending()
+    }
+
+    /// The runtime's own process list stayed empty while the exit event never came.
+    fn inferred_exit(&mut self) {
+        self.note("browser exit inferred from an empty process list");
+        self.exited = true;
+    }
+
     pub fn callbacks_pending(&self) -> bool {
         self.environment_pending || self.controller_pending || self.cleanup_pending != 0
     }
@@ -93,6 +104,41 @@ impl BrowserLifecycle {
 /// browser removes the profile folder before it exits; measured on GitHub windows-latest: 1 to 3 s typical and one
 /// exit that had not finished after 6.6 s, which the former 5 s budget turned into a failed screen check (code 21).
 const BROWSER_EXIT_BUDGET: Duration = Duration::from_secs(15);
+
+/// How long the runtime's process list must stay empty before that counts as the browser having exited when the
+/// `BrowserProcessExited` event has not been raised. Measured on GitHub windows-latest (run 48852376040): two
+/// browsers whose controller took 6.6 s and 7.2 s to complete on a starved runner reported an empty process list
+/// ("processes=0") and never raised the event, so shutdown waited out the whole 15 s exit budget and failed. The
+/// event is still preferred; this only ends a wait the runtime has already answered.
+const EMPTY_PROCESS_LIST_GRACE: Duration = Duration::from_secs(2);
+
+/// Infers a missed browser-exit event from an empty runtime process list.
+#[derive(Debug, Default)]
+pub struct ExitWitness {
+    empty_since: Option<Instant>,
+}
+
+impl ExitWitness {
+    /// `count` is the number of runtime processes the environment reports (`None` when it cannot be asked).
+    /// Returns true when this call recorded the exit.
+    pub fn observe(
+        &mut self,
+        lifecycle: &mut BrowserLifecycle,
+        count: Option<u32>,
+        now: Instant,
+    ) -> bool {
+        if !lifecycle.exit_awaited() || count != Some(0) {
+            self.empty_since = None;
+            return false;
+        }
+        let since = *self.empty_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= EMPTY_PROCESS_LIST_GRACE {
+            lifecycle.inferred_exit();
+            return true;
+        }
+        false
+    }
+}
 
 pub struct ShutdownBudget {
     started: Duration,
@@ -118,6 +164,20 @@ impl ShutdownBudget {
             now.saturating_sub(exit_started) >= BROWSER_EXIT_BUDGET
         }
     }
+}
+
+/// The number of runtime processes the environment reports, `None` when it cannot be asked.
+#[cfg(windows)]
+pub fn process_count(
+    environment: Option<&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
+) -> Option<u32> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use windows::core::Interface;
+    let environment = environment?.cast::<ICoreWebView2Environment8>().ok()?;
+    let processes = unsafe { environment.GetProcessInfos().ok()? };
+    let mut count = 0;
+    unsafe { processes.Count(&mut count).ok()? };
+    Some(count)
 }
 
 #[cfg(windows)]
@@ -156,6 +216,34 @@ pub fn process_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_process_list_ends_the_exit_wait_only_after_the_grace_and_only_when_nothing_else_is_pending()
+     {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut state = BrowserLifecycle::default();
+        let mut witness = ExitWitness::default();
+        state.environment_requested();
+        state.environment_completed();
+        state.controller_requested();
+        // a controller callback is still pending: never inferred
+        assert!(!witness.observe(&mut state, Some(0), at(0)));
+        assert!(!witness.observe(&mut state, Some(0), at(5_000)));
+        state.controller_completed();
+        // processes alive, or the list unreadable: the clock does not run
+        assert!(!witness.observe(&mut state, Some(3), at(5_000)));
+        assert!(!witness.observe(&mut state, None, at(5_500)));
+        assert!(!witness.observe(&mut state, Some(0), at(6_000)));
+        assert!(!witness.observe(&mut state, Some(0), at(7_900)));
+        // a process reappearing restarts the grace
+        assert!(!witness.observe(&mut state, Some(1), at(7_950)));
+        assert!(!witness.observe(&mut state, Some(0), at(8_000)));
+        assert!(!state.settled());
+        assert!(witness.observe(&mut state, Some(0), at(10_000)));
+        assert!(state.settled());
+        assert!(!witness.observe(&mut state, Some(0), at(20_000)));
+    }
 
     #[test]
     fn late_controller_callback_preserves_observed_browser_exit() {

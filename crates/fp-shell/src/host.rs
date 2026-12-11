@@ -886,7 +886,15 @@ fn execute(mode: Mode) -> Result<i32> {
     let mut result = host.result.get();
     host.close_browser();
     let mut shutdown_budget = ShutdownBudget::new(host.created_at.elapsed());
+    let mut exit_witness = crate::lifecycle::ExitWitness::default();
     while !host.lifecycle.borrow().settled() {
+        if host.lifecycle.borrow().exit_awaited() {
+            let count = crate::lifecycle::process_count(host.environment.borrow().as_ref());
+            exit_witness.observe(&mut host.lifecycle.borrow_mut(), count, Instant::now());
+            if host.lifecycle.borrow().settled() {
+                break;
+            }
+        }
         if shutdown_budget.expired(&host.lifecycle.borrow(), host.created_at.elapsed()) {
             let environment = host.environment.borrow().clone();
             let processes = crate::lifecycle::process_snapshot(environment.as_ref());

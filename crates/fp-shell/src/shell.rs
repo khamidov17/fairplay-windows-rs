@@ -119,6 +119,7 @@ pub struct Shell {
     start_health: RefCell<crate::browser_events::StartPageReadiness>,
     env: RefCell<Option<ICoreWebView2Environment>>,
     lifecycle: RefCell<BrowserLifecycle>,
+    exit_witness: RefCell<crate::lifecycle::ExitWitness>,
     pending_controllers: Cell<u32>,
     profile_ledger: RefCell<Option<Rc<crate::private_profiles::Ledger>>>,
     profile_deletions: RefCell<Vec<Rc<crate::private_profiles::Deletion>>>,
@@ -242,6 +243,7 @@ impl Shell {
                 start_health: RefCell::new(crate::browser_events::StartPageReadiness::default()),
                 env: RefCell::new(None),
                 lifecycle: RefCell::new(BrowserLifecycle::default()),
+                exit_witness: RefCell::new(crate::lifecycle::ExitWitness::default()),
                 pending_controllers: Cell::new(0),
                 profile_ledger: RefCell::new(None),
                 profile_deletions: RefCell::new(Vec::new()),
@@ -315,6 +317,14 @@ impl Shell {
 
     pub fn lifecycle_settled(&self) -> bool {
         self.poll_profile_deletions();
+        if self.stopping.get() && self.lifecycle.borrow().exit_awaited() {
+            let count = crate::lifecycle::process_count(self.env.borrow().as_ref());
+            self.exit_witness.borrow_mut().observe(
+                &mut self.lifecycle.borrow_mut(),
+                count,
+                Instant::now(),
+            );
+        }
         self.lifecycle.borrow().settled()
             && self.pending_controllers.get() == 0
             && self
