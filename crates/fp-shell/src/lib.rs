@@ -28,6 +28,8 @@ mod challenge_gate;
 mod dialogs;
 #[cfg(windows)]
 mod gui;
+#[cfg(all(test, windows))]
+mod native_test_lock;
 #[cfg(windows)]
 mod pane;
 #[cfg(windows)]
