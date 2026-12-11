@@ -213,13 +213,23 @@ function Rotate-Log([string]$tag) {
 $script:volatile = '\.tmp$|BrowserMetrics|(^|/)(Crashpad|GPUCache|Code Cache|ShaderCache|GrShaderCache|DawnGraphiteCache|DawnWebGPUCache|Cache)/|(^|/)(LOCK|lockfile|SingletonLock|SingletonCookie|SingletonSocket)$|^logs/|\.pma$'
 function Inventory {
     $map = @{}
-    if (Test-Path -LiteralPath $data) {
-        Get-ChildItem -LiteralPath $data -File -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            $relative = [IO.Path]::GetRelativePath($data, $_.FullName).Replace('\', '/')
-            if ($relative -notmatch $script:volatile) { $map[$relative] = Hash $_.FullName }
+    # The running app deletes temp files and folders while this walks the tree; a vanished entry can end the
+    # enumeration with a terminating error, so walk again (up to 5 times) and keep the last complete result.
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        $map = @{}
+        try {
+            if (Test-Path -LiteralPath $data) {
+                Get-ChildItem -LiteralPath $data -File -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                    $relative = [IO.Path]::GetRelativePath($data, $_.FullName).Replace('\', '/')
+                    if ($relative -notmatch $script:volatile) { $map[$relative] = Hash $_.FullName }
+                }
+            }
+            return $map
+        } catch {
+            if ($attempt -eq 5) { throw }
+            Start-Sleep -Milliseconds 500
         }
     }
-    return $map
 }
 function Shortcut-Target([string]$lnk) {
     if (-not (Test-Path -LiteralPath $lnk)) { return "" }
