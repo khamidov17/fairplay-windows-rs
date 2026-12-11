@@ -1750,7 +1750,7 @@ fn a_generic_tab_page_follows_the_strict_form_post_rules() {
     let site = "https://docs.python.org/";
     let idp = "https://idp.uni.example/saml";
     let id = std::cell::Cell::new(1000_u64);
-    let mut post = |rig: &mut Rig, target: &str, source: &str, method: &str| {
+    let post = |rig: &mut Rig, target: &str, source: &str, method: &str| {
         id.set(id.get() + 1);
         companion_nav(rig, tab, id.get(), target, source, Form, (method, false))
     };
