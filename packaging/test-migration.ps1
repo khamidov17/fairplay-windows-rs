@@ -108,14 +108,51 @@ function Start-RustApp([string]$tag) {
     Start-Process -FilePath $mainExe -WorkingDirectory $current `
         -RedirectStandardOutput (Join-Path $validation "app-$tag-stdout.log") -RedirectStandardError (Join-Path $validation "app-$tag-stderr.log") | Out-Null
 }
+# The exact Windows call the Rust updater uses to find its proxy (fp-windows proxy.rs), run with the same options, so the
+# runner's answer is on record: a failure here means the Rust app refuses the request before it ever connects.
+function Probe-WinHttpProxy([string]$url) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class FpWinHttp {
+    [StructLayout(LayoutKind.Sequential)] public struct IeConfig { public bool AutoDetect; public IntPtr AutoConfigUrl; public IntPtr Proxy; public IntPtr Bypass; }
+    [StructLayout(LayoutKind.Sequential)] public struct AutoOptions { public uint Flags; public uint DetectFlags; public IntPtr ConfigUrl; public IntPtr Reserved; public uint ReservedLength; public bool AutoLogon; }
+    [StructLayout(LayoutKind.Sequential)] public struct ProxyInfo { public uint AccessType; public IntPtr Proxy; public IntPtr Bypass; }
+    [DllImport("winhttp.dll", SetLastError=true)] public static extern bool WinHttpGetIEProxyConfigForCurrentUser(out IeConfig config);
+    [DllImport("winhttp.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr WinHttpOpen(string agent, uint type, IntPtr proxy, IntPtr bypass, uint flags);
+    [DllImport("winhttp.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool WinHttpGetProxyForUrl(IntPtr session, string url, ref AutoOptions options, out ProxyInfo info);
+    public static string Run(string url) {
+        IeConfig config;
+        if (!WinHttpGetIEProxyConfigForCurrentUser(out config)) return "IE proxy config failed, error " + Marshal.GetLastWin32Error();
+        string text = "IE config: autodetect=" + config.AutoDetect + " pac=" + (config.AutoConfigUrl == IntPtr.Zero ? "" : Marshal.PtrToStringUni(config.AutoConfigUrl)) + " static=" + (config.Proxy == IntPtr.Zero ? "" : Marshal.PtrToStringUni(config.Proxy));
+        if (!config.AutoDetect && config.AutoConfigUrl == IntPtr.Zero) return text + "; static route only (no WinHttpGetProxyForUrl call)";
+        IntPtr session = WinHttpOpen("FairPlay/NativeProxy", 1, IntPtr.Zero, IntPtr.Zero, 0);
+        AutoOptions options = new AutoOptions();
+        options.AutoLogon = true;
+        if (config.AutoConfigUrl != IntPtr.Zero) { options.Flags |= 2; options.ConfigUrl = config.AutoConfigUrl; }
+        if (config.AutoDetect) { options.Flags |= 1; options.DetectFlags = 3; }
+        ProxyInfo info;
+        bool ok = WinHttpGetProxyForUrl(session, url, ref options, out info);
+        return text + "; WinHttpGetProxyForUrl ok=" + ok + (ok ? " access_type=" + info.AccessType : " error=" + Marshal.GetLastWin32Error());
+    }
+}
+'@ -ErrorAction SilentlyContinue
+    try { [FpWinHttp]::Run($url) } catch { "probe failed: $($_.Exception.Message)" }
+}
 # Evidence about what the app does on the network while no update request reaches the test server.
 $script:lastProbe = [DateTime]::MinValue
+$script:probeCount = 0
 function Probe-Network([string]$tag) {
     if (([DateTime]::UtcNow - $script:lastProbe).TotalSeconds -lt 15) { return }
     $script:lastProbe = [DateTime]::UtcNow
     $file = Join-Path $validation "network-$tag.txt"
     $ids = @(App-Processes | ForEach-Object { $_.Id })
     Add-Content -LiteralPath $file -Value ("--- " + [DateTime]::UtcNow.ToString("o") + " app pids: " + ($ids -join ","))
+    foreach ($p in @(App-Processes)) {
+        try { Add-Content -LiteralPath $file -Value ("  pid {0} responding={1} cpu={2:n1}s threads={3} window='{4}'" -f $p.Id, $p.Responding, $p.CPU, $p.Threads.Count, $p.MainWindowTitle) } catch {}
+    }
+    $script:probeCount++
+    Snap ("$tag-t" + $script:probeCount)
     try {
         $rows = @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $ids -contains $_.OwningProcess -or $_.RemotePort -eq $Port -or $_.LocalPort -eq $Port })
         foreach ($row in $rows) { Add-Content -LiteralPath $file -Value ("  {0}:{1} -> {2}:{3} {4} pid {5}" -f $row.LocalAddress, $row.LocalPort, $row.RemoteAddress, $row.RemotePort, $row.State, $row.OwningProcess) }
@@ -124,6 +161,7 @@ function Probe-Network([string]$tag) {
         $text = (& netsh winhttp show proxy 2>&1 | Out-String)
         $text += (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue | Format-List ProxyEnable, ProxyServer, AutoConfigURL, AutoDetect | Out-String)
         $text += ((Get-ChildItem Env: | Where-Object { $_.Name -match "proxy" } | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join "`n")
+        $text += "`n" + (Probe-WinHttpProxy "https://127.0.0.1:$Port/api/app/update?platform=windows&version=$VersionA")
         Set-Content -LiteralPath (Join-Path $validation "network-$tag-proxy.txt") -Value $text
     }
 }
@@ -604,7 +642,16 @@ try {
             Start-RustApp "S1"
             $asked = Wait-Until { Probe-Network "S1"; @(Requests "/api/app/update.*version=$([regex]::Escape($VersionA))").Count -ge 1 } 120
             Check "S1: the Rust app asked the server for updates" $asked
-            if (-not $asked) { Snap "S1-no-request" }
+            if (-not $asked) {
+                Snap "S1-no-request"
+                # A memory image of the app's process: the strings in it show what the update flow last said or refused.
+                foreach ($p in @(App-Processes | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1)) {
+                    $dump = Join-Path $work "app-S1.dmp"
+                    & rundll32.exe C:\Windows\System32\comsvcs.dll, MiniDump $p.Id $dump full
+                    Start-Sleep -Seconds 20
+                    if (Test-Path -LiteralPath $dump) { Compress-Archive -LiteralPath $dump -DestinationPath (Join-Path $validation "app-S1-dump.zip") -CompressionLevel Optimal -Force; Remove-Item -LiteralPath $dump -Force }
+                }
+            }
             [void](Click-AppButton "Download and restart")
             Start-Sleep -Seconds 45
             Add-Content -LiteralPath (Join-Path $validation "windows-S1.txt") -Value (Describe-Windows)
