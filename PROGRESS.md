@@ -2,6 +2,21 @@
 
 STATUS: IN PROGRESS
 
+## Round 29 checkpoint (Claude agents, 2026-12-11)
+
+Merged into main: `claude/screen`, `claude/profile`, `claude/apphealth`, `claude/challenge`. Host workspace 1,513 tests pass; fmt and Windows all-target Clippy (-D warnings) pass. **First fully green Windows CI on main: native validation run 48729972461 (windows and installed_app_health jobs) and release candidate 48729972520.** The repository is public since 2026-12-11 (owner decision; Actions minutes).
+
+- Hidden-screen selftest runs as a standard non-elevated user (`fpstudent`, Medium integrity) in CI and passes; it is skipped in the elevated run. Students run non-elevated; elevated hosts still hit the WebView2 de-elevation behaviour (unproven in production).
+- Connect profile executed natively: stale data cleared before the first page, sign-in carried into the exam view, disk cache kept across views and restarts, last close clears personal data and keeps the cache (`shell_profile_tests.rs`).
+- Box tabs follow Box's own sign-in steps (exact sign-in hosts only, never Duo) by link, script or form; an admitted step joins the chain (`admit_chain_step`, as Mac 0.9.6.1), so Duo is reachable only from the chain. Strict cross-site form-post rules covered by negative tests.
+- Decision 4: challenged main-frame documents (`X-FairPlay-Exam`) are failed at the CDP Fetch response stage in the site pane, so the body never renders; fail closed. Cancel at the close-apps question stays on the site; after the lock the site pane returns to the page it showed (never the challenged URL).
+- Installed-App fixture proves an exited tracked child (handle exit, exit code, creation time) instead of calling it a different process; uncertainty still denies uninstall.
+
+Open:
+- [ ] Full exam on a real (non-CI) Windows PC: lockdown and restoration, crash recovery, C# to Rust update and migration, installer.
+- [ ] Measured download under 20 MB and host RAM against the C# app; independent review.
+- [ ] Watch `fetch_probe::native_fetch_response_probe` and `real_host_drives_webview_start_navigation_home_and_parked_reuse` (each failed once, passed on rerun).
+
 ## Round 28 checkpoint (Claude agents, 2026-12-10, while Codex was paused)
 
 Merged into main: `claude/ci-popup` (47887e3) and `claude/policy-1207` (4e4b73d). Host workspace 1,493 tests pass, fmt and Windows all-target Clippy (-D warnings) pass.
