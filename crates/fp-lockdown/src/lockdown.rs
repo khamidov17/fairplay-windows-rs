@@ -1247,9 +1247,11 @@ impl Shared {
                 .collect();
             seen.sort();
             seen.dedup();
-            let text = format!("{} | {}", seen.join(", "), self.ports.desktop.diagnose());
+            let facts = self.ports.desktop.diagnose();
+            let text = format!("{} | {facts}", seen.join(", "));
             let mut state = self.state();
             if state.last_candidates != text {
+                self.log("lock", &format!("desktop host: {facts}"));
                 self.log(
                     "lock",
                     &format!("guard sees {} processes: [{text}]", seen.len()),
