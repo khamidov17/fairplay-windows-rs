@@ -23,8 +23,17 @@ use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKno
 use windows::core::w;
 
 const CLEANUP_BUDGET: Duration = Duration::from_secs(5);
+/// How long a private profile's delete is retried while a file is still held by a browser helper process. Measured on
+/// GitHub windows-latest: three browser runs in two CI runs (48855459049, 48855393252) finished their smoke checks and
+/// then failed this delete on the first attempt (sharing violation, os error 32).
+const BUSY_FILE_RETRY: Duration = Duration::from_secs(3);
 const MAX_CLEANUP_ENTRIES: usize = 16_384;
 const MAX_CLEANUP_DEPTH: usize = 32;
+
+/// ERROR_SHARING_VIOLATION or ERROR_LOCK_VIOLATION: another process still has the file open.
+fn is_busy(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(32 | 33))
+}
 
 fn io_error(error: windows::core::Error) -> io::Error {
     io::Error::other(format!(
@@ -480,16 +489,31 @@ impl Profile {
         let identity = self
             .cleanup_identity
             .ok_or_else(|| io::Error::other("Browser cleanup identity is missing"))?;
-        self.directory.take();
-        self.directory = Some(reopen_cleanup_directory(&self.path, identity)?);
-        let mut remaining = MAX_CLEANUP_ENTRIES;
-        clear_directory(
-            &self.path,
-            Instant::now() + CLEANUP_BUDGET,
-            &mut remaining,
-            0,
-        )?;
-        mark_delete(self.directory.as_ref().expect("profile directory checked"))?;
+        // The browser has exited, but one of its helper processes (crash reporter, utility) can still hold a file for a
+        // moment: Windows then refuses the delete with a sharing violation. That is retried briefly; any other
+        // refusal, and a file that stays busy, still fails and keeps the profile for a later start.
+        let retry_until = Instant::now() + BUSY_FILE_RETRY;
+        loop {
+            self.directory.take();
+            let attempt = (|| {
+                self.directory = Some(reopen_cleanup_directory(&self.path, identity)?);
+                let mut remaining = MAX_CLEANUP_ENTRIES;
+                clear_directory(
+                    &self.path,
+                    Instant::now() + CLEANUP_BUDGET,
+                    &mut remaining,
+                    0,
+                )?;
+                mark_delete(self.directory.as_ref().expect("profile directory checked"))
+            })();
+            match attempt {
+                Ok(()) => break,
+                Err(error) if is_busy(&error) && Instant::now() < retry_until => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         self.directory.take();
         self.cleanup_identity = None;
         Ok(())

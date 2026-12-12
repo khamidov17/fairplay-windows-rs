@@ -370,9 +370,13 @@ impl Events {
 }
 
 pub fn temp_dir(name: &str) -> std::path::PathBuf {
+    // A per-process counter, not only the clock: tests start in parallel threads and two of them with the same
+    // name must never share a journal directory.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "fp-lockdown-{name}-{}-{}",
+        "fp-lockdown-{name}-{}-{}-{}",
         std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())

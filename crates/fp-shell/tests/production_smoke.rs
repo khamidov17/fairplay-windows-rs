@@ -13,6 +13,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use support::{diagnostic, output_diagnostic};
 
+/// The tests that start the freshly built executable (a browser, or the PowerShell resource check that reads the
+/// whole image) run one at a time. Started together on a CI runner they compete for the antivirus scan of the new
+/// image and for the disk, and two of them exceeded 60 s in one run (48852376040).
+static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn one_heavy_test() -> std::sync::MutexGuard<'static, ()> {
+    HEAVY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 const PAGE: &str = "<!doctype html><html><head><title>FairPlay smoke page</title></head><body><p>local page</p></body></html>";
 
 fn serve(listener: TcpListener, stop: Arc<AtomicBool>) {
@@ -38,6 +49,7 @@ fn serve(listener: TcpListener, stop: Arc<AtomicBool>) {
 
 #[test]
 fn the_production_exe_opens_the_start_page_and_a_local_site_and_closes_cleanly() {
+    let _one = one_heavy_test();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let stop = Arc::new(AtomicBool::new(false));
@@ -150,6 +162,7 @@ fn screen_selftest_refuses_the_default_desktop_before_reading_production_configu
 
 #[test]
 fn screen_selftest_renders_real_webview_on_hidden_desktop_and_cleans_its_profile() {
+    let _one = one_heavy_test();
     let before = input_desktop_name();
     let store = fp_windows::diagnostic_log::LogStore::new(
         fp_app::win::data_dir()
@@ -280,6 +293,7 @@ fn exact_version_argument_reports_embedded_version_without_configuration() {
 
 #[test]
 fn the_production_exe_embeds_the_source_brand_and_windows_manifest_contract() {
+    let _one = one_heavy_test();
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packaging/test-binary-resources.ps1");
     let mut child = Command::new("powershell.exe")

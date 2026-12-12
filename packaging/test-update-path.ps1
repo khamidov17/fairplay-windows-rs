@@ -196,6 +196,9 @@ try {
     $rolled = Wait-Until { (Journal) -and (Journal).state -eq "rolledback" } 120
     Check "rollback: journal says rolled back" $rolled "journal '$((Journal) | ConvertTo-Json -Compress)'"
     Check "rollback: 0.9.2 is current again" ((Installed-Version) -eq "0.9.2") "version '$(Installed-Version)'"
+    # The journal turns to rolledback before the restored old app has started and written its log line; wait for the
+    # line (run 48855432000 read the log in that gap).
+    $null = Wait-Until { (Probe-Log) -match "--after-rollback" } 60
     $log = Probe-Log
     Check "rollback: the bad version failed before confirming" ($log -match "simulated failure before health confirmation") ""
     Check "rollback: the old app was started again" ($log -match "--after-rollback") ""

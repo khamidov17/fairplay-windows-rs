@@ -15,6 +15,11 @@ struct Hit {
     cookie: String,
 }
 
+thread_local! {
+    /// The requests the current test's server has seen, for the failure detail of a page that never loaded.
+    static CURRENT_HITS: RefCell<Option<Arc<Mutex<Vec<Hit>>>>> = const { RefCell::new(None) };
+}
+
 struct TestSite {
     origin: String,
     hits: Arc<Mutex<Vec<Hit>>>,
@@ -30,6 +35,7 @@ impl TestSite {
         let stopped = stop.clone();
         let hits = Arc::new(Mutex::new(Vec::new()));
         let log = hits.clone();
+        CURRENT_HITS.with(|current| *current.borrow_mut() = Some(hits.clone()));
         let server = std::thread::spawn(move || {
             while !stopped.load(Ordering::Acquire) {
                 if let Ok((stream, _)) = listener.accept() {
@@ -207,7 +213,7 @@ impl Launch {
                     .and_then(|view| view.main_pane())
                     .is_some_and(|pane| source(&pane) == want)
             },
-            || format!("url={url} {}", browser_fixture_state(&shell, 0)),
+            || format!("url={url} {}", site_fixture_state(&shell)),
         );
         self.shell.site_view().unwrap().main_pane().unwrap()
     }
@@ -245,6 +251,42 @@ impl Launch {
         );
         self.shell.view_by_brain(id).unwrap().main_pane().unwrap()
     }
+}
+
+/// What the site browser looks like when its page never loads: the view, pane, raw address and title, the browser
+/// lifecycle with its event timing, the runtime's processes and every request the test server saw.
+fn site_fixture_state(shell: &Rc<Shell>) -> String {
+    let view = shell.site_view();
+    let pane = view.as_ref().and_then(|view| view.main_pane());
+    let identity = pane
+        .as_ref()
+        .and_then(|pane| pane.core())
+        .map(|core| unsafe {
+            let mut url = windows::core::PWSTR::null();
+            let source = core.Source(&mut url).map(|()| take_pwstr(url));
+            let mut title = windows::core::PWSTR::null();
+            let title = core.DocumentTitle(&mut title).map(|()| take_pwstr(title));
+            (source, title)
+        });
+    let environment = shell.env.borrow().clone();
+    let hits = CURRENT_HITS.with(|current| {
+        current.borrow().as_ref().map(|hits| {
+            hits.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|hit| hit.path.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+    format!(
+        "{} site_view={} site_pane={} site_state={:?} site_identity={identity:?} lifecycle={:?} {} server_hits={hits:?}",
+        browser_fixture_state(shell, 0),
+        view.is_some(),
+        pane.is_some(),
+        pane.as_ref().map(|pane| pane.diagnostic_state()),
+        shell.lifecycle.borrow(),
+        crate::lifecycle::process_snapshot(environment.as_ref()),
+    )
 }
 
 /// The page's script has run (the page is committed before its parser-blocking script executes).

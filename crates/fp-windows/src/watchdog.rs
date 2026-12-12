@@ -313,7 +313,15 @@ mod tests {
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
 
-    struct ChildGuard(Child);
+    /// The owner children are whole test-binary processes that take a lease and write fifteen policy values with
+    /// write-through; started together with the other parallel tests their readiness took longer than its wait on a
+    /// loaded runner. One owner process at a time keeps that start-up cost out of the other owner tests.
+    static ONE_OWNER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ChildGuard(
+        Child,
+        #[allow(dead_code)] std::sync::MutexGuard<'static, ()>,
+    );
 
     impl Drop for ChildGuard {
         fn drop(&mut self) {
@@ -339,6 +347,10 @@ mod tests {
         }
 
         fn child(&self) -> ChildGuard {
+            let one = ONE_OWNER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let log = File::create(self.directory.join("owner.log")).unwrap();
             ChildGuard(
                 Command::new(std::env::current_exe().unwrap())
                     .args([
@@ -349,10 +361,11 @@ mod tests {
                     .env("FAIRPLAY_WATCHDOG_TEST_DIRECTORY", &self.directory)
                     .env("FAIRPLAY_WATCHDOG_TEST_REGISTRY", &self.registry)
                     .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stdout(log.try_clone().unwrap())
+                    .stderr(log)
                     .spawn()
                     .unwrap(),
+                one,
             )
         }
 
@@ -361,7 +374,8 @@ mod tests {
             while !self.directory.join("owner-ready").exists() {
                 assert!(
                     start.elapsed() < Duration::from_secs(10),
-                    "watchdog test owner readiness timed out"
+                    "watchdog test owner readiness timed out; owner output: {}",
+                    std::fs::read_to_string(self.directory.join("owner.log")).unwrap_or_default()
                 );
                 assert!(
                     child.0.try_wait().unwrap().is_none(),

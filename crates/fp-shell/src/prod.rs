@@ -381,8 +381,8 @@ fn execute_mode(
                 println!("Private profile cleanup passed.");
             }
         }
-        Err(_) => {
-            eprintln!("The private browser profile could not be safely removed.");
+        Err(error) => {
+            eprintln!("The private browser profile could not be safely removed ({error}).");
             if !self_test || result == 0 {
                 result = crate::browser_events::SelfTestFailure::Profile.exit_code(self_test);
             }

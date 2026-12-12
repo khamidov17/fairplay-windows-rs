@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 use support::output_diagnostic;
 
 static PREVIEW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Every run of the shell starts its own WebView2 browser (several processes). The tests of this binary run on parallel
+/// threads, and browsers started at once starve each other's environment and controller creation on a CI runner, so one
+/// shell runs at a time. Lock order: `PREVIEW`, then `NATIVE_BROWSER`.
+static NATIVE_BROWSER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct ChildGuard(Option<Child>);
 
@@ -20,6 +24,9 @@ impl Drop for ChildGuard {
 }
 
 fn run(argument: &str, override_environment: bool) -> Output {
+    let _one_browser = NATIVE_BROWSER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut command = Command::new(env!("CARGO_BIN_EXE_fairplay-shell-development"));
     command
         .arg(argument)

@@ -1688,11 +1688,21 @@ impl Pane {
         };
         let slot = Rc::new(RefCell::new(Some(done)));
         let callback = slot.clone();
+        let asked = std::time::Instant::now();
+        crate::diagnostics::write("webview", "connect profile clear requested");
         let requested = unsafe {
             profile.ClearBrowsingData(
                 COREWEBVIEW2_BROWSING_DATA_KINDS(fp_session::connect_profile::PERSONAL_DATA as i32),
                 &ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
                     if let Some(done) = callback.borrow_mut().take() {
+                        crate::diagnostics::write(
+                            "webview",
+                            &format!(
+                                "connect profile clear answered after {} ms (ok={})",
+                                asked.elapsed().as_millis(),
+                                result.is_ok()
+                            ),
+                        );
                         if let Err(error) = &result {
                             crate::diagnostics::write(
                                 "webview",
