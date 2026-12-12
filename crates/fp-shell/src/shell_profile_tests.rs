@@ -559,17 +559,13 @@ fn closing_the_app_during_the_last_close_clear_lets_the_clear_finish() {
     let shell = run.shell.clone();
     shell.finish(0);
     let hwnd = shell.hwnd;
-    pump_until("the app starts closing", || {
-        shell.pending_connect_clears.borrow().is_empty()
-            || !unsafe { IsWindow(Some(hwnd)).as_bool() }
-    });
-    assert!(
-        unsafe { IsWindow(Some(hwnd)).as_bool() },
-        "the window was destroyed under the running personal data clear"
-    );
-    assert!(shell.pending_connect_clears.borrow().is_empty());
-    pump_until("the window goes after the clear", || !unsafe {
-        IsWindow(Some(hwnd)).as_bool()
+    pump_until("the window goes after the clear", || {
+        let gone = !unsafe { IsWindow(Some(hwnd)).as_bool() };
+        assert!(
+            !gone || shell.pending_connect_clears.borrow().is_empty(),
+            "the window was destroyed under the running personal data clear"
+        );
+        gone
     });
     run.exit();
 
