@@ -44,6 +44,8 @@ pub const WM_ADDRESS_CANCEL: u32 = WM_APP + 4;
 const PROFILE_WIPE_BUDGET: Duration = Duration::from_secs(30);
 const TICK: usize = 1;
 const INIT: usize = 2;
+/// Retries the window destruction while a personal-data clear is still running at close.
+const CLOSE_RETRY: usize = 3;
 const TAB_BASE: u16 = 400;
 const ID_ADDRESS: u16 = 150;
 pub const DIALOG_BASE: u32 = 1_000_000;
@@ -3716,7 +3718,19 @@ impl Shell {
     fn on_close_request(self: &Rc<Self>) {
         if self.stopping.get() {
             self.close_everything();
+            // The window is the parent of the clearing pane: destroying it ends the browser's controller and
+            // the clear with it (the answer never comes, and the browser then tears down mid-clear, which made
+            // the private profile wipe take 14 to 19 s). The window is already hidden, so the clear gets to
+            // finish (or reach its own deadline) first.
+            self.close_expired_connect_clears();
+            if !self.pending_connect_clears.borrow().is_empty() {
+                unsafe {
+                    SetTimer(Some(self.hwnd), CLOSE_RETRY, 100, None);
+                }
+                return;
+            }
             unsafe {
+                let _ = KillTimer(Some(self.hwnd), CLOSE_RETRY);
                 let _ = DestroyWindow(self.hwnd);
             }
             return;
@@ -3844,6 +3858,10 @@ impl Shell {
             }
             WM_TIMER if wparam.0 == TICK => {
                 self.on_tick();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == CLOSE_RETRY => {
+                self.on_close_request();
                 Some(LRESULT(0))
             }
             WM_TIMER if wparam.0 == INIT => {

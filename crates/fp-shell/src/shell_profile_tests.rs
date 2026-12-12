@@ -554,20 +554,24 @@ fn closing_the_app_during_the_last_close_clear_lets_the_clear_finish() {
     drop(last);
     assert_eq!(run.shell.pending_connect_clears.borrow().len(), 1);
 
-    // The close arrives before the clear answered (nothing was pumped in between).
-    run.shell.close_everything();
-    assert_eq!(
-        run.shell.pending_connect_clears.borrow().len(),
-        1,
-        "closing the app cut off the personal data clear"
-    );
-    assert!(
-        !run.shell.lifecycle_settled(),
-        "the shutdown does not wait for the personal data clear"
-    );
+    // The close arrives before the clear answered (nothing was pumped in between): the window close is
+    // processed with the clear still running.
     let shell = run.shell.clone();
-    run.exit();
+    shell.finish(0);
+    let hwnd = shell.hwnd;
+    pump_until("the app starts closing", || {
+        shell.pending_connect_clears.borrow().is_empty()
+            || !unsafe { IsWindow(Some(hwnd)).as_bool() }
+    });
+    assert!(
+        unsafe { IsWindow(Some(hwnd)).as_bool() },
+        "the window was destroyed under the running personal data clear"
+    );
     assert!(shell.pending_connect_clears.borrow().is_empty());
+    pump_until("the window goes after the clear", || !unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+    });
+    run.exit();
 
     // Look at the stored state without a clear-before-first-page in between.
     let run = Launch::start(&user_data);
