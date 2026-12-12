@@ -44,6 +44,8 @@ mod app_dialog;
 #[cfg(windows)]
 mod check_window;
 #[cfg(windows)]
+mod stack_dump;
+#[cfg(windows)]
 mod surface;
 
 #[cfg(windows)]

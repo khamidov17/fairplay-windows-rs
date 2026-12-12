@@ -20,8 +20,22 @@ pub fn spawn_ui_probe(hwnd: isize) {
         .name("FairPlay ui probe".into())
         .spawn(move || {
             let mut stuck_since: Option<Instant> = None;
+            let mut destroyed_logged = false;
+            let mut last_stack: Option<Instant> = None;
             loop {
                 std::thread::sleep(Duration::from_secs(2));
+                // A destroyed window answers nothing and never will: the app is shutting down (its message loop
+                // has ended and it waits for the browser), which is not a stuck UI thread.
+                if !unsafe { IsWindow(Some(HWND(hwnd as *mut _))) }.as_bool() {
+                    if !destroyed_logged {
+                        destroyed_logged = true;
+                        crate::diagnostics::write(
+                            "shell",
+                            "ui window is destroyed; the app is waiting for its browser to shut down",
+                        );
+                    }
+                    continue;
+                }
                 let mut result = 0usize;
                 let answered = unsafe {
                     SendMessageTimeoutW(
@@ -46,15 +60,31 @@ pub fn spawn_ui_probe(hwnd: isize) {
                             ),
                         );
                     }
-                    (false, Some(since)) if since.elapsed().as_secs().is_multiple_of(10) => {
-                        crate::diagnostics::write(
-                            "shell",
-                            &format!(
-                                "ui thread still not answering after {} s (tick stage {})",
-                                since.elapsed().as_secs(),
-                                UI_STAGE.load(Ordering::Relaxed)
-                            ),
-                        );
+                    (false, Some(since)) => {
+                        let seconds = since.elapsed().as_secs();
+                        if seconds.is_multiple_of(10) {
+                            crate::diagnostics::write(
+                                "shell",
+                                &format!(
+                                    "ui thread still not answering after {} s (tick stage {})",
+                                    seconds,
+                                    UI_STAGE.load(Ordering::Relaxed)
+                                ),
+                            );
+                        }
+                        if seconds >= 3 && last_stack.is_none_or(|at| at.elapsed().as_secs() >= 8) {
+                            last_stack = Some(Instant::now());
+                            let thread = unsafe {
+                                GetWindowThreadProcessId(HWND(hwnd as *mut _), None)
+                            };
+                            crate::diagnostics::write(
+                                "shell",
+                                &format!(
+                                    "ui thread stuck for {seconds} s: {}",
+                                    crate::stack_dump::thread_stack(thread)
+                                ),
+                            );
+                        }
                     }
                     (true, Some(since)) => {
                         stuck_since = None;

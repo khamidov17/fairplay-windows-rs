@@ -8,7 +8,7 @@ use crate::profile::Profile;
 use crate::shell::{RunMode, Shell};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use webview2_com::CoTaskMemPWSTR;
 use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
@@ -338,7 +338,24 @@ fn execute_mode(
     let mut result = shell.result();
     shell.close_everything();
     let mut budget = shell.shutdown_budget();
+    let shutdown_started = Instant::now();
+    let mut last_report = Instant::now();
+    crate::diagnostics::write(
+        "webview",
+        &format!("shutdown wait begins: {}", shell.shutdown_wait_diagnostic()),
+    );
     while !shell.lifecycle_settled() {
+        if last_report.elapsed() >= Duration::from_secs(3) {
+            last_report = Instant::now();
+            crate::diagnostics::write(
+                "webview",
+                &format!(
+                    "shutdown still waiting after {} ms: {}",
+                    shutdown_started.elapsed().as_millis(),
+                    shell.shutdown_wait_diagnostic()
+                ),
+            );
+        }
         if shell.budget_expired(&mut budget) {
             crate::diagnostics::write(
                 "webview",
@@ -365,6 +382,13 @@ fn execute_mode(
         std::thread::sleep(Duration::from_millis(10));
     }
     let stopped = shell.lifecycle_settled();
+    crate::diagnostics::write(
+        "webview",
+        &format!(
+            "shutdown wait ended after {} ms (settled={stopped})",
+            shutdown_started.elapsed().as_millis()
+        ),
+    );
     if shell.result() != 0 {
         result = shell.result();
     }

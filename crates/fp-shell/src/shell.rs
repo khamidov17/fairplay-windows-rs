@@ -1089,6 +1089,28 @@ impl Shell {
         );
     }
 
+    /// What a shutdown that is still waiting is waiting for (written to the diagnostic log every few seconds):
+    /// the lifecycle, each profile operation's state, the pending connect clears and wipes, and what the browser
+    /// processes are doing (CPU time and disk bytes), so a slow browser is told apart from a blocked one.
+    pub(crate) fn shutdown_wait_diagnostic(&self) -> String {
+        let deletions: Vec<String> = self
+            .profile_deletions
+            .borrow()
+            .iter()
+            .map(|deletion| deletion.diagnostic_state())
+            .collect();
+        format!(
+            "{} deletions=[{}] connect_clears={} queued_wipes={} active_wipes={} pending_controllers={} {}",
+            self.lifecycle_diagnostic(),
+            deletions.join("; "),
+            self.pending_connect_clears.borrow().len(),
+            self.pending_profile_wipes.borrow().len(),
+            self.active_profile_wipes.borrow().len(),
+            self.pending_controllers.get(),
+            crate::lifecycle::process_activity(self.env.borrow().as_ref()),
+        )
+    }
+
     pub(crate) fn lifecycle_diagnostic(&self) -> String {
         let environment = self.env.borrow().clone();
         let processes = crate::lifecycle::process_snapshot(environment.as_ref());
@@ -1155,6 +1177,19 @@ impl Shell {
                 crate::diagnostics::write(
                     "webview",
                     "connect profile clear did not answer in time; its panes were closed",
+                );
+            } else {
+                crate::diagnostics::write(
+                    "webview",
+                    &format!(
+                        "connect profile clear still pending after {} ms when the app closed; its panes are closed now",
+                        10_000u128.saturating_sub(
+                            entry
+                                .deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_millis()
+                        )
+                    ),
                 );
             }
             for pane in entry.panes {
@@ -3466,6 +3501,16 @@ impl Shell {
     }
 
     pub fn close_everything(&self) {
+        crate::diagnostics::write(
+            "shell",
+            &format!(
+                "closing everything: views={} connect_clears={} active_wipes={} deletions={}",
+                self.views.borrow().len(),
+                self.pending_connect_clears.borrow().len(),
+                self.active_profile_wipes.borrow().len(),
+                self.profile_deletions.borrow().len(),
+            ),
+        );
         self.stopping.set(true);
         if let Some(context) = self.native_context.borrow().as_ref() {
             context.stop();

@@ -180,6 +180,71 @@ pub fn process_count(
     Some(count)
 }
 
+/// CPU time and disk bytes of each runtime process (first few), to tell a busy browser from a blocked one.
+#[cfg(windows)]
+pub fn process_activity(
+    environment: Option<&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
+) -> String {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::core::Interface;
+    let Some(environment) = environment else {
+        return "activity=none".into();
+    };
+    let snapshot = (|| -> windows::core::Result<String> {
+        let environment = environment.cast::<ICoreWebView2Environment8>()?;
+        let processes = unsafe { environment.GetProcessInfos()? };
+        let mut count = 0;
+        unsafe { processes.Count(&mut count)? };
+        let mut entries = Vec::new();
+        for index in 0..count.min(8) {
+            let process = unsafe { processes.GetValueAtIndex(index)? };
+            let mut pid = 0;
+            let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+            unsafe {
+                process.ProcessId(&mut pid)?;
+                process.Kind(&mut kind)?;
+            }
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) };
+            let detail = match handle {
+                Ok(handle) => {
+                    let (mut created, mut exited, mut kernel, mut user) = (
+                        FILETIME::default(),
+                        FILETIME::default(),
+                        FILETIME::default(),
+                        FILETIME::default(),
+                    );
+                    let mut io = IO_COUNTERS::default();
+                    let cpu = unsafe {
+                        GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user)
+                    }
+                    .map(|()| {
+                        let ticks = |time: FILETIME| {
+                            ((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime))
+                                / 10_000
+                        };
+                        ticks(kernel) + ticks(user)
+                    });
+                    let bytes = unsafe { GetProcessIoCounters(handle, &mut io) }
+                        .map(|()| (io.ReadTransferCount, io.WriteTransferCount));
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    format!("cpu_ms={cpu:?} io_rw={bytes:?}")
+                }
+                Err(error) => format!("open failed {:?}", error.code()),
+            };
+            entries.push(format!("{pid}:{} {detail}", kind.0));
+        }
+        Ok(format!("activity=[{}]", entries.join(" | ")))
+    })();
+    snapshot.unwrap_or_else(|error| format!("activity_query={:?}", error.code()))
+}
+
 #[cfg(windows)]
 pub fn process_snapshot(
     environment: Option<&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
