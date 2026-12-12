@@ -340,21 +340,14 @@ fn execute_mode(
     let mut budget = shell.shutdown_budget();
     let shutdown_started = Instant::now();
     let mut last_report = Instant::now();
-    crate::diagnostics::write(
-        "webview",
-        &format!("shutdown wait begins: {}", shell.shutdown_wait_diagnostic()),
-    );
+    shell.report_shutdown_wait("shutdown wait begins");
     while !shell.lifecycle_settled() {
         if last_report.elapsed() >= Duration::from_secs(3) {
             last_report = Instant::now();
-            crate::diagnostics::write(
-                "webview",
-                &format!(
-                    "shutdown still waiting after {} ms: {}",
-                    shutdown_started.elapsed().as_millis(),
-                    shell.shutdown_wait_diagnostic()
-                ),
-            );
+            shell.report_shutdown_wait(&format!(
+                "shutdown still waiting after {} ms",
+                shutdown_started.elapsed().as_millis()
+            ));
         }
         if shell.budget_expired(&mut budget) {
             crate::diagnostics::write(
@@ -389,6 +382,7 @@ fn execute_mode(
             shutdown_started.elapsed().as_millis()
         ),
     );
+    shell.report_shutdown_wait("shutdown wait ended");
     if shell.result() != 0 {
         result = shell.result();
     }

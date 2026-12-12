@@ -21,6 +21,16 @@ impl BrowserLifecycle {
         }
     }
 
+    /// The recorded events as `ms:event` pairs.
+    pub fn trace_text(&self) -> String {
+        let events: Vec<String> = self
+            .trace
+            .iter()
+            .map(|(ms, event)| format!("{ms}:{event}"))
+            .collect();
+        format!("exited={} trace=[{}]", self.exited, events.join(", "))
+    }
+
     pub fn environment_requested(&mut self) {
         self.note("environment requested");
         self.environment_pending = true;
@@ -140,6 +150,96 @@ impl ExitWitness {
     }
 }
 
+impl ExitWitness {
+    /// Like [`observe`](Self::observe), with what the operating system says about the browser process itself
+    /// (`Some(true)` alive, `Some(false)` gone, `None` not watched). An empty runtime process list is only
+    /// the runtime's own bookkeeping: measured on GitHub windows-latest (runs 48931986141 and 48931995243) it
+    /// is empty while the browser is still flushing and deleting the profile and exits seconds later, so a live
+    /// process vetoes the inference, and a process that is gone ends the wait without the event.
+    pub fn observe_process(
+        &mut self,
+        lifecycle: &mut BrowserLifecycle,
+        count: Option<u32>,
+        process_alive: Option<bool>,
+        now: Instant,
+    ) -> bool {
+        match process_alive {
+            Some(true) => {
+                self.empty_since = None;
+                false
+            }
+            Some(false) => {
+                if !lifecycle.exit_awaited() {
+                    return false;
+                }
+                lifecycle.note("browser process observed gone");
+                lifecycle.exited = true;
+                true
+            }
+            None => self.observe(lifecycle, count, now),
+        }
+    }
+}
+
+/// The browser process of an environment, watched through a process handle.
+#[cfg(windows)]
+pub struct BrowserProcess(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl BrowserProcess {
+    /// The environment's browser process (the runtime lists it while any view exists), or `None` while the
+    /// list is empty or the process cannot be opened.
+    pub fn open(
+        environment: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
+    ) -> Option<Self> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        use windows::core::Interface;
+        let environment = environment.cast::<ICoreWebView2Environment8>().ok()?;
+        let processes = unsafe { environment.GetProcessInfos().ok()? };
+        let mut count = 0;
+        unsafe { processes.Count(&mut count).ok()? };
+        for index in 0..count.min(64) {
+            let process = unsafe { processes.GetValueAtIndex(index).ok()? };
+            let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+            let mut pid = 0;
+            unsafe {
+                process.Kind(&mut kind).ok()?;
+                process.ProcessId(&mut pid).ok()?;
+            }
+            if kind != COREWEBVIEW2_PROCESS_KIND_BROWSER || pid <= 0 {
+                continue;
+            }
+            let handle: HANDLE = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid as u32,
+                )
+            }
+            .ok()?;
+            return Some(Self(handle));
+        }
+        None
+    }
+
+    pub fn alive(&self) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        unsafe { WaitForSingleObject(self.0, 0) != WAIT_OBJECT_0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BrowserProcess {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
 pub struct ShutdownBudget {
     started: Duration,
     exit_started: Option<Duration>,
@@ -209,7 +309,8 @@ pub fn process_activity(
                 process.ProcessId(&mut pid)?;
                 process.Kind(&mut kind)?;
             }
-            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) };
+            let handle =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) };
             let detail = match handle {
                 Ok(handle) => {
                     let (mut created, mut exited, mut kernel, mut user) = (
@@ -308,6 +409,38 @@ mod tests {
         assert!(witness.observe(&mut state, Some(0), at(10_000)));
         assert!(state.settled());
         assert!(!witness.observe(&mut state, Some(0), at(20_000)));
+    }
+
+    #[test]
+    fn a_live_browser_process_vetoes_the_empty_list_and_a_gone_one_ends_the_wait() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut state = BrowserLifecycle::default();
+        let mut witness = ExitWitness::default();
+        state.environment_requested();
+        state.environment_completed();
+        state.controller_requested();
+        state.controller_completed();
+        // the list is empty for far longer than the grace, but the process is still there
+        assert!(!witness.observe_process(&mut state, Some(0), Some(true), at(0)));
+        assert!(!witness.observe_process(&mut state, Some(0), Some(true), at(30_000)));
+        assert!(!state.settled());
+        // not watched: the old inference still applies
+        assert!(!witness.observe_process(&mut state, Some(0), None, at(31_000)));
+        assert!(witness.observe_process(&mut state, Some(0), None, at(33_100)));
+        assert!(state.settled());
+        // gone without the event and with a non-empty list
+        let mut state = BrowserLifecycle::default();
+        let mut witness = ExitWitness::default();
+        state.environment_requested();
+        state.environment_completed();
+        assert!(witness.observe_process(&mut state, Some(3), Some(false), at(0)));
+        assert!(state.settled());
+        // a process that is gone never settles a pending callback
+        let mut state = BrowserLifecycle::default();
+        state.environment_requested();
+        assert!(!witness.observe_process(&mut state, Some(0), Some(false), at(0)));
+        assert!(!state.settled());
     }
 
     #[test]

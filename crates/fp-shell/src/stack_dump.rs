@@ -133,8 +133,8 @@ pub fn thread_stack(thread_id: u32) -> String {
             }
         })];
         let mut found = 0;
-        for chunk in stack[..copied].chunks_exact(8) {
-            let value = u64::from_le_bytes(chunk.try_into().unwrap());
+        for chunk in stack[..copied].as_chunks::<8>().0 {
+            let value = u64::from_le_bytes(*chunk);
             if value < 0x10000 || !symbols {
                 continue;
             }
