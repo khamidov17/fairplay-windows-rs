@@ -15,14 +15,72 @@ pub fn stage(value: u32) {
 /// Development builds only: a thread that asks the window to answer a no-op message every 2 s and writes to the
 /// diagnostic log when the UI thread does not, and when it recovers. Cross-thread window calls (the lock's
 /// `enter_locked_mode`) wait for the UI thread, so a stuck UI thread shows up here before anything else.
+/// The probe's own file next to the diagnostic log (plain appends, no flush): when the disk stalls, the
+/// diagnostic log's writer waits on it for every line and goes silent, and this file shows whether the process
+/// itself kept running.
+fn probe_file(line: &str) {
+    use std::io::Write;
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let path = PATH.get_or_init(|| {
+        fp_app::win::data_dir()
+            .ok()
+            .map(|dir| dir.join("logs").join("ui-probe.log"))
+    });
+    if let Some(path) = path
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = writeln!(
+            file,
+            "{} {line}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+    }
+}
+
 pub fn spawn_ui_probe(hwnd: isize) {
+    let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
     let _ = std::thread::Builder::new()
         .name("FairPlay ui probe".into())
         .spawn(move || {
             let mut stuck_since: Option<Instant> = None;
+            let mut destroyed_logged = false;
+            let mut gone_since: Option<Instant> = None;
+            let mut last_gone_stack: Option<Instant> = None;
+            let mut last_stack: Option<Instant> = None;
             loop {
                 std::thread::sleep(Duration::from_secs(2));
+                // A destroyed window answers nothing and never will: the app is shutting down (its message loop
+                // has ended and it waits for the browser), which is not a stuck UI thread.
+                if !unsafe { IsWindow(Some(HWND(hwnd as *mut _))) }.as_bool() {
+                    let since = *gone_since.get_or_insert_with(Instant::now);
+                    probe_file(&format!(
+                        "window gone for {} ms",
+                        since.elapsed().as_millis()
+                    ));
+                    // The app is waiting for its browser: say what its main thread is doing.
+                    if since.elapsed().as_secs() >= 6
+                        && last_gone_stack.is_none_or(|at| at.elapsed().as_secs() >= 10)
+                    {
+                        last_gone_stack = Some(Instant::now());
+                        probe_file(&crate::stack_dump::thread_stack(ui_thread));
+                    }
+                    if !destroyed_logged {
+                        destroyed_logged = true;
+                        crate::diagnostics::write(
+                            "shell",
+                            "ui window is destroyed; the app is waiting for its browser to shut down",
+                        );
+                    }
+                    continue;
+                }
                 let mut result = 0usize;
+                probe_file("tick");
                 let answered = unsafe {
                     SendMessageTimeoutW(
                         HWND(hwnd as *mut _),
@@ -46,15 +104,30 @@ pub fn spawn_ui_probe(hwnd: isize) {
                             ),
                         );
                     }
-                    (false, Some(since)) if since.elapsed().as_secs().is_multiple_of(10) => {
-                        crate::diagnostics::write(
-                            "shell",
-                            &format!(
-                                "ui thread still not answering after {} s (tick stage {})",
-                                since.elapsed().as_secs(),
-                                UI_STAGE.load(Ordering::Relaxed)
-                            ),
-                        );
+                    (false, Some(since)) => {
+                        let seconds = since.elapsed().as_secs();
+                        if seconds.is_multiple_of(10) {
+                            crate::diagnostics::write(
+                                "shell",
+                                &format!(
+                                    "ui thread still not answering after {} s (tick stage {})",
+                                    seconds,
+                                    UI_STAGE.load(Ordering::Relaxed)
+                                ),
+                            );
+                        }
+                        if seconds >= 3 && last_stack.is_none_or(|at| at.elapsed().as_secs() >= 8) {
+                            last_stack = Some(Instant::now());
+                            let thread = unsafe {
+                                GetWindowThreadProcessId(HWND(hwnd as *mut _), None)
+                            };
+                            let stack = crate::stack_dump::thread_stack(thread);
+                            probe_file(&format!("ui thread stuck for {seconds} s: {stack}"));
+                            crate::diagnostics::write(
+                                "shell",
+                                &format!("ui thread stuck for {seconds} s: {stack}"),
+                            );
+                        }
                     }
                     (true, Some(since)) => {
                         stuck_since = None;

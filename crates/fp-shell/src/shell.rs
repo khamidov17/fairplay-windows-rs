@@ -44,6 +44,8 @@ pub const WM_ADDRESS_CANCEL: u32 = WM_APP + 4;
 const PROFILE_WIPE_BUDGET: Duration = Duration::from_secs(30);
 const TICK: usize = 1;
 const INIT: usize = 2;
+/// Retries the window destruction while a personal-data clear is still running at close.
+const CLOSE_RETRY: usize = 3;
 const TAB_BASE: u16 = 400;
 const ID_ADDRESS: u16 = 150;
 pub const DIALOG_BASE: u32 = 1_000_000;
@@ -120,6 +122,11 @@ pub struct Shell {
     env: RefCell<Option<ICoreWebView2Environment>>,
     lifecycle: RefCell<BrowserLifecycle>,
     exit_witness: RefCell<crate::lifecycle::ExitWitness>,
+    /// The browser process of the environment, watched by handle so an empty runtime process list is not
+    /// mistaken for an exited browser.
+    browser_process: RefCell<Option<crate::lifecycle::BrowserProcess>>,
+    /// A private profile cleanup ran out of its budget; the profile stays in the ledger for the next start.
+    cleanup_gave_up: Cell<bool>,
     pending_controllers: Cell<u32>,
     profile_ledger: RefCell<Option<Rc<crate::private_profiles::Ledger>>>,
     profile_deletions: RefCell<Vec<Rc<crate::private_profiles::Deletion>>>,
@@ -244,6 +251,8 @@ impl Shell {
                 env: RefCell::new(None),
                 lifecycle: RefCell::new(BrowserLifecycle::default()),
                 exit_witness: RefCell::new(crate::lifecycle::ExitWitness::default()),
+                browser_process: RefCell::new(None),
+                cleanup_gave_up: Cell::new(false),
                 pending_controllers: Cell::new(0),
                 profile_ledger: RefCell::new(None),
                 profile_deletions: RefCell::new(Vec::new()),
@@ -319,19 +328,50 @@ impl Shell {
         self.poll_profile_deletions();
         if self.stopping.get() && self.lifecycle.borrow().exit_awaited() {
             let count = crate::lifecycle::process_count(self.env.borrow().as_ref());
-            self.exit_witness.borrow_mut().observe(
+            let alive = self
+                .browser_process
+                .borrow()
+                .as_ref()
+                .map(|process| process.alive());
+            self.exit_witness.borrow_mut().observe_process(
                 &mut self.lifecycle.borrow_mut(),
                 count,
+                alive,
                 Instant::now(),
             );
         }
         self.lifecycle.borrow().settled()
             && self.pending_controllers.get() == 0
+            && self.pending_connect_clears.borrow().is_empty()
             && self
                 .native_context
                 .borrow()
                 .as_ref()
                 .is_none_or(|context| context.settled())
+    }
+
+    /// Called by the shutdown wait. Once a private profile cleanup has been given up (its profile is retried at
+    /// the next start), waiting for a graceful browser exit only keeps the app and a half-finished browser
+    /// alive; the browser process this app started is ended. Returns true when it did.
+    pub fn end_browser_after_given_up_cleanup(&self) -> bool {
+        if !self.cleanup_gave_up.get() {
+            return false;
+        }
+        let process = self.browser_process.borrow();
+        let Some(process) = process.as_ref() else {
+            return false;
+        };
+        if !process.alive() {
+            return false;
+        }
+        let ended = process.terminate();
+        crate::diagnostics::write(
+            "webview",
+            &format!(
+                "a private profile cleanup was given up; the browser process was ended (ok={ended})"
+            ),
+        );
+        true
     }
 
     pub fn budget_expired(&self, budget: &mut crate::lifecycle::ShutdownBudget) -> bool {
@@ -1089,6 +1129,36 @@ impl Shell {
         );
     }
 
+    /// What a shutdown that is still waiting is waiting for (written to the diagnostic log every few seconds):
+    /// the lifecycle, each profile operation's state, the pending connect clears and wipes, and what the browser
+    /// processes are doing (CPU time and disk bytes), so a slow browser is told apart from a blocked one.
+    pub(crate) fn report_shutdown_wait(&self, label: &str) {
+        let deletions: Vec<String> = self
+            .profile_deletions
+            .borrow()
+            .iter()
+            .map(|deletion| deletion.diagnostic_state())
+            .collect();
+        let write = |text: String| crate::diagnostics::write("webview", &text);
+        write(format!(
+            "{label}: stage={} connect_clears={} queued_wipes={} active_wipes={} pending_controllers={} {}",
+            self.lifecycle.borrow().pending_stage(),
+            self.pending_connect_clears.borrow().len(),
+            self.pending_profile_wipes.borrow().len(),
+            self.active_profile_wipes.borrow().len(),
+            self.pending_controllers.get(),
+            crate::lifecycle::process_snapshot(self.env.borrow().as_ref()),
+        ));
+        for deletion in deletions {
+            write(format!("{label}: deletion {deletion}"));
+        }
+        write(format!(
+            "{label}: {}",
+            crate::lifecycle::process_activity(self.env.borrow().as_ref())
+        ));
+        write(format!("{label}: {}", self.lifecycle.borrow().trace_text()));
+    }
+
     pub(crate) fn lifecycle_diagnostic(&self) -> String {
         let environment = self.env.borrow().clone();
         let processes = crate::lifecycle::process_snapshot(environment.as_ref());
@@ -1139,24 +1209,22 @@ impl Shell {
         }));
     }
 
-    fn close_pending_connect_clears(&self, only_expired: bool) {
+    /// Closes the panes of the connect clears whose deadline passed without an answer.
+    fn close_expired_connect_clears(&self) {
         let now = Instant::now();
         let due: Vec<PendingConnectClear> = {
             let mut list = self.pending_connect_clears.borrow_mut();
             let all = std::mem::take(&mut *list);
-            let (due, keep): (Vec<_>, Vec<_>) = all
-                .into_iter()
-                .partition(|entry| !only_expired || entry.deadline <= now);
+            let (due, keep): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|entry| entry.deadline <= now);
             *list = keep;
             due
         };
         for entry in due {
-            if only_expired {
-                crate::diagnostics::write(
-                    "webview",
-                    "connect profile clear did not answer in time; its panes were closed",
-                );
-            }
+            crate::diagnostics::write(
+                "webview",
+                "connect profile clear did not answer in time; its panes were closed",
+            );
             for pane in entry.panes {
                 let _ = pane.close();
             }
@@ -1164,7 +1232,7 @@ impl Shell {
     }
 
     fn poll_profile_deletions(&self) {
-        self.close_pending_connect_clears(true);
+        self.close_expired_connect_clears();
         let queued = std::mem::take(&mut *self.pending_profile_wipes.borrow_mut());
         for wipe in queued {
             if Instant::now() >= wipe.deadline {
@@ -1280,6 +1348,9 @@ impl Shell {
             }
             if !ok {
                 eprintln!("Private browser profile cleanup will be retried on the next start.");
+                if let Some(shell) = shell.upgrade() {
+                    shell.cleanup_gave_up.set(true);
+                }
             }
             (wipe.done)(ok);
         });
@@ -3458,6 +3529,7 @@ impl Shell {
             let _ = KillTimer(Some(self.hwnd), TICK);
             let _ = KillTimer(Some(self.hwnd), INIT);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            crate::desktop::release_screen_if_unlocked();
             if PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
                 self.close_everything();
                 PostQuitMessage(self.result.get());
@@ -3466,6 +3538,17 @@ impl Shell {
     }
 
     pub fn close_everything(&self) {
+        self.watch_browser_process();
+        crate::diagnostics::write(
+            "shell",
+            &format!(
+                "closing everything: views={} connect_clears={} active_wipes={} deletions={}",
+                self.views.borrow().len(),
+                self.pending_connect_clears.borrow().len(),
+                self.active_profile_wipes.borrow().len(),
+                self.profile_deletions.borrow().len(),
+            ),
+        );
         self.stopping.set(true);
         if let Some(context) = self.native_context.borrow().as_ref() {
             context.stop();
@@ -3477,7 +3560,10 @@ impl Shell {
             gateway.cancel();
         }
         self.profile_sweep.borrow_mut().clear();
-        self.close_pending_connect_clears(false);
+        // A personal-data clear that is still running keeps its panes: closing them cuts the clear off
+        // and leaves the browser to finish it while it shuts down (measured: the private profile wipe then
+        // took 14 to 19 s, and one never answered within its 30 s budget). The shutdown wait ends them when
+        // the clear answers or its own deadline passes (`poll_profile_deletions`).
         let pending = std::mem::take(&mut *self.pending_popups.borrow_mut());
         drop(pending);
         let children = std::mem::take(&mut *self.popup_parents.borrow_mut());
@@ -3506,7 +3592,22 @@ impl Shell {
         }
     }
 
+    /// Keeps a handle of the browser process once the runtime lists it (see `lifecycle::BrowserProcess`).
+    fn watch_browser_process(&self) {
+        if self.browser_process.borrow().is_some() {
+            return;
+        }
+        let environment = self.env.borrow().clone();
+        if let Some(process) = environment
+            .as_ref()
+            .and_then(crate::lifecycle::BrowserProcess::open)
+        {
+            *self.browser_process.borrow_mut() = Some(process);
+        }
+    }
+
     fn on_tick(self: &Rc<Self>) {
+        self.watch_browser_process();
         crate::surface::stage(1);
         crate::asset_server::poll();
         crate::surface::stage(2);
@@ -3648,7 +3749,19 @@ impl Shell {
     fn on_close_request(self: &Rc<Self>) {
         if self.stopping.get() {
             self.close_everything();
+            // The window is the parent of the clearing pane: destroying it ends the browser's controller and
+            // the clear with it (the answer never comes, and the browser then tears down mid-clear, which made
+            // the private profile wipe take 14 to 19 s). The window is already hidden, so the clear gets to
+            // finish (or reach its own deadline) first.
+            self.close_expired_connect_clears();
+            if !self.pending_connect_clears.borrow().is_empty() {
+                unsafe {
+                    SetTimer(Some(self.hwnd), CLOSE_RETRY, 100, None);
+                }
+                return;
+            }
             unsafe {
+                let _ = KillTimer(Some(self.hwnd), CLOSE_RETRY);
                 let _ = DestroyWindow(self.hwnd);
             }
             return;
@@ -3776,6 +3889,10 @@ impl Shell {
             }
             WM_TIMER if wparam.0 == TICK => {
                 self.on_tick();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == CLOSE_RETRY => {
+                self.on_close_request();
                 Some(LRESULT(0))
             }
             WM_TIMER if wparam.0 == INIT => {

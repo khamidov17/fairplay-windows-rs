@@ -518,3 +518,71 @@ fn connect_profile_disk_cache_survives_browser_restart() {
     }
     root.cleanup(true).unwrap();
 }
+
+/// The app closes while the last-close personal data clear is still running (a student closing FairPlay at
+/// the end of the hand-in cover): the clear is not cut off by closing its panes. Measured on GitHub
+/// windows-latest, the cut-off clear left the browser finishing it during its shutdown, which made the private
+/// profile wipe that follows take 14 to 19 s (once it never answered within its budget), so the app stayed up
+/// on the exam desktop long after the window was gone. The shutdown waits for the clear's own answer (bounded by
+/// its deadline), and the data is really gone afterwards.
+#[test]
+fn closing_the_app_during_the_last_close_clear_lets_the_clear_finish() {
+    if !webview_available() {
+        return;
+    }
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+    }
+    let _apartment = ApartmentFixture::enter();
+    let site = TestSite::start();
+    let mut root = Profile::new().unwrap();
+    root.browser_requested();
+    let user_data = root.path().join("webview");
+
+    let run = Launch::start(&user_data);
+    let browser = run.site(&site.url("/signin"));
+    assert_eq!(
+        evaluate(
+            &browser,
+            "document.cookie='plain=1; Max-Age=3600; Path=/'; localStorage.setItem('k','v'); true"
+        ),
+        true
+    );
+    drop(browser);
+    let last = run.shell.site_view().unwrap();
+    run.shell.remove_view(&last, false);
+    drop(last);
+    assert_eq!(run.shell.pending_connect_clears.borrow().len(), 1);
+
+    // The close arrives before the clear answered (nothing was pumped in between): the window close is
+    // processed with the clear still running.
+    let shell = run.shell.clone();
+    shell.finish(0);
+    let hwnd = shell.hwnd;
+    pump_until("the window goes after the clear", || {
+        let gone = !unsafe { IsWindow(Some(hwnd)).as_bool() };
+        assert!(
+            !gone || shell.pending_connect_clears.borrow().is_empty(),
+            "the window was destroyed under the running personal data clear"
+        );
+        gone
+    });
+    run.exit();
+
+    // Look at the stored state without a clear-before-first-page in between.
+    let run = Launch::start(&user_data);
+    let _witness = run.shell.connect_users.borrow_mut().acquire();
+    let browser = run.site(&site.url("/inspect"));
+    assert_eq!(
+        site.last_cookie("/inspect").as_deref(),
+        Some(""),
+        "the clear that was running at close left cookies behind"
+    );
+    assert_eq!(
+        evaluate(&browser, "localStorage.getItem('k')"),
+        serde_json::Value::Null
+    );
+    drop(browser);
+    run.exit();
+    root.cleanup(true).unwrap();
+}

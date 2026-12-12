@@ -156,6 +156,33 @@ pub fn start(args: &[String], config: &AppConfig) -> Startup {
     }
 }
 
+/// Whether the app may give the screen back to the normal desktop once its window is gone: it runs on the exam
+/// desktop under a host, and no exam lock holds the screen (the lock's event is known to be clear). While the
+/// lock is engaged, or when that cannot be told, only the host decides.
+fn may_release_screen(on_exam_desktop: bool, host_running: bool, locked: Option<bool>) -> bool {
+    on_exam_desktop && host_running && locked == Some(false)
+}
+
+/// The window is gone (or going) and the app only has its browser to shut down. That can take many seconds on a
+/// slow disk (measured on GitHub windows-latest: 15 to 40 s), and the host only switches the screen back when the
+/// process ends, which left the student looking at an empty exam desktop after handing in. The app gives the
+/// screen back itself as soon as nothing locks it; the host keeps supervising until the process exits.
+pub fn release_screen_if_unlocked() -> bool {
+    let release = may_release_screen(
+        native::is_current_process_on_exam_desktop(),
+        native::host_running(),
+        native::locked_event_state(),
+    );
+    if release {
+        native::switch_back_to_default();
+        crate::diagnostics::write(
+            "desktop",
+            "screen given back to the normal desktop; the app is finishing its browser cleanup",
+        );
+    }
+    release
+}
+
 pub fn rendered() {
     if native::is_current_process_on_exam_desktop() && native::host_running() {
         native::signal_ready();
@@ -242,6 +269,16 @@ pub fn run_self_test(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_screen_is_given_back_only_when_the_app_is_a_child_on_the_exam_desktop_and_the_lock_is_known_clear()
+     {
+        assert!(may_release_screen(true, true, Some(false)));
+        assert!(!may_release_screen(true, true, Some(true)));
+        assert!(!may_release_screen(true, true, None));
+        assert!(!may_release_screen(false, true, Some(false)));
+        assert!(!may_release_screen(true, false, Some(false)));
+    }
+
     use super::*;
 
     #[test]

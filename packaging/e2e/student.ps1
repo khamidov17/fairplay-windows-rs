@@ -165,12 +165,38 @@ function Quit-App([string]$tag) {
         $f = $line.Split("|")
         if ($f.Count -ge 4 -and $f[2] -eq "1" -and (Fp-Only | Where-Object { "$($_.ProcessId)" -eq $f[3] })) { [void][FpProbe]::CloseWindow([long]$f[0]) }
     }
-    $gone = Wait-Until { (Fp-Only).Count -eq 0 } 40
+    $closing = [Diagnostics.Stopwatch]::StartNew()
+    # While the app finishes, say how the machine's disk and processor are doing (a slow close was seen only when
+    # the disk answered in seconds).
+    $gone = Wait-Until {
+        if ($closing.Elapsed.TotalSeconds -ge 3 -and [int]$closing.Elapsed.TotalSeconds % 4 -eq 0) {
+            try {
+                $c = (Get-Counter -Counter @('\PhysicalDisk(_Total)\Avg. Disk sec/Transfer', '\PhysicalDisk(_Total)\Current Disk Queue Length', '\Processor(_Total)\% Processor Time') -ErrorAction Stop).CounterSamples
+                Log ("$tag closing {0:N0} s: {1}" -f $closing.Elapsed.TotalSeconds, (($c | ForEach-Object { "{0}={1:N3}" -f ($_.Path -replace '^.*\\(.*\\)?', ''), $_.CookedValue }) -join " "))
+            } catch { }
+        }
+        (Fp-Only).Count -eq 0
+    } 40
+    Log ("$tag the app took {0:N1} s to go after the window close (gone=$gone)" -f $closing.Elapsed.TotalSeconds)
     Check "$tag app closes gracefully and every FairPlay process is gone" $gone ("left: " + ((Fp-Only | ForEach-Object { $_.Name }) -join ","))
-    if (-not $gone) { Show-Procs "quit-failed"; Kill-Fp (Fp-Only); $clean = $false }
+    if (-not $gone) {
+        # Keep the app's own log from the moment it failed to close (its stack dump of a stuck UI thread and the
+        # shutdown wait states), before the processes are ended.
+        Show-Procs "quit-failed"
+        Save-AppLogs "$tag-quit-failed"
+        Kill-Fp (Fp-Only)
+        $clean = $false
+    }
     $back = Wait-Until { [FpProbe]::InputDesktopName() -eq "Default" } 20
     Check "$tag original (Default) desktop is the input desktop again" $back ([FpProbe]::InputDesktopName())
     $webview = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'msedgewebview2.exe' -and $_.CommandLine -imatch 'FairPlay' })
+    if ($webview.Count -ne 0) {
+        foreach ($p in $webview) {
+            $line = ("$($p.CommandLine)" -replace '\s+', ' ')
+            Log ("  [browser-left] pid={0} ppid={1} created={2} {3}" -f $p.ProcessId, $p.ParentProcessId, $p.CreationDate, $line.Substring(0, [Math]::Min(200, $line.Length)))
+        }
+        Save-AppLogs "$tag-browser-left"
+    }
     Check "$tag no FairPlay browser process is left" ($webview.Count -eq 0) ("count=$($webview.Count)")
     return $clean
 }
