@@ -334,6 +334,7 @@ fn execute_mode(
         shell.fail(error);
     }
     run_message_loop(&shell, next_window_message);
+    crate::desktop::release_screen_if_unlocked();
     let mut message = MSG::default();
     let mut result = shell.result();
     shell.close_everything();
@@ -341,7 +342,11 @@ fn execute_mode(
     let shutdown_started = Instant::now();
     let mut last_report = Instant::now();
     shell.report_shutdown_wait("shutdown wait begins");
+    let mut browser_ended = false;
     while !shell.lifecycle_settled() {
+        if !browser_ended && shell.end_browser_after_given_up_cleanup() {
+            browser_ended = true;
+        }
         if last_report.elapsed() >= Duration::from_secs(3) {
             last_report = Instant::now();
             shell.report_shutdown_wait(&format!(

@@ -166,7 +166,17 @@ function Quit-App([string]$tag) {
         if ($f.Count -ge 4 -and $f[2] -eq "1" -and (Fp-Only | Where-Object { "$($_.ProcessId)" -eq $f[3] })) { [void][FpProbe]::CloseWindow([long]$f[0]) }
     }
     $closing = [Diagnostics.Stopwatch]::StartNew()
-    $gone = Wait-Until { (Fp-Only).Count -eq 0 } 40
+    # While the app finishes, say how the machine's disk and processor are doing (a slow close was seen only when
+    # the disk answered in seconds).
+    $gone = Wait-Until {
+        if ($closing.Elapsed.TotalSeconds -ge 3 -and [int]$closing.Elapsed.TotalSeconds % 4 -eq 0) {
+            try {
+                $c = (Get-Counter -Counter @('\PhysicalDisk(_Total)\Avg. Disk sec/Transfer', '\PhysicalDisk(_Total)\Current Disk Queue Length', '\Processor(_Total)\% Processor Time') -ErrorAction Stop).CounterSamples
+                Log ("$tag closing {0:N0} s: {1}" -f $closing.Elapsed.TotalSeconds, (($c | ForEach-Object { "{0}={1:N3}" -f ($_.Path -replace '^.*\\(.*\\)?', ''), $_.CookedValue }) -join " "))
+            } catch { }
+        }
+        (Fp-Only).Count -eq 0
+    } 40
     Log ("$tag the app took {0:N1} s to go after the window close (gone=$gone)" -f $closing.Elapsed.TotalSeconds)
     Check "$tag app closes gracefully and every FairPlay process is gone" $gone ("left: " + ((Fp-Only | ForEach-Object { $_.Name }) -join ","))
     if (-not $gone) {

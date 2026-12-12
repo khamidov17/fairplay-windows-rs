@@ -125,6 +125,8 @@ pub struct Shell {
     /// The browser process of the environment, watched by handle so an empty runtime process list is not
     /// mistaken for an exited browser.
     browser_process: RefCell<Option<crate::lifecycle::BrowserProcess>>,
+    /// A private profile cleanup ran out of its budget; the profile stays in the ledger for the next start.
+    cleanup_gave_up: Cell<bool>,
     pending_controllers: Cell<u32>,
     profile_ledger: RefCell<Option<Rc<crate::private_profiles::Ledger>>>,
     profile_deletions: RefCell<Vec<Rc<crate::private_profiles::Deletion>>>,
@@ -250,6 +252,7 @@ impl Shell {
                 lifecycle: RefCell::new(BrowserLifecycle::default()),
                 exit_witness: RefCell::new(crate::lifecycle::ExitWitness::default()),
                 browser_process: RefCell::new(None),
+                cleanup_gave_up: Cell::new(false),
                 pending_controllers: Cell::new(0),
                 profile_ledger: RefCell::new(None),
                 profile_deletions: RefCell::new(Vec::new()),
@@ -345,6 +348,30 @@ impl Shell {
                 .borrow()
                 .as_ref()
                 .is_none_or(|context| context.settled())
+    }
+
+    /// Called by the shutdown wait. Once a private profile cleanup has been given up (its profile is retried at
+    /// the next start), waiting for a graceful browser exit only keeps the app and a half-finished browser
+    /// alive; the browser process this app started is ended. Returns true when it did.
+    pub fn end_browser_after_given_up_cleanup(&self) -> bool {
+        if !self.cleanup_gave_up.get() {
+            return false;
+        }
+        let process = self.browser_process.borrow();
+        let Some(process) = process.as_ref() else {
+            return false;
+        };
+        if !process.alive() {
+            return false;
+        }
+        let ended = process.terminate();
+        crate::diagnostics::write(
+            "webview",
+            &format!(
+                "a private profile cleanup was given up; the browser process was ended (ok={ended})"
+            ),
+        );
+        true
     }
 
     pub fn budget_expired(&self, budget: &mut crate::lifecycle::ShutdownBudget) -> bool {
@@ -1321,6 +1348,9 @@ impl Shell {
             }
             if !ok {
                 eprintln!("Private browser profile cleanup will be retried on the next start.");
+                if let Some(shell) = shell.upgrade() {
+                    shell.cleanup_gave_up.set(true);
+                }
             }
             (wipe.done)(ok);
         });
@@ -3499,6 +3529,7 @@ impl Shell {
             let _ = KillTimer(Some(self.hwnd), TICK);
             let _ = KillTimer(Some(self.hwnd), INIT);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            crate::desktop::release_screen_if_unlocked();
             if PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
                 self.close_everything();
                 PostQuitMessage(self.result.get());

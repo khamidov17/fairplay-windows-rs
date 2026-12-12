@@ -195,7 +195,7 @@ impl BrowserProcess {
         use webview2_com::Microsoft::Web::WebView2::Win32::*;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         };
         use windows::core::Interface;
         let environment = environment.cast::<ICoreWebView2Environment8>().ok()?;
@@ -215,7 +215,7 @@ impl BrowserProcess {
             }
             let handle: HANDLE = unsafe {
                 OpenProcess(
-                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
                     false,
                     pid as u32,
                 )
@@ -224,6 +224,11 @@ impl BrowserProcess {
             return Some(Self(handle));
         }
         None
+    }
+
+    /// Ends the browser process (its child processes follow it).
+    pub fn terminate(&self) -> bool {
+        unsafe { windows::Win32::System::Threading::TerminateProcess(self.0, 1) }.is_ok()
     }
 
     pub fn alive(&self) -> bool {
